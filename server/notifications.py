@@ -16,7 +16,14 @@ from .models import BrokerConnection, Order, User
 
 
 def _support_token() -> str:
-    return os.environ.get('SUPPORT_TELEGRAM_BOT_TOKEN', '').strip()
+    """The owner/support bot token. Accepts either an ENCRYPTED value (Fernet, same scheme as the
+    per-user alert tokens — so the raw token never sits in plaintext in the vault) or a plaintext
+    token. Decryption is attempted first; a non-ciphertext value is used as-is."""
+    raw = os.environ.get('SUPPORT_TELEGRAM_BOT_TOKEN', '').strip()
+    if not raw:
+        return ''
+    from .crypto import decrypt
+    return (decrypt(raw) or raw).strip()
 
 
 def _support_chat() -> str:
@@ -72,6 +79,49 @@ def notify_daily_pnl(db: Session) -> None:
         send_telegram(text, token=token, chat_id=chat)
     except Exception as e:
         print(f'daily P&L notify failed: {e}')
+
+
+def _today_pnl(db: Session, user_id: int) -> tuple[float, int, int]:
+    """(realised P&L today, #closed today, #still open) for a user — shared by the owner summary and
+    the per-user DM so both report the same number."""
+    closed = db.query(Order).filter_by(user_id=user_id, status='closed').all()
+    today = [o for o in closed if _is_today_ist(o.closed_at)]
+    day_pnl = sum((o.pnl or 0) for o in today)
+    open_n = db.query(Order).filter_by(user_id=user_id, status='open').count()
+    return day_pnl, len(today), open_n
+
+
+def notify_user_daily_pnl(db: Session) -> int:
+    """End-of-session P&L to EACH user's OWN registered Telegram (their per-user alert bot —
+    AlertConfig.telegram_token_enc + telegram_chat_id, the same creds that deliver signal alerts),
+    not the shared owner/support bot. This is what the user actually wants on their phone and it does
+    NOT depend on the support bot being provisioned. Sent only to users who have a bot configured AND
+    had activity today (closed trades or an open position) — no 'nothing happened' spam. Returns the
+    number of DMs sent."""
+    from .crypto import decrypt
+    from .models import AlertConfig
+    sent = 0
+    for u in db.query(User).all():
+        cfg = db.query(AlertConfig).filter_by(user_id=u.id).first()
+        if cfg is None:
+            continue
+        token = decrypt(cfg.telegram_token_enc)
+        chat = (cfg.telegram_chat_id or '').strip()
+        if not token or not chat:
+            continue
+        day_pnl, n, open_n = _today_pnl(db, u.id)
+        if n == 0 and open_n == 0:
+            continue   # flat day, nothing open — don't ping
+        sign = '🟢' if day_pnl >= 0 else '🔴'
+        text = (f'{sign} <b>Your P&L today</b> · {now_ist().strftime("%d %b %Y")}\n'
+                f'Realised: <b>₹{round(day_pnl):,}</b> · {n} closed trade{"s" if n != 1 else ""}'
+                + (f' · {open_n} still open' if open_n else ''))
+        try:
+            if send_telegram(text, token=token, chat_id=chat).get('ok'):
+                sent += 1
+        except Exception as e:
+            print(f'per-user daily P&L failed for {u.email}: {e}')
+    return sent
 
 
 def remind_reconnect(db: Session, conns: list[BrokerConnection]) -> int:

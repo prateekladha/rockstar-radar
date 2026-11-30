@@ -73,6 +73,39 @@ export function Select({ value, onChange, options, placeholder = 'Select', width
   )
 }
 
+// Returns the set of row keys that just APPEARED since the previous load, so a table can briefly
+// blink them (class `row-new`). Never blinks on first load (establishes a baseline) nor when
+// `resetKey` changes (a new day / filter / tab is a fresh list, not "new activity"). The highlight
+// auto-clears after `ms`. Shared by Journal and Trades.
+export function useNewRowHighlight(items, { getKey = (x) => x.id, resetKey = '', ms = 2600 } = {}) {
+  const seen = useRef(null)
+  const lastReset = useRef(resetKey)
+  const [hot, setHot] = useState(() => new Set())
+  useEffect(() => {
+    if (!items) return
+    const keys = items.map(getKey)
+    if (seen.current === null || lastReset.current !== resetKey) {
+      seen.current = new Set(keys); lastReset.current = resetKey; setHot(new Set()); return
+    }
+    const fresh = keys.filter(k => !seen.current.has(k))
+    keys.forEach(k => seen.current.add(k))
+    if (!fresh.length) return
+    setHot(new Set(fresh))
+    const t = setTimeout(() => setHot(new Set()), ms)
+    return () => clearTimeout(t)
+  }, [items, resetKey])
+  return hot
+}
+
+// A small, auto-dismissing toast. `msg` is a string (''/null hides it); `err` styles it as an error.
+// Floats bottom-center so it's visible no matter which Save button (top or bottom of the page) fired.
+export function Toast({ msg, err }) {
+  if (!msg) return null
+  return createPortal(
+    <div className={'app-toast ' + (err ? 'err' : 'ok')} role="status" aria-live="polite">{msg}</div>,
+    document.body)
+}
+
 export function Checkbox({ checked, onChange, children }) {
   return (
     <label className="cbx">

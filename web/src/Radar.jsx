@@ -32,6 +32,10 @@ export default function Radar() {
 
   const rows = useMemo(() => {
     if (!d || d.offline) return []
+    // Deliberately client-side: this is a LIVE dashboard, not a paginated DB list. The full ~100-row
+    // snapshot is already here and re-polled every few seconds, so filtering locally is instant and
+    // has no page-size bug (there's no pagination). Do NOT move this to the server. (See Journal for
+    // the DB-list pattern where filtering/sorting/pagination ARE server-driven.)
     return (d.all || []).filter(r => {
       if (!showAll && !f.state && NOISE.has(r.state)) return false
       if (f.q && !bare(r.symbol).includes(f.q.toUpperCase())) return false

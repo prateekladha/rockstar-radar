@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { api, fmt, bare, fmtDateTime } from './api.js'
 import { Pager } from './Watchlist.jsx'
-import { Select, SearchInput, label } from './ui.jsx'
+import { Select, SearchInput, label, useNewRowHighlight } from './ui.jsx'
 import { useViewMode } from './viewmode.js'
 
 const money = (x) => (x == null ? '—' : (x < 0 ? '-₹' : '₹') + Math.abs(Math.round(x)).toLocaleString('en-IN'))
@@ -12,6 +12,7 @@ export default function Trades() {
   const [working, setWorking] = useState([])
   const [orders, setOrders] = useState(null)
   const [f, setF] = useState({ q: '', status: '', side: '' })
+  const [sort, setSort] = useState('time')   // server-side: time (newest) | pnl | rr
   const [page, setPage] = useState(1)
   const [place, setPlace] = useState(false)
 
@@ -24,11 +25,16 @@ export default function Trades() {
     setWorking((await api('/api/working-orders?mode=' + mode)).items)
   }
   const loadOrders = async () => {
-    const p = new URLSearchParams({ ...f, mode, page, page_size: 10 })
+    const p = new URLSearchParams({ ...f, sort, mode, page, page_size: 10 })
     setOrders(await api('/api/orders?' + p.toString()))
   }
   useEffect(() => { refreshLive(); const t = setInterval(refreshLive, 5000); return () => clearInterval(t) }, [mode])
-  useEffect(() => { const t = setTimeout(loadOrders, 250); return () => clearTimeout(t) }, [f, page, mode])
+  useEffect(() => { const t = setTimeout(loadOrders, 250); return () => clearTimeout(t) }, [f, sort, page, mode])
+
+  // Blink a position the moment it opens (the 5s live poll surfaces new auto-trades) and a new order row.
+  const hotPos = useNewRowHighlight(positions, { resetKey: mode })
+  const hotOrders = useNewRowHighlight(orders && orders.items,
+    { resetKey: `${mode}|${f.status}|${f.side}|${f.q}|${page}` })
 
   const close = async (id) => { await api(`/api/orders/${id}/close`, { method: 'POST', body: {} }); refreshLive(); loadOrders() }
   const cancel = async (id) => { await api(`/api/orders/${id}/cancel`, { method: 'POST' }); refreshLive(); loadOrders() }
@@ -79,7 +85,7 @@ export default function Trades() {
               <th className="num">LTP</th><th className="num">Stop</th><th className="num">Target</th><th className="num">Running P&L</th><th></th></tr></thead>
             <tbody>
               {positions.length ? positions.map(o => (
-                <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
+                <tr key={o.id} className={hotPos.has(o.id) ? 'row-new' : undefined}><td className="sym-cell">{bare(o.symbol)}</td>
                   <td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td><td className="num">{fmt(o.fill_price != null ? o.fill_price : o.entry)}</td>
@@ -104,6 +110,9 @@ export default function Trades() {
             { value: '', label: 'All statuses' }, { value: 'pending', label: 'Working' },
             { value: 'open', label: 'Open' }, { value: 'closed', label: 'Closed' },
             { value: 'cancelled', label: 'Cancelled' }]} />
+          <Select value={sort} onChange={v => { setPage(1); setSort(v) }} width={150} options={[
+            { value: 'time', label: 'Newest first' }, { value: 'pnl', label: 'P&L' },
+            { value: 'rr', label: 'R multiple' }]} />
           <span className="spring" /><span className="hint">{orders.total} orders</span>
         </div>
         <div className="tbl-wrap">
@@ -116,7 +125,7 @@ export default function Trades() {
               <th className="num">R</th></tr></thead>
             <tbody>
               {orders.items.map(o => (
-                <tr key={o.id}><td className="dim">{fmtDateTime(o.created_at)}</td>
+                <tr key={o.id} className={hotOrders.has(o.id) ? 'row-new' : undefined}><td className="dim">{fmtDateTime(o.created_at)}</td>
                   <td className="sym-cell">{bare(o.symbol)}</td>
                   <td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>

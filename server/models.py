@@ -182,6 +182,7 @@ class SignalLog(Base):
     note = Column(Text)
     outcome = Column(String(16), default='open')   # target | stop | open | expired
     result_r = Column(String(16))                  # realised R multiple
+    strategy = Column(String(8), default='ORB')    # which engine flagged it: ORB | SMC ('via' column)
     timeline = Column(DecimalSafeJSON, default=list)          # list of {t, event, detail} for the debugger
 
 

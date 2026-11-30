@@ -148,6 +148,21 @@ textarea{min-height:160px;resize:vertical;font-family:var(--mono)}
 .banner.toast{position:fixed;right:16px;bottom:16px;z-index:1000;margin:0;max-width:min(360px,calc(100vw - 32px));box-shadow:0 8px 24px rgba(0,0,0,.4);animation:toastIn .2s ease-out}
 @keyframes toastIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
 
+/* Floating, auto-dismissing toast (ui.jsx <Toast/>), centred bottom so it's visible from any Save CTA. */
+.app-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:1200;padding:11px 18px;border-radius:999px;font-size:13px;font-weight:600;border:1px solid;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(440px,calc(100vw - 32px));animation:toastInUp .2s ease-out}
+.app-toast.ok{border-color:#1f6f49;background:var(--long-bg);color:var(--long-ink)}
+.app-toast.err{border-color:#8a2b42;background:var(--short-bg);color:var(--short-ink)}
+@keyframes toastInUp{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translate(-50%,0)}}
+
+/* Briefly highlight a table row that just appeared (new signal / new trade). Animates the cells so it
+   works regardless of per-cell backgrounds; fades to nothing so steady-state rows are untouched. */
+.row-new td{animation:rowFlash 2.6s ease-out}
+@keyframes rowFlash{0%{background:rgba(96,165,250,.30)}70%{background:rgba(96,165,250,.13)}100%{background:transparent}}
+
+/* ORB vs SMC origin chip (Journal 'Via' column). */
+.chip.via-ORB{color:var(--accent-ink);background:var(--accent-bg);border-color:#2b4c8a}
+.chip.via-SMC{color:#d8b4fe;background:#241433;border-color:#5b2a86}
+
 /* profile menu */
 .menu{position:absolute;top:118%;right:0;min-width:240px;max-width:300px;background:var(--surface-2);border:1px solid var(--border-2);border-radius:12px;padding:6px;box-shadow:var(--sh-lg);z-index:60}
 .menu .mhead{padding:10px 12px;border-bottom:1px solid var(--border);margin-bottom:6px}

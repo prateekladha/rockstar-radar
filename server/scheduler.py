@@ -97,12 +97,14 @@ def _remind_logins() -> None:
 
 
 def _daily_pnl_summary() -> None:
-    """End-of-session P&L of all users to the owner's support Telegram."""
+    """End-of-session P&L: a DM to each user's own Telegram (their alert bot) AND the roll-up to the
+    owner's support Telegram. The per-user DM is independent of the support bot being provisioned."""
     db = SessionLocal()
     try:
-        from .notifications import notify_daily_pnl
+        from .notifications import notify_daily_pnl, notify_user_daily_pnl
+        n = notify_user_daily_pnl(db)
         notify_daily_pnl(db)
-        print('[scheduler] daily P&L summary sent')
+        print(f'[scheduler] daily P&L sent ({n} per-user DM{"s" if n != 1 else ""} + owner summary)')
     except Exception as e:
         print(f'[scheduler] daily P&L summary failed: {e}')
     finally:

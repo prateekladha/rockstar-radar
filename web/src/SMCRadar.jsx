@@ -73,7 +73,9 @@ export default function SMCRadar() {
 
   const opportunities = d.opportunities || []
 
-  // Filter opportunities
+  // Deliberately client-side: LIVE dashboard, not a paginated DB list — the full live snapshot is
+  // already here and re-polled, so local filtering is instant with no page-size bug. Do NOT move to
+  // the server. (DB-list pages like Journal/Trades/Watchlist filter/sort/paginate server-side.)
   const filtered = opportunities.filter(opp => {
     if (filter.zone && opp.zone !== filter.zone) return false
     if (opp.score < filter.minScore) return false

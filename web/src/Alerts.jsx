@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, bare } from './api.js'
-import { label } from './ui.jsx'
+import { label, Toast } from './ui.jsx'
 
 const okTime = (t) => !t || /^([01]?\d|2[0-3]):[0-5]\d$/.test(t)
 
@@ -12,6 +12,8 @@ export default function Alerts() {
   const [finding, setFinding] = useState(false)
   const load = async () => { setA(await api('/api/alerts')); setToken('') }
   useEffect(() => { load() }, [])
+  // Auto-dismiss the toast so the confirmation on any Save CTA is visible then clears itself.
+  useEffect(() => { if (!msg) return; const t = setTimeout(() => setMsg(''), 3500); return () => clearTimeout(t) }, [msg])
   useEffect(() => {
     const id = setInterval(() => api('/api/alerts').then(setA).catch(() => {}), 15000)
     return () => clearInterval(id)
@@ -70,7 +72,7 @@ export default function Alerts() {
             onClick={() => setEnabled(!a.enabled)}><span className="knob" />{a.enabled ? 'On' : 'Off'}</button>
         </div>
         <div className="panel-b">
-          {msg && <div className="banner ok">{msg}</div>}
+          <Toast msg={msg} err={/fail|error|invalid|no chats|not /i.test(msg)} />
           <p className="note" style={{ marginTop: 0 }}>Set up the rule below and save it. Use the switch above to pause or resume alerts anytime.</p>
           <div className="field"><label>Notify me on these signals</label>
             <div className="row" style={{ gap: 8 }}>

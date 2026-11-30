@@ -16,6 +16,7 @@ from radar.utils import now_ist
 from .. import watchpins
 from ..auth import require_admin, require_user
 from ..db import get_db
+from ..listing import apply_sort
 from ..models import SmartPick, User
 
 router = APIRouter(prefix='/api/smart-watchlist', tags=['watchlist'])
@@ -173,7 +174,7 @@ def generate_smart_picks(db: Session, user: User, state: dict) -> None:
 
 @router.get('')
 def list_picks(user: User = Depends(require_user), db: Session = Depends(get_db),
-               q: str = '', bias: str = '', page: int = Query(1, ge=1),
+               q: str = '', bias: str = '', sort: str = 'relevance', page: int = Query(1, ge=1),
                page_size: int = Query(20, ge=1, le=100)):
     seed_demo_picks(db, user)
     # Refresh today's shortlist from the user's effective feed, and always sync pinned stocks
@@ -194,9 +195,15 @@ def list_picks(user: User = Depends(require_user), db: Session = Depends(get_db)
         query = query.filter(SmartPick.symbol.ilike(f'%{q}%'))
     if bias:
         query = query.filter(SmartPick.bias == bias)
-    # Pinned first, then focus, then alphabetical.
+    # Whitelisted sorts (client sends a key). Default 'relevance' = pinned first, then focus, then
+    # alphabetical (the original ordering); 'symbol' and 'focus' are offered as alternatives.
     pinned_first = case((SmartPick.source == 'pinned', 0), else_=1)
-    query = query.order_by(pinned_first, SmartPick.focus.desc(), SmartPick.symbol)
+    picks_sort = {
+        'relevance': (pinned_first, SmartPick.focus.desc(), SmartPick.symbol),
+        'symbol': (SmartPick.symbol,),
+        'focus': (SmartPick.focus.desc(), SmartPick.symbol),
+    }
+    query = apply_sort(query, sort, picks_sort, 'relevance')
     total = query.count()
     items = query.offset((page - 1) * page_size).limit(page_size).all()
     return {'items': [p.public() for p in items], 'total': total, 'page': page,

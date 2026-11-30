@@ -16,10 +16,22 @@ from radar.utils import IST, now_ist
 
 from ..auth import require_user
 from ..db import get_db
+from ..listing import apply_sort, envelope, paginate
 from ..models import Order, SignalLog, User
 from .trading import compute_pnl, seed_demo_orders
 
 router = APIRouter(tags=['insights'])
+
+# The two states that represent an actual, tradeable signal (vs. pre-signals like READY/
+# BREAKOUT_PENDING). The "Tradeable only" view and the nav 'new' dot both key off this set.
+TRADEABLE_STATES = ('CONFIRMED', 'RETEST_READY')
+
+# Whitelisted journal sorts (the client sends a key, never a column). Default is newest-first by
+# time added; score is offered as an alternative. Each falls back to a stable tiebreak.
+_JOURNAL_SORT = {
+    'time': (SignalLog.ts.desc(), SignalLog.id.desc()),
+    'score': (SignalLog.score.desc(), SignalLog.ts.desc()),
+}
 
 
 @router.get('/api/insights')
@@ -110,18 +122,23 @@ def _acted_symbols(db, user_id, day):
 
 @router.get('/api/journal')
 def journal(user: User = Depends(require_user), db: Session = Depends(get_db),
-            day: str = '', q: str = '', side: str = '',
+            day: str = '', q: str = '', side: str = '', view: str = 'all', sort: str = 'time',
             page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
-    """The day's opportunities (what the radar flagged) + whether the user acted on each."""
+    """The day's opportunities (what the radar flagged) + whether the user acted on each.
+
+    Fully server-driven: the `view` (all | tradeable), `side`, `q` search and `sort` are all applied
+    in the DB, and only the requested page is returned — so a 'Tradeable only' page is a full page of
+    tradeable rows, never 3-of-25 after a browser-side filter."""
     day = day or now_ist().date().isoformat()
     query = db.query(SignalLog).filter_by(user_id=user.id, day=day)
     if q:
         query = query.filter(SignalLog.symbol.ilike(f'%{q}%'))
     if side:
         query = query.filter(SignalLog.side == side.upper())
-    query = query.order_by(SignalLog.score.desc(), SignalLog.symbol)
-    total = query.count()
-    items = query.offset((page - 1) * page_size).limit(page_size).all()
+    if view == 'tradeable':
+        query = query.filter(SignalLog.state.in_(TRADEABLE_STATES))
+    query = apply_sort(query, sort, _JOURNAL_SORT, 'time')
+    total, items = paginate(query, page, page_size)
     acted = _acted_symbols(db, user.id, day)
 
     def row(s):
@@ -130,12 +147,12 @@ def journal(user: User = Depends(require_user), db: Session = Depends(get_db),
                 'side': s.side, 'state': s.state, 'score': s.score, 'entry': s.entry,
                 'stop': s.stop, 'target': s.target, 'net_rr': s.net_rr, 'rvol': s.rvol,
                 'provisional': bool(s.provisional), 'note': s.note, 'outcome': s.outcome,
+                'via': getattr(s, 'strategy', None) or 'ORB',
                 'timeline': s.timeline or [], 'acted': sym_short in acted}
 
     days = [d[0] for d in db.query(SignalLog.day).filter_by(user_id=user.id)
             .distinct().order_by(SignalLog.day.desc()).limit(30).all() if d[0]]
-    return {'items': [row(s) for s in items], 'total': total, 'page': page,
-            'page_size': page_size, 'day': day, 'days': days}
+    return envelope(total, page, page_size, items=[row(s) for s in items], day=day, days=days)
 
 
 @router.get('/api/audit.csv')

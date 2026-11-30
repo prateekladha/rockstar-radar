@@ -12,8 +12,16 @@ from sqlalchemy.orm import Session
 
 from ..auth import require_user
 from ..db import get_db
+from ..listing import apply_sort
 from ..models import BrokerConnection, Order, User
 from ..watchpins import bare as _bare
+
+# Whitelisted order-history sorts (client sends a key, never a column). Default newest-first.
+_ORDERS_SORT = {
+    'time': (Order.created_at.desc(), Order.id.desc()),
+    'pnl': (Order.pnl.desc(), Order.created_at.desc()),
+    'rr': (Order.result_r.desc(), Order.created_at.desc()),
+}
 
 router = APIRouter(prefix='/api', tags=['trading'])
 
@@ -265,7 +273,7 @@ async def cancel_order(oid: int, user: User = Depends(require_user), db: Session
 
 @router.get('/orders')
 def list_orders(user: User = Depends(require_user), db: Session = Depends(get_db),
-                q: str = '', status: str = '', side: str = '', mode: str = '',
+                q: str = '', status: str = '', side: str = '', mode: str = '', sort: str = 'time',
                 page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
     seed_demo_orders(db, user)
     query = _scope(db.query(Order).filter_by(user_id=user.id), user, mode)
@@ -275,7 +283,7 @@ def list_orders(user: User = Depends(require_user), db: Session = Depends(get_db
         query = query.filter(Order.status == status)
     if side:
         query = query.filter(Order.side == side.upper())
-    query = query.order_by(Order.created_at.desc())
+    query = apply_sort(query, sort, _ORDERS_SORT, 'time')
     total, items = _paginate(query, page, page_size)
     return {'items': [o.public() for o in items], 'total': total, 'page': page, 'page_size': page_size}
 

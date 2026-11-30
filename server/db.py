@@ -105,6 +105,7 @@ _ADDED_COLUMNS = {
     },
     'signal_logs': {
         'day': 'VARCHAR(10)',
+        "strategy": "VARCHAR(8) DEFAULT 'ORB'",   # ORB | SMC — the journal 'via' column
     },
     'orders': {
         'broker_order_id': 'VARCHAR(64)',

@@ -8,6 +8,7 @@ export default function Watchlist() {
   const [data, setData] = useState(null)
   const [q, setQ] = useState('')
   const [bias, setBias] = useState('')
+  const [sort, setSort] = useState('relevance')   // server-side: relevance | symbol | focus
   const [page, setPage] = useState(1)
   const [chartSym, setChartSym] = useState(null)
   const [pins, setPins] = useState(null)
@@ -16,11 +17,11 @@ export default function Watchlist() {
   const [pinBusy, setPinBusy] = useState(false)
 
   const load = async () => {
-    const p = new URLSearchParams({ q, bias, page, page_size: 10 })
+    const p = new URLSearchParams({ q, bias, sort, page, page_size: 10 })
     setData(await api('/api/smart-watchlist?' + p.toString()))
   }
   const loadPins = async () => { setPins(await api('/api/smart-watchlist/pins')) }
-  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t) }, [q, bias, page])
+  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t) }, [q, bias, sort, page])
   useEffect(() => { loadPins() }, [])
 
   const addPin = async () => {
@@ -51,6 +52,9 @@ export default function Watchlist() {
           <Select value={bias} onChange={v => { setPage(1); setBias(v) }} options={[
             { value: '', label: 'All biases' }, { value: 'long', label: 'Long' },
             { value: 'short', label: 'Short' }, { value: 'both', label: 'Two-way' }]} />
+          <Select value={sort} onChange={v => { setPage(1); setSort(v) }} width={150} options={[
+            { value: 'relevance', label: 'Relevance' }, { value: 'symbol', label: 'Symbol A–Z' },
+            { value: 'focus', label: 'Focus' }]} />
           <span className="spring" /><span className="hint">{data.total} ideas</span>
         </div>
       </div>

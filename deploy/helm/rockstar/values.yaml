@@ -16,6 +16,14 @@ letsencryptEmail: ""    # cert-manager ACME registration
 # Non-secret app config shared by both pods.
 publicBaseUrl: ""       # https://<domain>
 
+# Owner/support Telegram bot (daily P&L roll-up + reconnect reminders). OFF by default. To enable:
+#   1. Create OCI Vault secrets  rockstar-radar-support-telegram-bot-token  and
+#      rockstar-radar-support-telegram-chat-id  with the bot token / chat id.
+#   2. Set supportBot.enabled=true and redeploy. (ESO then syncs them into env on the scanner pod.)
+# Per-user daily P&L DMs do NOT depend on this — they use each user's own alert bot.
+supportBot:
+  enabled: true   # vault secrets rockstar-radar-support-telegram-{bot-token,chat-id} created 2026-11-30
+
 # Namespace fence for the SHARED cluster (co-tenant with dt-telekom prod). Headroom for web+scanner
 # while capping a runaway. Disable only on a dedicated cluster.
 resourceQuota:

@@ -28,6 +28,12 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
   valueFrom: { secretKeyRef: { name: rockstar-secrets, key: google-client-secret } }
 - name: INTERNAL_TOKEN
   valueFrom: { secretKeyRef: { name: rockstar-secrets, key: internal-token } }
+{{- if .Values.supportBot.enabled }}
+- name: SUPPORT_TELEGRAM_BOT_TOKEN
+  valueFrom: { secretKeyRef: { name: rockstar-secrets, key: support-telegram-bot-token } }
+- name: SUPPORT_TELEGRAM_CHAT_ID
+  valueFrom: { secretKeyRef: { name: rockstar-secrets, key: support-telegram-chat-id } }
+{{- end }}
 {{- end -}}
 
 {{- define "rockstar.podSecurity" -}}

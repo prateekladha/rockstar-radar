@@ -262,8 +262,13 @@ def api_activity(user: User = Depends(require_user), db: Session = Depends(get_d
     indexed MAX queries; polled from the nav."""
     from sqlalchemy import func
     from .models import Order, SignalLog
+    from .routers.insights import TRADEABLE_STATES
     trades = db.query(func.max(Order.id)).filter(Order.user_id == user.id).scalar()
-    journal = db.query(func.max(SignalLog.id)).filter(SignalLog.user_id == user.id).scalar()
+    # The Journal defaults to the 'Tradeable only' view, so the dot must light only on a new
+    # tradeable (CONFIRMED/RETEST_READY) row — not on READY/BREAKOUT_PENDING pre-signals the user
+    # isn't watching for on that tab.
+    journal = (db.query(func.max(SignalLog.id))
+               .filter(SignalLog.user_id == user.id, SignalLog.state.in_(TRADEABLE_STATES)).scalar())
     return {'trades': int(trades or 0), 'journal': int(journal or 0)}
 
 

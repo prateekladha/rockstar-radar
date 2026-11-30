@@ -33,24 +33,27 @@ def _s(v):
     return None if v is None else str(v)
 
 
-def record_opportunities(db: Session, user_id: int, state: dict) -> None:
-    """Upsert today's actionable opportunities for this user (dedup by symbol+side, keep the
-    highest-priority state reached and the latest levels). Best-effort; never raises to the caller."""
+def record_opportunities(db: Session, user_id: int, state: dict, strategy: str = 'ORB') -> None:
+    """Upsert today's actionable opportunities for this user (dedup by symbol+side+strategy, keep the
+    highest-priority state reached and the latest levels). `strategy` tags the row's origin (ORB | SMC)
+    for the journal's 'via' column, and keeps an ORB and an SMC row for the same stock separate.
+    Best-effort; never raises to the caller."""
     rows = [r for r in (state.get('all') or []) if r.get('state') in ACTIONABLE]
     if not rows:
         return
     day = now_ist().date().isoformat()
-    existing = {(s.symbol, s.side): s for s in
+    # Keyed by (symbol, side, strategy) so an ORB and an SMC signal on the same stock never collide.
+    existing = {(s.symbol, s.side, getattr(s, 'strategy', None) or 'ORB'): s for s in
                 db.query(SignalLog).filter_by(user_id=user_id, day=day).all()}
     changed = False
     for r in rows:
-        key = (r.get('symbol'), r.get('side'))
+        key = (r.get('symbol'), r.get('side'), strategy)
         state_name = r.get('state')
         prev = existing.get(key)
         if prev is None:
             db.add(SignalLog(
                 user_id=user_id, day=day, symbol=r.get('symbol'), side=r.get('side'),
-                state=state_name, score=r.get('score') or 0,
+                state=state_name, score=r.get('score') or 0, strategy=strategy,
                 entry=_s(r.get('entry')), stop=_s(r.get('stop')), target=_s(r.get('target')),
                 net_rr=_s(r.get('net_rr')), rvol=_s(r.get('rvol')),
                 qty=r.get('qty'), provisional=1 if r.get('provisional') else 0,
@@ -133,15 +136,43 @@ def apply_prerequisite_filters(opportunities: list, user: User, strategy: str = 
     return filtered, rejected
 
 
-def sweep(db: Session) -> int:
-    """Server-side opportunity journaling — records each user's actionable opportunities to SignalLog
-    on the scheduler's cadence, so the daily history is captured even when the user's browser is
-    closed (the GET /api/radar journaling it replaces only ran while someone was polling).
+# Journal an SMC setup only once it's high-conviction (so the journal isn't flooded with marginal
+# order-block touches). Mirrors the default auto-trade SMC score gate.
+SMC_JOURNAL_MIN_SCORE = 70
 
-    Read-only on the feed: uses scanners.effective_feed, which NEVER starts a scanner — it journals
-    against whatever scanner is already running (started by the scheduler / order engine). Mirrors the
-    radar endpoint: same per-user prerequisite filter on the ORB opportunity list. Returns the number
-    of users whose journal advanced."""
+
+def _smc_journal_rows(smc: dict) -> list[dict]:
+    """Map high-conviction SMC opportunities (score >= threshold, with a LONG/SHORT trade plan) to
+    journal rows shaped like ORB rows. State is 'CONFIRMED' so they sit in the 'Tradeable only' view
+    beside ORB confirmations; the 'via' tag (SMC) and the score tell them apart."""
+    rows = []
+    for o in (smc.get('opportunities') or []):
+        try:
+            score = int(o.get('score') or 0)
+        except (TypeError, ValueError):
+            continue
+        if score < SMC_JOURNAL_MIN_SCORE:
+            continue
+        plan = o.get('trade') or {}
+        side = plan.get('side')
+        if side not in ('LONG', 'SHORT'):
+            continue   # no tradeable plan (e.g. equilibrium zone) -> not journaled
+        rows.append({'symbol': o.get('symbol'), 'side': side, 'state': 'CONFIRMED', 'score': score,
+                     'entry': plan.get('entry'), 'stop': plan.get('stop'), 'target': plan.get('target'),
+                     'net_rr': plan.get('rr'), 'rvol': None, 'provisional': 0,
+                     'reason': o.get('note') or 'SMC order-block setup'})
+    return rows
+
+
+def sweep(db: Session) -> int:
+    """Server-side opportunity journaling — records each user's actionable opportunities (ORB and SMC)
+    to SignalLog on the scheduler's cadence, so the daily history is captured even when the user's
+    browser is closed (the GET /api/radar journaling it replaces only ran while someone was polling).
+
+    Read-only on the feed: uses scanners.effective_feed / scanners.smc_state, which NEVER start a
+    scanner — it journals against whatever scanner is already running (started by the scheduler / order
+    engine). ORB rows get the per-user prerequisite filter; SMC rows are gated by score. Returns the
+    number of users whose journal advanced."""
     from . import scanners
     n = 0
     for user in db.query(User).all():
@@ -149,12 +180,22 @@ def sweep(db: Session) -> int:
             cc, state = scanners.effective_feed(db, user)
             if cc is None or not state or state.get('offline'):
                 continue
+            advanced = False
             opps = state.get('all') or []
-            if not opps:
-                continue
-            filtered, _ = apply_prerequisite_filters(opps, user, 'ORB')
-            record_opportunities(db, user.id, {'all': filtered})
-            n += 1
+            if opps:
+                filtered, _ = apply_prerequisite_filters(opps, user, 'ORB')
+                record_opportunities(db, user.id, {'all': filtered}, strategy='ORB')
+                advanced = True
+            # Also journal high-conviction SMC setups under a separate 'via' tag (read-only SMC state).
+            try:
+                smc_rows = _smc_journal_rows(scanners.smc_state(db, user))
+                if smc_rows:
+                    record_opportunities(db, user.id, {'all': smc_rows}, strategy='SMC')
+                    advanced = True
+            except Exception as e:   # SMC journaling must never break the ORB sweep
+                print(f'[journal] SMC sweep skipped for user {user.id}: {type(e).__name__}: {e}')
+            if advanced:
+                n += 1
         except Exception as e:     # one user's failure must never stop the others
             db.rollback()
             print(f'[journal] sweep failed for user {user.id}: {type(e).__name__}: {e}')
