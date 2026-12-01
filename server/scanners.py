@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from radar import health
 from radar import universe as U
 from radar.control import ControlCenter
-from radar.utils import IST, now_ist
+from radar.utils import IST, market_dt, now_ist
 
 from . import watchpins
 from .crypto import decrypt
@@ -399,14 +399,12 @@ def _auth_failed_health(conn: BrokerConnection) -> dict | None:
 
 
 def _rate_limited_health(conn: BrokerConnection) -> dict | None:
-    """The scanner's last health IF it says the broker API was rate-limited today."""
+    """The scanner's last health IF the broker API was rate-limited DURING today's session. A marker
+    from the overnight/pre-market window (e.g. an after-market scanner roll's warmup) is stale — FYERS's
+    daily quota resets each day — so it must not block today's start. Boundary = today's 09:15 open."""
     h = health.read_health(f'u{conn.user_id}')
-    if not h or not h.get('rate_limited'):
-        return None
-    h_at = health.health_at(h)
-    if h_at and h_at.astimezone(IST).date() != now_ist().date():
-        return None   # a prior day's limit; today is fresh
-    return h
+    session_open = market_dt(now_ist().date(), '09:15')   # NSE regular open; quota is fresh before this
+    return h if health.rate_limit_active(h, session_open) else None
 
 
 def _start_failed_health(conn: BrokerConnection) -> dict | None:

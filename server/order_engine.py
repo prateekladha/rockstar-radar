@@ -71,11 +71,17 @@ def mark_closed(order: Order, exit_price: float, note: str | None = None,
 
 
 def _entry_triggered(order: Order, px: float) -> bool:
-    """Breakout/touch entry: a LONG fills once the market trades at/through the entry from below,
-    a SHORT once it trades at/through from above. (Entry already passed -> fills on the next tick.)"""
+    """LIMIT entry (option B): fill ONLY when the market reaches the entry LEVEL from the correct side,
+    at that level — never by chasing a price that has already run past it.
+
+    A LONG (buy-limit) fills when the market is at or BELOW entry; a SHORT (sell-limit) at or ABOVE entry.
+    This is what the real market does: you cannot buy below / sell above your limit, and once price has
+    blown past the level you simply don't get the stale level — you cannot short at 1924 when the market
+    is already 1919. If the level is never reached, the order rests unfilled (a missed entry — the honest
+    outcome of a limit you didn't get), rather than chasing CMP."""
     if order.side == 'LONG':
-        return px >= order.entry
-    return px <= order.entry
+        return px <= order.entry
+    return px >= order.entry
 
 
 def _exit_hit(order: Order, px: float):
@@ -278,8 +284,10 @@ def process_paper(order: Order, px: float, cfg: dict | None = None, now_ist_dt=N
     if order.status == 'pending':
         if _entry_triggered(order, px):
             order.status = 'open'
-            # Realistic entry: you cross the spread, so the fill is worse than the trigger by `slip` bps.
-            order.fill_price = _apply_slippage(order.entry, order.side, slip, 'entry')
+            # A resting LIMIT fills AT its price (or better) — you don't cross the spread to get in — so
+            # the fill is the entry level, with no adverse entry slippage. (Exit/stop slippage still
+            # applies, since those are market-ish fills.)
+            order.fill_price = order.entry
             order.filled_at = datetime.utcnow()
             if order.init_stop is None:
                 order.init_stop = order.stop   # capture the ORIGINAL stop for 1R math

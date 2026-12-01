@@ -1,0 +1,59 @@
+{{- if .Values.cronJobs.enabled }}
+# P5 (Scanner Architecture v2) — the in-process scheduler's STATELESS periodic tasks as Kubernetes
+# CronJobs (IST-scheduled; the task itself guards NSE holidays via radar.utils.is_market_day). Each runs
+# `python -m server.tasks <name>` — the exact same functions server/scheduler.py calls. When enabled, the
+# scanner runs with RADAR_SCHED=0 (scanner.yaml) so the schedule isn't driven twice.
+#
+# NOTE: start-scanners + supervise are deliberately NOT here — they manage the per-owner scan lifecycle,
+# which belongs to the scanner-service controller (per-owner Jobs), not a fire-and-forget CronJob.
+{{- $top := . }}
+{{- range $cj := list
+    (dict "name" "remind-logins"  "schedule" "45 8 * * 1-5")
+    (dict "name" "daily-pnl"      "schedule" "35 15 * * 1-5")
+    (dict "name" "eod-cleanup"    "schedule" "45 15 * * 1-5")
+    (dict "name" "sweep-alerts"   "schedule" "*/1 9-15 * * 1-5")
+    (dict "name" "sweep-journal"  "schedule" "*/1 9-15 * * 1-5")
+    (dict "name" "reconcile-sims" "schedule" "*/5 * * * *")
+}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: task-{{ $cj.name }}
+  labels:
+    app: task-{{ $cj.name }}
+    {{- include "rockstar.labels" $top | nindent 4 }}
+spec:
+  schedule: {{ $cj.schedule | quote }}
+  timeZone: "Asia/Kolkata"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 120
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        metadata: { labels: { app: task-{{ $cj.name }} } }
+        spec:
+          restartPolicy: Never
+          imagePullSecrets: [{ name: ocir-pull }]
+          {{- include "rockstar.podSecurity" $top | nindent 10 }}
+          containers:
+            - name: task
+              image: {{ $top.Values.image.repository }}:{{ $top.Values.image.tag }}
+              imagePullPolicy: {{ $top.Values.image.pullPolicy }}
+              command: ["python", "-m", "server.tasks", {{ $cj.name | quote }}]
+              env:
+                {{- include "rockstar.commonEnv" $top | nindent 16 }}
+                - { name: RADAR_SCHED, value: "0" }
+                - { name: RADAR_ORDER_ENGINE, value: "0" }
+                - { name: RADAR_SIM_WORKER, value: "0" }
+                - { name: SCANNER_HOST, value: "scanner" }
+              resources:
+                requests: { cpu: "50m", memory: "128Mi" }
+                limits:   { memory: "512Mi" }
+              {{- include "rockstar.containerSecurity" $top | nindent 14 }}
+{{- end }}
+{{- end }}

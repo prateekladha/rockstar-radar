@@ -1,0 +1,45 @@
+{{- if .Values.orderEngine.enabled }}
+# P4 (Scanner Architecture v2) — the paper order engine as its OWN Deployment, decoupled from the
+# scanner. A scanner roll no longer restarts trading, and vice versa. It reads radar/SMC state from the
+# scanner via SCANNER_HOST (same proxy path the web pod uses) and writes Orders to the DB. Continuous
+# loop (NOT a CronJob — stop/target enforcement must be prompt). Order state lives in Oracle (Orders),
+# so eviction is harmless: on restart it resumes from the DB. When this is enabled, scanner.yaml stops
+# running the order engine (RADAR_ORDER_ENGINE=0 there) so exactly one instance runs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-engine
+  labels:
+    app: order-engine
+    {{- include "rockstar.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy: { type: Recreate }   # singleton — one order engine, never two (would double-trade)
+  selector: { matchLabels: { app: order-engine } }
+  template:
+    metadata:
+      labels: { app: order-engine }
+    spec:
+      imagePullSecrets: [{ name: ocir-pull }]
+      {{- include "rockstar.podSecurity" . | nindent 6 }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: order-engine
+          image: {{ .Values.image.repository }}:{{ .Values.image.tag }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            {{- include "rockstar.commonEnv" . | nindent 12 }}
+            - { name: RADAR_ORDER_ENGINE, value: "1" }   # owns the paper order engine loop
+            - { name: RADAR_SCHED, value: "0" }          # not the scheduler (scanner owns it)
+            - { name: RADAR_SIM_WORKER, value: "0" }     # not the sim worker
+            - { name: SCANNER_HOST, value: "scanner" }   # read radar/SMC state from the scanner Service
+            - { name: HOST, value: "0.0.0.0" }
+            - { name: PORT, value: "8080" }
+          ports: [{ name: http, containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10, timeoutSeconds: 3 }
+          livenessProbe:  { httpGet: { path: /healthz, port: http }, periodSeconds: 20, failureThreshold: 3 }
+          startupProbe:   { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
+          resources: {{- toYaml .Values.orderEngine.resources | nindent 12 }}
+          {{- include "rockstar.containerSecurity" . | nindent 10 }}
+{{- end }}

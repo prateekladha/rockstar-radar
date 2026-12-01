@@ -50,8 +50,11 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             {{- include "rockstar.commonEnv" . | nindent 12 }}
-            - { name: RADAR_SCHED, value: "1" }        # owns the market-open scheduler + supervisor
-            - { name: RADAR_ORDER_ENGINE, value: "1" } # owns the paper order engine
+            # P5: when CronJobs own the schedule, the scanner stops running the in-process scheduler.
+            - { name: RADAR_SCHED, value: {{ if .Values.cronJobs.enabled }}"0"{{ else }}"1"{{ end }} }        # market-open scheduler + supervisor
+            # P4: when the order-engine Deployment is enabled it owns the order engine, so the scanner
+            # stops running it (exactly one instance). Default (flag off) = unchanged, scanner runs it.
+            - { name: RADAR_ORDER_ENGINE, value: {{ if .Values.orderEngine.enabled }}"0"{{ else }}"1"{{ end }} }
             # SCANNER_HOST intentionally unset -> runs scanners locally and serves /internal
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }

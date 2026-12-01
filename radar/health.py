@@ -96,3 +96,23 @@ def generic_failure_active(health: dict | None, token_refreshed_at, now: datetim
             return False  # logged in after the failure — allow a fresh attempt
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     return (now - at).total_seconds() <= window_secs
+
+
+def rate_limit_active(health: dict | None, session_open: datetime) -> bool:
+    """True when a rate-limit brake should still block starting the scanner.
+
+    The FYERS daily quota resets each trading day, so a rate-limit marker only counts if it was written
+    AT/AFTER today's market open — i.e. during today's live session. Off-hours warmups (e.g. an
+    after-market scanner roll) can write a marker in the overnight/pre-market window that is stale by the
+    open and must NOT block the new day. `session_open` is today's market-open instant.
+
+    This replaces the old same-calendar-date check, which broke because a late-UTC-evening timestamp
+    (e.g. 19:06 UTC) maps to the NEXT IST calendar date and so was misread as "today's" limit.
+    """
+    if not health or not health.get('rate_limited'):
+        return False
+    at = health_at(health)
+    if at is None:
+        return True   # unknown time → be conservative and treat as active
+    so = session_open if session_open.tzinfo else session_open.replace(tzinfo=timezone.utc)
+    return at >= so

@@ -583,10 +583,27 @@ def start_live(config: dict, selection_path: Path, port: int):
         bar_minutes=engine.bar_minutes,
         on_bar=on_bar_completed)
 
+    # v2 P1 (Scanner Architecture v2): optionally capture every raw tick to the append-only store.
+    # NON-BLOCKING and best-effort — it can never stall or alter the live engine path. OFF by default
+    # (RADAR_TICK_CAPTURE=1 to enable) until verified against a live session.
+    _tick_log = None
+    if os.environ.get('RADAR_TICK_CAPTURE') == '1':
+        try:
+            from .tickstore import TickLog
+            _ts_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(
+                Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
+            _tick_log = TickLog(_ts_dir)
+            print(f'[tickstore] tick capture ON -> {_ts_dir}')
+        except Exception as e:
+            print(f'[tickstore] capture init failed (non-critical): {type(e).__name__}: {e}')
+            _tick_log = None
+
     def on_tick(t):
         engine.update_tick(t)      # intrabar WATCH/READY/BREAKOUT_PENDING early warning
         smc_engine.process_tick(t.symbol, t)  # Update SMC with current price
         builder.add_tick(t)        # roll completed bars -> provisional confirmation
+        if _tick_log is not None:
+            _tick_log.append(t)    # v2 P1: best-effort, non-blocking capture (never blocks the feed)
 
     # FYERS WebSocket can run in a background SDK-owned thread.
     def run_socket():

@@ -1,0 +1,41 @@
+{{- if .Values.scanJobs.enabled }}
+# P5 (Scanner Architecture v2) — RBAC for the scanner-service to manage per-owner scan Jobs.
+# Least-privilege, namespace-scoped: it may create/list/delete Jobs (and read their pods/logs for
+# health), nothing cluster-wide. The scanner-service Deployment runs as this ServiceAccount.
+# OFF by default — enabled during the controlled P5 rollout alongside the controller.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scanner-service
+  labels:
+    app: scanner-service
+    {{- include "rockstar.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: scan-jobs-manager
+  labels:
+    {{- include "rockstar.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: scanner-service-scan-jobs
+  labels:
+    {{- include "rockstar.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: scanner-service
+roleRef:
+  kind: Role
+  name: scan-jobs-manager
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

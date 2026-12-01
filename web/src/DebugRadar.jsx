@@ -61,38 +61,40 @@ export default function DebugRadar() {
         </div>
 
         <div className="panel-b" style={{ padding: 20 }}>
-          <form onSubmit={handleSubmit} style={{ display: 'flex', gap: 10, marginBottom: 20, alignItems: 'flex-end' }}>
-            <div className="field" style={{ flex: 1 }}>
-              <label>Stock Symbol</label>
-              <input
-                type="text"
-                value={symbol}
-                onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-                placeholder="e.g., RELIANCE, TCS, INFY"
-                disabled={loading}
-                style={{
-                  width: '100%',
-                  padding: '10px 12px',
-                  fontSize: 14,
-                  border: '1px solid #2a3650',
-                  borderRadius: 8,
-                  background: '#0b1020',
-                  color: '#f2f6ff'
-                }}
-              />
-              <div className="hint" style={{ marginTop: 6, fontSize: 11 }}>
-                Enter symbol name (RELIANCE) or full format (NSE:RELIANCE-EQ)
+          <form onSubmit={handleSubmit} style={{ marginBottom: 20 }}>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
+              <div className="field" style={{ flex: 1 }}>
+                <label>Stock Symbol</label>
+                <input
+                  type="text"
+                  value={symbol}
+                  onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+                  placeholder="e.g., RELIANCE, TCS, INFY"
+                  disabled={loading}
+                  style={{
+                    width: '100%',
+                    padding: '10px 12px',
+                    fontSize: 14,
+                    border: '1px solid #2a3650',
+                    borderRadius: 8,
+                    background: '#0b1020',
+                    color: '#f2f6ff'
+                  }}
+                />
               </div>
-            </div>
 
-            <button
-              type="submit"
-              className="btn primary"
-              disabled={loading || !symbol.trim()}
-              style={{ padding: '10px 20px', whiteSpace: 'nowrap' }}
-            >
-              {loading ? 'Analyzing...' : 'Analyze Stock'}
-            </button>
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={loading || !symbol.trim()}
+                style={{ padding: '10px 20px', whiteSpace: 'nowrap' }}
+              >
+                {loading ? 'Analyzing...' : 'Analyze Stock'}
+              </button>
+            </div>
+            <div className="hint" style={{ marginTop: 6, fontSize: 11 }}>
+              Enter symbol name (RELIANCE) or full format (NSE:RELIANCE-EQ)
+            </div>
           </form>
 
           {error && (

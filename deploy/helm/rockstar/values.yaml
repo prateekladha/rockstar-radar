@@ -66,3 +66,25 @@ simWorker:
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits:   { memory: 768Mi }
+
+# P4 (Scanner Architecture v2): run the paper order engine as its own Deployment, decoupled from the
+# scanner. OFF by default = unchanged (the scanner runs the order engine, as today). Enable only after
+# the controlled rollout — when true, scanner.yaml sets RADAR_ORDER_ENGINE=0 so exactly one runs.
+orderEngine:
+  enabled: false
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits:   { memory: 768Mi }
+
+# P5 (Scanner Architecture v2): run the scheduler's stateless periodic tasks as CronJobs instead of the
+# in-process loop. OFF by default = unchanged (the scanner runs the in-process scheduler). When true,
+# scanner.yaml sets RADAR_SCHED=0 so the schedule isn't driven twice.
+cronJobs:
+  enabled: false
+
+# P5 (Scanner Architecture v2): per-owner scan Jobs managed by the scanner-service controller (replaces
+# the in-pod subprocess model). OFF by default. Enabling provisions the RBAC the controller needs; the
+# controller + KubeJobManager are rolled out and verified on the cluster, not blind. See
+# docs/SCANNER_ARCHITECTURE_V2.md (P5) and docs/V2_BUILD_STATUS.md.
+scanJobs:
+  enabled: false
