@@ -50,6 +50,27 @@ helm-validated, needs cluster rollout.
 - 🏗️ **RBAC** `deploy/helm/.../scan-jobs-rbac.yaml` (ServiceAccount+Role+RoleBinding, helm-validated).
   Flag `scanJobs.enabled` (OFF).
 
+## Session 2 additions (2026-12-01 evening — moving P1/P2 to verifiable)
+- ✅ **Tick capture turned ON** for the live session: Helm `tickCapture.enabled: true` → `RADAR_TICK_CAPTURE=1`
+  on the scanner, writing to the PVC (`/app/data/tickstore`). Needs a scanner roll to take effect; then
+  tomorrow's session produces real tick data.
+- ✅ **Completeness report** `server/ticklog.py` (`python -m server.ticklog <day>`) — per-symbol tick/bar
+  coverage vs the session grid; the gate that capture is whole before replay is trusted. Tested.
+- ✅ **Fidelity gate runner** `server/fidelity.py` (`python -m server.fidelity <day> <user_id>`) — replays
+  a captured day (restoring the SAME baselines via the existing `baseline_<day>.json`) and diffs the best
+  ORB state per symbol against the live SignalLog. Pure state-extraction tested; full run validates against
+  real data tomorrow. **This is the P2 gate** — flip `RADAR_REPLAY_RESTORE` only when its diff is clean.
+- Deferred: OCI object-store backend (needs the `oci` SDK added to the image + rebuild; PVC capture is
+  enough to verify replay meanwhile).
+
+## Tomorrow (the path from "code" to "verified")
+1. **During the session:** capture runs (once the scanner is rolled with `tickCapture` on).
+2. **After close:** `python -m server.ticklog <day>` → confirm capture is complete (few/no gaps).
+3. Then `python -m server.fidelity <day> 1` → read the replay-vs-live diff.
+4. **If clean:** wire the boot cutover + flip `RADAR_REPLAY_RESTORE` → P2 done, mid-session deploys become
+   non-destructive. **If dirty:** the diff names the exact divergence to fix.
+5. The same captured data backtests the limit-entry change (how many fills B keeps vs drops).
+
 ## First steps when you wake (in order)
 1. Review the diffs & commit (your call) — all flags are OFF, so committing changes nothing live.
 2. **P1 live check:** enable `RADAR_TICK_CAPTURE=1` on the scanner for one session → confirm the tick log

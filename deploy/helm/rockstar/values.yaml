@@ -82,6 +82,12 @@ orderEngine:
 cronJobs:
   enabled: false
 
+# P1 (Scanner Architecture v2): capture raw ticks to the append-only log on the scanner PVC. Safe to run
+# (non-blocking, best-effort, never touches the engine). ON so a live session produces data to verify
+# replay (the P2 fidelity gate) and to backtest the limit-entry change. Turn off to stop capturing.
+tickCapture:
+  enabled: true
+
 # P5 (Scanner Architecture v2): per-owner scan Jobs managed by the scanner-service controller (replaces
 # the in-pod subprocess model). OFF by default. Enabling provisions the RBAC the controller needs; the
 # controller + KubeJobManager are rolled out and verified on the cluster, not blind. See

@@ -56,6 +56,11 @@ spec:
             # stops running it (exactly one instance). Default (flag off) = unchanged, scanner runs it.
             - { name: RADAR_ORDER_ENGINE, value: {{ if .Values.orderEngine.enabled }}"0"{{ else }}"1"{{ end }} }
             # SCANNER_HOST intentionally unset -> runs scanners locally and serves /internal
+            {{- if .Values.tickCapture.enabled }}
+            # P1 (Scanner Architecture v2): capture raw ticks to the append-only log on the PVC
+            # (/app/data/tickstore). Non-blocking + best-effort — cannot affect the live engine.
+            - { name: RADAR_TICK_CAPTURE, value: "1" }
+            {{- end }}
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }
           ports: [{ name: http, containerPort: 8080 }]

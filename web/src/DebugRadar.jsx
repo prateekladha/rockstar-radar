@@ -63,7 +63,7 @@ export default function DebugRadar() {
         <div className="panel-b" style={{ padding: 20 }}>
           <form onSubmit={handleSubmit} style={{ marginBottom: 20 }}>
             <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
-              <div className="field" style={{ flex: 1 }}>
+              <div className="field" style={{ flex: 1, marginBottom: 0 }}>
                 <label>Stock Symbol</label>
                 <input
                   type="text"
