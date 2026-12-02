@@ -26,8 +26,8 @@ export default function Insights() {
   return (
     <div>
       <div className="kpis">
-        <Tile label="Running P&L" val={money(s.running_pnl)} cls="live" sub={s.sim ? 'practice · live' : 'this session · live'} />
-        <Tile label="Realised P&L" val={money(s.realised)} sub={s.sim ? 'sim — not booked' : 'booked · ended sessions'} />
+        <Tile label="Running P&L" val={money(s.running_pnl)} num={s.running_pnl} cls="live" sub={s.sim ? 'practice · live' : 'this session · live'} />
+        <Tile label="Realised P&L" val={money(s.realised)} num={s.realised} sub={s.sim ? 'sim — not booked' : 'booked · ended sessions'} />
         <Tile label="Win rate" val={s.win_rate + '%'} cls="accent" sub={`${s.wins}W / ${s.losses}L`} />
         <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub="per trade" />
         <Tile label="Total R" val={s.total_r + 'R'} sub={`cumulative · ${s.trades} trades`} />
@@ -106,8 +106,10 @@ export default function Insights() {
   )
 }
 
-const Tile = ({ label, val, sub, cls }) => (
-  <div className={'kpi ' + (cls || '')}><div className="label">{label}</div><div className="val">{val}</div><div className="sub">{sub}</div></div>
+const Tile = ({ label, val, sub, cls, num }) => (
+  <div className={'kpi ' + (cls || '')}><div className="label">{label}</div>
+    <div className="val" style={num != null ? { color: num >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' } : undefined}>{val}</div>
+    <div className="sub">{sub}</div></div>
 )
 
 function useWidth() {

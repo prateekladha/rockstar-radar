@@ -403,7 +403,10 @@ def price_trade(direction: str, price: float, zones: list[ConfluenceZone], atr: 
     snap = float(cfg.get('entry_snap_atr', 0.5)) * atr
     stop_buf = float(cfg.get('zone_stop_atr_buffer', 0.25)) * atr
     stop_atr = float(cfg.get('zone_stop_atr_mult', 1.0)) * atr
-    min_stop = float(cfg.get('zone_min_stop_atr', 0.5)) * atr
+    # Min stop distance: the larger of an ATR fraction and a % of price — so a confluence level right
+    # next to entry can't produce a 0.2% hair-trigger stop (which noise/slippage kills + over-sizes).
+    min_stop = max(float(cfg.get('zone_min_stop_atr', 0.5)) * atr,
+                   price * float(cfg.get('orb_min_stop_pct', 0.4) or 0) / 100.0)
     cost = price * cost_pct / 100.0
 
     if direction == 'LONG':

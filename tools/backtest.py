@@ -141,6 +141,16 @@ def _manage(p: Pos, bar: Candle, cfg: dict, use_exit_engine: bool):
         if be_r > 0 and not p.be_moved and exit_engine.reached_r(p.side, p.entry, p.init_stop, fav_px, be_r):
             p.stop = p.entry
             p.be_moved = 1
+        # Trailing stop: ratchet the stop behind the best price once past +exit_trail_at_r.
+        trail_at = float(cfg.get('exit_trail_at_r', 0) or 0)
+        trail_dist = float(cfg.get('exit_trail_dist_r', 1.0) or 0)
+        rd = exit_engine.r_distance(p.entry, p.init_stop)
+        if trail_at > 0 and trail_dist > 0 and rd > 0 and \
+                exit_engine.reached_r(p.side, p.entry, p.init_stop, fav_px, trail_at):
+            if p.side == 'LONG':
+                p.stop = max(p.stop, fav_px - trail_dist * rd)
+            else:
+                p.stop = min(p.stop, fav_px + trail_dist * rd)
         elapsed_min = (bar.at - p.opened_at).total_seconds() / 60.0
         if bool(cfg.get('exit_velocity_governor', False)) and exit_engine.velocity_exit(
                 p.side, p.entry, bar.close, p.target, elapsed_min, bar.at,

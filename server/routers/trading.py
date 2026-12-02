@@ -278,6 +278,35 @@ async def update_target(oid: int, request: Request, user: User = Depends(require
     return o.public()
 
 
+@router.post('/orders/{oid}/stop')
+async def update_stop(oid: int, request: Request, user: User = Depends(require_user),
+                      db: Session = Depends(get_db)):
+    """Change the stop of an open position or working order. The auto-exit uses the new stop on its
+    next check. `init_stop` (for R measurement) is unchanged. Does NOT close the position."""
+    o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
+    if o is None:
+        return JSONResponse({'error': 'Order not found.'}, status_code=404)
+    if o.status not in ('open', 'pending'):
+        return JSONResponse({'error': 'Only an open position or a working order can have its stop '
+                             'changed.'}, status_code=400)
+    b = await request.json()
+    try:
+        stop = float(b.get('stop'))
+    except (TypeError, ValueError):
+        return JSONResponse({'error': 'Stop must be a number.'}, status_code=400)
+    if stop <= 0:
+        return JSONResponse({'error': 'Stop must be greater than zero.'}, status_code=400)
+    ref = o.fill_price if o.fill_price is not None else o.entry
+    if ref is not None:
+        if o.side == 'LONG' and stop >= ref:
+            return JSONResponse({'error': f'A LONG stop must be below the entry ({ref}).'}, status_code=400)
+        if o.side == 'SHORT' and stop <= ref:
+            return JSONResponse({'error': f'A SHORT stop must be above the entry ({ref}).'}, status_code=400)
+    o.stop = stop
+    db.commit()
+    return o.public()
+
+
 @router.post('/orders/{oid}/cancel')
 async def cancel_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
     o = db.query(Order).filter_by(id=oid, user_id=user.id, status='pending').first()

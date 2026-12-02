@@ -215,6 +215,56 @@ def seed_smc_with_restored_today(engine, smc_engine) -> int:
     return seeded
 
 
+SMC_MIN_CANDLES = 101   # _analyze_symbol hard-returns below this (50+1+50 swing window)
+
+
+def topup_smc_seed(engine, smc_engine, today: date, config: dict) -> tuple[int, int]:
+    """Safety net against a silently-empty SMC radar after a MID-SESSION restart.
+
+    The primary warm-up (`load_smc_history`) normally seeds each symbol with ~150 prior-session candles
+    from the on-disk cache. But if that cache load doesn't take on a given boot — e.g. it falls through to
+    the live broker fetch and that fetch is rate-limited (the 2026-12-02 outage: 95/100 symbols stuck at
+    ~88 candles, below the 101 gate, so `_analyze_symbol` returned early and the radar sat empty) — the
+    engine is under-seeded and, before this guard, FAILED SILENTLY.
+
+    For every symbol still below SMC_MIN_CANDLES we re-seed from the SAME on-disk cache (API-free, so no
+    rate-limit exposure) merged with today's already-restored bars (`engine.states[*].completed`). Returns
+    (recovered, still_short). Best-effort per symbol; never raises. No-op when nothing is under-seeded."""
+    short = [s for s, st in smc_engine.states.items() if len(st.candles) < SMC_MIN_CANDLES]
+    if not short:
+        return (0, 0)
+    print(f'SMC under-seeded: {len(short)} symbol(s) below {SMC_MIN_CANDLES} candles — '
+          're-seeding from on-disk cache (API-free)...')
+    path = smc_cache_path(today, signal_bar_minutes(config))
+    stored = {}
+    if path.exists():
+        try:
+            stored = json.loads(path.read_text(encoding='utf-8'))
+        except Exception as e:
+            print(f'  SMC cache re-read failed: {type(e).__name__}: {e}')
+    recovered = 0
+    for symbol in short:
+        by_ts = {int(c.at.timestamp()): c for c in smc_engine.states[symbol].candles}
+        for c in stored.get(symbol) or []:          # prior-session history from cache
+            try:
+                cd = Candle(at=datetime.fromisoformat(c['at']), open=c['open'], high=c['high'],
+                            low=c['low'], close=c['close'], volume=c['volume'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            by_ts[int(cd.at.timestamp())] = cd
+        est = engine.states.get(symbol)
+        for c in (getattr(est, 'completed', {}).values() if est else []):   # today's restored bars
+            by_ts[int(c.at.timestamp())] = c
+        merged = [by_ts[k] for k in sorted(by_ts)]
+        if merged:
+            smc_engine.load_historical_candles(symbol, merged)
+        if len(smc_engine.states[symbol].candles) >= SMC_MIN_CANDLES:
+            recovered += 1
+    still_short = sum(1 for s in short if len(smc_engine.states[s].candles) < SMC_MIN_CANDLES)
+    print(f'SMC re-seed: recovered {recovered}/{len(short)}; still short: {still_short}')
+    return (recovered, still_short)
+
+
 def cache_smc_history(adapter: FyersAdapter, symbols: list[str], day: date,
                       config: dict, force: bool = False) -> dict[str, bool]:
     """Pre-fetch and cache SMC historical candles (for warmup phase).
@@ -580,6 +630,25 @@ def start_live(config: dict, selection_path: Path, port: int):
                   '(restart-safe RVOL).')
         except Exception as e:
             print(f'SMC restart-seed failed (non-critical): {type(e).__name__}: {e}')
+
+    # Safety net: if any symbol is still below the 101-candle analysis gate (e.g. the cache load fell
+    # through to a rate-limited live fetch on a mid-session restart), re-seed it from the on-disk cache
+    # (API-free) + today's restored bars — otherwise the SMC radar silently empties. FAIL LOUD if it
+    # can't recover, so an under-seeded engine is visible in health instead of looking like "no setups".
+    try:
+        _recovered, _still_short = topup_smc_seed(engine, smc_engine, today, config)
+        if _still_short:
+            msg = (f'SMC engine UNDER-SEEDED: {_still_short} symbol(s) below {SMC_MIN_CANDLES} candles '
+                   'after warm-up + cache re-seed — their SMC radar rows will be empty until the live '
+                   'feed fills them. Check the prior-session SMC cache / warm-up.')
+            print('WARNING: ' + msg)
+            try:
+                write_health(_scanner_id, ok=True, warmup={'smc_under_seeded': _still_short,
+                             'phase': 'smc-seed'})
+            except Exception:
+                pass
+    except Exception as e:
+        print(f'SMC top-up re-seed failed (non-critical): {type(e).__name__}: {e}')
 
     # Realtime path: aggregate websocket ticks into completed signal-interval candles and feed
     # them as PROVISIONAL bars (confirm ~1s after close). REST history reconciles each one.

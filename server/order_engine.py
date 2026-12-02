@@ -200,6 +200,17 @@ def _parity_ctx(db: Session, user: User, cfg: dict):
     return app_id, token, committed, blocked_manual
 
 
+def _cap_qty(qty: int, entry: float, capital: float, cfg: dict) -> int:
+    """Cap one position's NOTIONAL at `max_position_notional_mult` x capital. Risk-based sizing (qty =
+    max_risk / per-share-risk) blows up when the stop is tight: a tiny per-share risk sizes to a huge
+    notional that eats the whole margin budget and blocks other eligible stocks. Capping the notional
+    keeps each position small enough that several fit. Default 1.0 (notional <= capital). 0 disables."""
+    mult = float(cfg.get('max_position_notional_mult', 1.0) or 0)
+    if mult > 0 and entry > 0 and capital > 0:
+        return min(qty, int(capital * mult / entry))
+    return qty
+
+
 def _gate_entry(cfg: dict, *, app_id, token, side, fy_symbol, qty, entry, turnover_cr,
                 committed: float, paper_capital: float | None = None):
     """All pre-placement parity gates for ONE candidate. Returns the ₹ margin to reserve for it
@@ -262,6 +273,24 @@ def _manage_open_paper(order: Order, px: float, cfg: dict, now_ist_dt) -> bool:
         order.stop = fill
         order.be_moved = 1
         changed = True
+
+    # 2b) TRAILING stop: once past +exit_trail_at_r, ratchet the stop to keep it exit_trail_dist_r x
+    #     (initial risk) behind the best price — so a winner locks in gains instead of giving them all
+    #     back (the lever for a low-win-rate system, esp. runner trades with no fixed target). Never
+    #     moves against the position.
+    trail_at = float(cfg.get('exit_trail_at_r', 0) or 0)   # default OFF: trailing hurt in backtest
+    trail_dist = float(cfg.get('exit_trail_dist_r', 1.0) or 0)
+    risk = abs(fill - order.init_stop)
+    if trail_at > 0 and trail_dist > 0 and risk > 0 \
+            and exit_engine.reached_r(side, fill, order.init_stop, px, trail_at):
+        if side == 'LONG':
+            new_stop = px - trail_dist * risk
+            if order.stop is None or new_stop > order.stop:
+                order.stop, changed = new_stop, True
+        else:
+            new_stop = px + trail_dist * risk
+            if order.stop is None or new_stop < order.stop:
+                order.stop, changed = new_stop, True
 
     # 3) Velocity governor: book the remaining at market when the far target is out of reach in the
     #    time left before the management cutoff (the APL Apollo rule).
@@ -418,6 +447,18 @@ def _auto_trade(db: Session) -> int:
                 continue   # margin gate on but can't read broker -> skip this user's real auto entries
             app_id, token, committed, blocked_manual = ctx
             gate_on = True
+        # Don't re-enter a symbol that already took a STOP (~ -1R) today — the GROWW case: ORB entered,
+        # stopped out, then re-entered the SAME setup (identical 225.6->226.17) and stopped again, two
+        # -1.25R losers. Mirrors the SMC block (smc_block_reentry_after_stop). Config-gated (default on).
+        # Sim re-enters freely so trades keep flowing while watching.
+        stopped_today: set[str] = set()
+        if not u.sim_enabled and bool(cfg.get('orb_block_reentry_after_stop', True)):
+            for so in (db.query(Order)
+                       .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
+                               Order.status == 'closed').all()):
+                if (so.result_r is not None and so.result_r <= -0.9
+                        and so.closed_at and so.closed_at.date() == now_ist().date()):
+                    stopped_today.add(watchpins.bare(so.symbol))
         for r in rows:
             state = r.get('state')
             if trigger == 'CONFIRMED':
@@ -464,12 +505,13 @@ def _auto_trade(db: Session) -> int:
             # flowing while you watch — but NOT after the session has ended.
             if sim_closed:
                 continue
-            if sym in pending_auto or sym in blocked_manual:
+            if sym in pending_auto or sym in blocked_manual or sym in stopped_today:
                 continue
             if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(cfg.get('max_trades_per_symbol', 4) or 4):
                 continue
             rps = abs(entry - stop)
             qty = int(floor(max_risk / rps)) if (max_risk and rps) else 0
+            qty = _cap_qty(qty, entry, capital, cfg)   # don't let one tight-stop trade eat the budget
             if qty < 1:
                 continue
             margin_used = None
@@ -599,6 +641,7 @@ def _auto_trade_smc(db: Session) -> int:
                 continue
             rps = abs(entry - stop)
             qty = int(floor(max_risk / rps)) if rps else 0
+            qty = _cap_qty(qty, entry, capital, cfg)   # don't let one tight-stop trade eat the budget
             if qty < 1:
                 continue
             margin_used = None

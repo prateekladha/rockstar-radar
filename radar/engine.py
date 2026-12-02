@@ -360,6 +360,15 @@ class RadarEngine:
             stop = struct_stop if stop_mode == 'structure' else (
                 max(struct_stop, entry + atr_dist) if atr_dist else struct_stop)
             targets = sorted((x for x in st.info.support if x < entry * 0.999), reverse=True)
+        # Minimum stop-distance floor: a sub-0.4% structure stop is a hair-trigger that noise/slippage
+        # takes out live, and the tiny risk over-sizes the position (e.g. ANGELONE 0.23% -> qty 2207).
+        # Floor the risk at the larger of a % of price and a fraction of DAILY ATR, in any stop mode.
+        min_dist = max(entry * (self.config.get('orb_min_stop_pct', 0.4) or 0) / 100.0,
+                       entry * (st.info.daily_atr_pct or 0) / 100.0
+                       * (self.config.get('orb_min_stop_atr_mult', 0.5) or 0))
+        if min_dist > 0:
+            stop = (entry - min_dist) if (side == 'LONG' and stop > entry - min_dist) else \
+                   (entry + min_dist) if (side == 'SHORT' and stop < entry + min_dist) else stop
         target = targets[0] if targets else None
         rr = None
         if target:

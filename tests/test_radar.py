@@ -17,7 +17,10 @@ from radar.demo import demo_engine
 # The 1-minute path has its own suite in test_one_minute_candles.py.
 # use_level_engine pinned OFF here: these are formula / state-machine unit tests. The Level Engine
 # (default ON in prod) is covered by tests/test_levels.py + tests/test_level_wiring.py.
-CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False)
+# use_level_engine OFF + min-stop floor OFF: these test the formula / state-machine mechanics with
+# exact numbers. The Level Engine (default ON) and the stop floor are covered by their own tests.
+CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
+           orb_min_stop_pct=0, orb_min_stop_atr_mult=0)
 DAY = date(2026, 11, 4)
 SYM = 'NSE:TEST-EQ'
 
@@ -98,6 +101,17 @@ class RadarTests(unittest.TestCase):
         e.ingest_closed_bar(SYM, cd('09:25', 1005, 1007, 1003.7, 1004.7, 20000), market_dt(DAY, '09:30'))
         self.assertEqual(e.states[SYM].state, 'RETEST_READY')          # formula ticket stands
         self.assertIsNotNone(e.states[SYM].entry)
+
+    def test_min_stop_floor_widens_a_hair_trigger_stop(self):
+        # The structure stop would sit ~0.1% beyond the OR level; the floor widens it to at least
+        # max(0.4%, 0.5 x daily_atr=0.9%) ~ 0.9% so it isn't a noise/slippage hair-trigger (ANGELONE).
+        e = engine(highs=[1050], config=dict(CFG, orb_min_stop_pct=0.4, orb_min_stop_atr_mult=0.5))
+        e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
+        e.ingest_closed_bar(SYM, cd('09:20', 1002, 1006, 1001, 1005, 30000), market_dt(DAY, '09:25'))
+        e.ingest_closed_bar(SYM, cd('09:25', 1005, 1007, 1003.7, 1004.7, 20000), market_dt(DAY, '09:30'))
+        st = e.states[SYM]
+        self.assertEqual(st.state, 'RETEST_READY')
+        self.assertGreaterEqual(abs(st.entry - st.stop) / st.entry, 0.0089)   # ~0.9% floor, not 0.1%
 
     def test_confirmed_carries_breakout_ticket(self):
         # A CONFIRMED breakout whose net-R:R clears the gate must carry an entry/stop/target so

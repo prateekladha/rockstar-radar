@@ -92,7 +92,7 @@ export default function Trades() {
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td><td className="num">{fmt(o.fill_price != null ? o.fill_price : o.entry)}</td>
                   <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
-                  <td className="num">{fmt(o.stop)}</td><TargetCell o={o} onSaved={onTargetSaved} />
+                  <EditLevelCell o={o} field="stop" onSaved={onTargetSaved} /><EditLevelCell o={o} field="target" onSaved={onTargetSaved} />
                   <td className={'num ' + (o.unrealized != null ? (o.unrealized >= 0 ? 'up' : 'down') : '')}>{o.unrealized != null ? money(o.unrealized) : '—'}</td>
                   <td className="num"><button className="btn danger" onClick={() => close(o.id)}>Close</button></td></tr>
               )) : <tr><td colSpan="10"><div className="empty">No open positions. Place an order or act on a radar signal.</div></td></tr>}
@@ -150,24 +150,24 @@ export default function Trades() {
   )
 }
 
-// Editable target cell on an open position — a dedicated CTA to CHANGE the take-profit (separate from
-// Close, which exits at CMP). Saving PATCHes the order's target; the auto-exit then uses the new value.
-function TargetCell({ o, onSaved }) {
+// Editable level cell on an open position — a dedicated CTA to CHANGE the stop or the target (separate
+// from Close, which exits at CMP). Saving POSTs the new value; the auto-exit then uses it.
+function EditLevelCell({ o, field, onSaved }) {
   const [editing, setEditing] = useState(false)
-  const [val, setVal] = useState(o.target != null ? String(o.target) : '')
+  const [val, setVal] = useState(o[field] != null ? String(o[field]) : '')
   const [err, setErr] = useState('')
   const save = async () => {
     try {
-      await api(`/api/orders/${o.id}/target`, { method: 'POST', body: { target: Number(val) } })
+      await api(`/api/orders/${o.id}/${field}`, { method: 'POST', body: { [field]: Number(val) } })
       setErr(''); setEditing(false); onSaved && onSaved()
     } catch (e) { setErr(e.message || 'Error') }
   }
   if (!editing) {
     return (
       <td className="num">
-        <span>{o.target != null ? fmt(o.target) : '—'}</span>{' '}
-        <button className="btn" title="Change target price" style={{ padding: '2px 6px', fontSize: 11 }}
-          onClick={() => { setVal(o.target != null ? String(o.target) : ''); setEditing(true) }}>✎</button>
+        <span>{o[field] != null ? fmt(o[field]) : '—'}</span>{' '}
+        <button className="btn" title={'Change ' + field} style={{ padding: '2px 6px', fontSize: 11 }}
+          onClick={() => { setVal(o[field] != null ? String(o[field]) : ''); setEditing(true) }}>✎</button>
       </td>
     )
   }
