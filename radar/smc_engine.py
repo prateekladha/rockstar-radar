@@ -1014,9 +1014,12 @@ class SMCEngine:
             state.internal_low = internal_low
 
         # Order blocks — faithful: the extreme parsed bar within each structure-break leg, with LuxAlgo
-        # mitigation (regenerated from the full series each bar, like the indicator).
+        # mitigation. LuxAlgo shows BOTH internal (size 5) and swing (size 50) OBs; swing-only is far too
+        # sparse to ever tap, so include both (internal first, then swing), most-recent kept.
         if faithful:
-            state.order_blocks = smc_luxalgo.order_blocks(state.candles, 50)
+            obs = smc_luxalgo.order_blocks(state.candles, 5) + smc_luxalgo.order_blocks(state.candles, 50)
+            obs.sort(key=lambda b: b.time)
+            state.order_blocks = obs[-15:]
 
         # Fair Value Gaps
         if len(state.candles) >= 3:
