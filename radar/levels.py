@@ -1,0 +1,509 @@
+"""Level Engine — confluence-based trade pricing.
+
+Turns many indicators into entry / stop / target / qty / score, by (1) computing a pool of candidate
+price levels from every indicator, (2) clustering levels that agree (within an ATR-scaled band) into
+*confluence zones* whose strength is the sum of member weights, and (3) reading the trade off the
+zones: entry at the reaction zone, stop just beyond the nearest invalidating zone, target at the next
+opposing zone.
+
+This module is PURE and DETERMINISTIC — no I/O, no FYERS, no engine/class state. It does not change any
+live behaviour on its own; a caller opts in via `enabled(config)` (flag `use_level_engine`, default
+OFF). Weights start EQUAL (pure confluence count) with multiplicative context modifiers; the real
+per-indicator weights are meant to be DERIVED from a backtest, overriding `config['level_weights']`.
+
+Reuses existing models (radar/models.py) and mirrors the engine's net-R:R cost formula
+(radar/engine.py `_breakout_levels`) so paper/live pricing stays consistent.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .models import Candle, SMCOrderBlock, SMCFairValueGap
+
+SUPPORT = 'support'
+RESISTANCE = 'resistance'
+BOTH = 'both'
+
+# Equal base weights to start (honest: no subjective weighting — confluence COUNT first; backtest
+# assigns the real weights later via config['level_weights']).
+DEFAULT_BASE_WEIGHTS = {
+    'PIVOT': 1.0, 'OB': 1.0, 'FVG': 1.0, 'POC': 1.0, 'VAH': 1.0, 'VAL': 1.0,
+    'EQH': 1.0, 'EQL': 1.0, 'EMA5': 1.0, 'EMA20': 1.0, 'OR': 1.0, 'MTF': 1.0,
+}
+
+# Score-term weights (config['level_score_weights'] overrides). Equal-ish, transparent.
+DEFAULT_SCORE_WEIGHTS = {'entry': 1.0, 'target': 1.0, 'rr': 1.0, 'volume': 1.0, 'trend': 1.0}
+
+
+@dataclass
+class Level:
+    price: float
+    kind: str              # PIVOT/OB/FVG/POC/VAH/VAL/EQH/EQL/EMA5/EMA20/OR/MTF
+    side: str              # SUPPORT / RESISTANCE / BOTH (intrinsic bias; geometry still decides use)
+    weight: float          # base_weight * context modifiers
+    meta: dict = field(default_factory=dict)
+
+
+@dataclass
+class ConfluenceZone:
+    lo: float
+    hi: float
+    center: float          # weighted centre
+    side: str
+    strength: float        # Σ member weights
+    members: list = field(default_factory=list)
+
+
+@dataclass
+class TradePlan:
+    direction: str         # LONG / SHORT
+    entry: float
+    stop: float
+    targets: list          # ordered; targets[0] is nearest
+    qty: int
+    rr: Optional[float]
+    score: Optional[float]
+    zones_used: dict = field(default_factory=dict)   # {'entry':z,'stop':z,'target':z}
+    avg_add: Optional[dict] = None                    # pre-planned averaging level, if any
+
+
+# --------------------------------------------------------------------------- flag / config helpers
+def enabled(config: dict) -> bool:
+    return bool((config or {}).get('use_level_engine', False))
+
+
+def _base_weight(kind: str, config: dict) -> float:
+    w = dict(DEFAULT_BASE_WEIGHTS)
+    w.update((config or {}).get('level_weights', {}) or {})
+    return float(w.get(kind, 1.0))
+
+
+# --------------------------------------------------------------------------- level producers
+def fib_pivots(prev_high: float, prev_low: float, prev_close: float, config: dict = None) -> list[Level]:
+    """Classic floor-trader pivots from the prior session's H/L/C."""
+    if not (prev_high and prev_low and prev_close) or prev_high <= prev_low:
+        return []
+    cfg = config or {}
+    pp = (prev_high + prev_low + prev_close) / 3.0
+    rng = prev_high - prev_low
+    pts = {
+        'PP': (pp, BOTH),
+        'R1': (2 * pp - prev_low, RESISTANCE), 'S1': (2 * pp - prev_high, SUPPORT),
+        'R2': (pp + rng, RESISTANCE),          'S2': (pp - rng, SUPPORT),
+        'R3': (prev_high + 2 * (pp - prev_low), RESISTANCE),
+        'S3': (prev_low - 2 * (prev_high - pp), SUPPORT),
+    }
+    w = _base_weight('PIVOT', cfg)
+    return [Level(price=p, kind='PIVOT', side=s, weight=w, meta={'name': name})
+            for name, (p, s) in pts.items() if p > 0]
+
+
+def _ema_series(values: list[float], period: int) -> list[float]:
+    if len(values) < period:
+        return []
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period        # SMA seed
+    out = [ema]
+    for v in values[period:]:
+        ema = v * k + ema * (1 - k)
+        out.append(ema)
+    return out
+
+
+def emas(candles: list[Candle], periods=(5, 20), config: dict = None) -> list[Level]:
+    """EMA 5 / EMA 20 as dynamic levels. Slope-weighted: a flat EMA acts like a real level, a steep
+    one is more a momentum guide, so its weight as a *level* is scaled down when sloping hard."""
+    cfg = config or {}
+    closes = [c.close for c in candles]
+    out = []
+    atr = _atr(candles)
+    for p in periods:
+        series = _ema_series(closes, p)
+        if len(series) < 2:
+            continue
+        val, slope = series[-1], series[-1] - series[-2]
+        kind = f'EMA{p}'
+        # slope modifier: |slope| relative to ATR; steep -> weaker as a static level (down to 0.4x)
+        steep = min(abs(slope) / atr, 1.0) if atr else 0.0
+        mod = 1.0 - 0.6 * steep
+        out.append(Level(price=val, kind=kind, side=BOTH,
+                         weight=_base_weight(kind, cfg) * mod,
+                         meta={'period': p, 'slope': slope, 'slope_mod': mod}))
+    return out
+
+
+def _profile(candles: list[Candle], bins: int, va_pct: float):
+    """Volume-by-price histogram -> (POC, VAH, VAL). Each candle's volume is spread uniformly across
+    the price bins its [low, high] range spans."""
+    if not candles:
+        return None
+    lo = min(c.low for c in candles)
+    hi = max(c.high for c in candles)
+    if hi <= lo:
+        return None
+    width = (hi - lo) / bins
+    vol = [0.0] * bins
+
+    def idx(price):
+        return min(bins - 1, max(0, int((price - lo) / width)))
+
+    for c in candles:
+        b0, b1 = idx(c.low), idx(c.high)
+        span = b1 - b0 + 1
+        share = c.volume / span
+        for b in range(b0, b1 + 1):
+            vol[b] += share
+
+    total = sum(vol)
+    if total <= 0:
+        return None
+    poc_bin = max(range(bins), key=lambda b: vol[b])
+    # expand value area around POC until it covers va_pct of volume
+    lo_b = hi_b = poc_bin
+    acc = vol[poc_bin]
+    target = va_pct * total
+    while acc < target and (lo_b > 0 or hi_b < bins - 1):
+        below = vol[lo_b - 1] if lo_b > 0 else -1
+        above = vol[hi_b + 1] if hi_b < bins - 1 else -1
+        if above >= below:
+            hi_b += 1
+            acc += vol[hi_b]
+        else:
+            lo_b -= 1
+            acc += vol[lo_b]
+
+    def center(b):
+        return lo + (b + 0.5) * width
+
+    return center(poc_bin), lo + (hi_b + 1) * width, lo + lo_b * width   # POC, VAH, VAL
+
+
+def volume_profile(candles: list[Candle], config: dict = None, fixed_range: tuple = None) -> list[Level]:
+    """Session volume profile (all candles) or a Fixed-Range profile (a (start,end) index slice)."""
+    cfg = config or {}
+    bins = int(cfg.get('vp_bins', 24))
+    va = float(cfg.get('vp_value_area_pct', 0.70))
+    src = candles
+    tag = 'session'
+    if fixed_range:
+        a, b = fixed_range
+        src = candles[a:b]
+        tag = 'fixed_range'
+    res = _profile(src, bins, va)
+    if not res:
+        return []
+    poc, vah, val = res
+    return [
+        Level(price=poc, kind='POC', side=BOTH, weight=_base_weight('POC', cfg), meta={'vp': tag}),
+        Level(price=vah, kind='VAH', side=RESISTANCE, weight=_base_weight('VAH', cfg), meta={'vp': tag}),
+        Level(price=val, kind='VAL', side=SUPPORT, weight=_base_weight('VAL', cfg), meta={'vp': tag}),
+    ]
+
+
+def _swings(candles: list[Candle], w: int):
+    """Local swing highs/lows over a +/- w window -> (highs[], lows[]) of prices."""
+    highs, lows = [], []
+    n = len(candles)
+    for i in range(w, n - w):
+        seg = candles[i - w:i + w + 1]
+        if candles[i].high >= max(c.high for c in seg):
+            highs.append(candles[i].high)
+        if candles[i].low <= min(c.low for c in seg):
+            lows.append(candles[i].low)
+    return highs, lows
+
+
+def eqh_eql(candles: list[Candle], config: dict = None) -> list[Level]:
+    """Equal Highs / Equal Lows — liquidity pools (clusters of swing highs/lows within tol*ATR).
+    EQH sits above as resistance/target liquidity; EQL below as support/target liquidity."""
+    cfg = config or {}
+    w = int(cfg.get('eq_swing_window', 2))
+    tol = float(cfg.get('eq_tol_atr_frac', 0.15)) * _atr(candles)
+    if tol <= 0 or len(candles) < 2 * w + 1:
+        return []
+    highs, lows = _swings(candles, w)
+    out = []
+    for prices, kind, side in ((highs, 'EQH', RESISTANCE), (lows, 'EQL', SUPPORT)):
+        for price, n in _cluster_equal(prices, tol):
+            if n >= 2:
+                out.append(Level(price=price, kind=kind, side=side,
+                                 weight=_base_weight(kind, cfg) * (1 + 0.25 * (n - 2)),
+                                 meta={'touches': n}))
+    return out
+
+
+def _cluster_equal(prices: list[float], tol: float):
+    """Group near-equal prices; yield (mean_price, count) per cluster with >1 member."""
+    if not prices:
+        return
+    s = sorted(prices)
+    group = [s[0]]
+    for p in s[1:]:
+        if p - group[-1] <= tol:
+            group.append(p)
+        else:
+            if len(group) >= 2:
+                yield sum(group) / len(group), len(group)
+            group = [p]
+    if len(group) >= 2:
+        yield sum(group) / len(group), len(group)
+
+
+def opening_range(or_high: float, or_low: float, config: dict = None) -> list[Level]:
+    cfg = config or {}
+    out = []
+    if or_high:
+        out.append(Level(price=or_high, kind='OR', side=RESISTANCE,
+                         weight=_base_weight('OR', cfg), meta={'name': 'OR_high'}))
+    if or_low:
+        out.append(Level(price=or_low, kind='OR', side=SUPPORT,
+                         weight=_base_weight('OR', cfg), meta={'name': 'OR_low'}))
+    return out
+
+
+def mtf_levels(prev: dict, config: dict = None) -> list[Level]:
+    """Higher-timeframe reference levels, e.g.
+    {'day_high':..,'day_low':..,'week_high':..,'week_low':..,'month_high':..,'month_low':..}."""
+    cfg = config or {}
+    w = _base_weight('MTF', cfg)
+    out = []
+    for name, price in (prev or {}).items():
+        if not price:
+            continue
+        side = RESISTANCE if name.endswith('_high') else SUPPORT if name.endswith('_low') else BOTH
+        out.append(Level(price=price, kind='MTF', side=side, weight=w, meta={'name': name}))
+    return out
+
+
+def mtf_from_instrument(info) -> dict:
+    """Build the MTF level dict (prev day/week/month high-low) from an Instrument for `mtf_levels`."""
+    out = {}
+    for name, attr in (('day_high', 'previous_high'), ('day_low', 'previous_low'),
+                       ('week_high', 'previous_week_high'), ('week_low', 'previous_week_low'),
+                       ('month_high', 'previous_month_high'), ('month_low', 'previous_month_low')):
+        v = getattr(info, attr, 0) or 0
+        if v > 0:
+            out[name] = v
+    return out
+
+
+def prior_session_levels(resistance: list[float], support: list[float], config: dict = None) -> list[Level]:
+    """Adapter for the prior-session S/R the engines already track (Instrument.resistance/support —
+    prior-20-session daily highs/lows). Fed as MTF reference levels."""
+    cfg = config or {}
+    w = _base_weight('MTF', cfg)
+    out = [Level(price=r, kind='MTF', side=RESISTANCE, weight=w, meta={'src': 'prior_high'})
+           for r in (resistance or []) if r > 0]
+    out += [Level(price=s, kind='MTF', side=SUPPORT, weight=w, meta={'src': 'prior_low'})
+            for s in (support or []) if s > 0]
+    return out
+
+
+def levels_from_order_blocks(obs: list[SMCOrderBlock], config: dict = None) -> list[Level]:
+    """Adapter: reuse the SMC engine's order blocks. Bullish OB = demand (support), bearish = supply
+    (resistance). Fresh/unmitigated blocks weigh more; mitigated ones less."""
+    cfg = config or {}
+    base = _base_weight('OB', cfg)
+    out = []
+    for ob in obs or []:
+        price = ob.body_low if (ob.bias == 'BULLISH' and ob.body_low) else \
+                ob.body_high if (ob.bias == 'BEARISH' and ob.body_high) else (ob.high + ob.low) / 2
+        fresh = 1.5 if not ob.mitigated else 0.7
+        side = SUPPORT if ob.bias == 'BULLISH' else RESISTANCE
+        out.append(Level(price=price, kind='OB', side=side,
+                         weight=base * fresh * (1 + 0.5 * (ob.strength or 0)),
+                         meta={'bias': ob.bias, 'mitigated': ob.mitigated, 'block': ob.block_type}))
+    return out
+
+
+def levels_from_fvgs(fvgs: list[SMCFairValueGap], config: dict = None) -> list[Level]:
+    """Adapter: reuse the SMC engine's fair value gaps. Unfilled gaps weigh more."""
+    cfg = config or {}
+    base = _base_weight('FVG', cfg)
+    out = []
+    for g in fvgs or []:
+        if g.filled:
+            continue
+        side = SUPPORT if g.bias == 'BULLISH' else RESISTANCE
+        out.append(Level(price=(g.high + g.low) / 2, kind='FVG', side=side,
+                         weight=base * (1 - 0.5 * (g.fill_percentage or 0) / 100),
+                         meta={'bias': g.bias, 'fill_pct': g.fill_percentage}))
+    return out
+
+
+# --------------------------------------------------------------------------- clustering & pricing
+def _atr(candles: list[Candle], period: int = 14) -> float:
+    if len(candles) < 2:
+        return 0.0
+    trs = []
+    for i in range(1, len(candles)):
+        c, p = candles[i], candles[i - 1]
+        trs.append(max(c.high - c.low, abs(c.high - p.close), abs(c.low - p.close)))
+    tail = trs[-period:] if len(trs) >= period else trs
+    return sum(tail) / len(tail) if tail else 0.0
+
+
+def build_zones(levels: list[Level], atr: float, config: dict = None) -> list[ConfluenceZone]:
+    """Cluster levels within band_frac*ATR of one another into confluence zones.
+    strength = Σ member weights; center = weight-weighted mean; side = net of members."""
+    cfg = config or {}
+    if not levels:
+        return []
+    band = float(cfg.get('zone_band_atr_frac', 0.20)) * atr
+    if band <= 0:
+        band = max(l.price for l in levels) * 0.001        # 0.1% fallback when ATR missing
+    ordered = sorted(levels, key=lambda l: l.price)
+    zones, group = [], [ordered[0]]
+    for lv in ordered[1:]:
+        if lv.price - group[-1].price <= band:
+            group.append(lv)
+        else:
+            zones.append(_make_zone(group))
+            group = [lv]
+    zones.append(_make_zone(group))
+    return zones
+
+
+def _make_zone(members: list[Level]) -> ConfluenceZone:
+    strength = sum(m.weight for m in members)
+    wsum = strength or 1.0
+    center = sum(m.price * m.weight for m in members) / wsum
+    sup = sum(m.weight for m in members if m.side in (SUPPORT, BOTH))
+    res = sum(m.weight for m in members if m.side in (RESISTANCE, BOTH))
+    side = SUPPORT if sup > res else RESISTANCE if res > sup else BOTH
+    return ConfluenceZone(lo=min(m.price for m in members), hi=max(m.price for m in members),
+                          center=center, side=side, strength=strength, members=list(members))
+
+
+def net_rr(entry: float, stop: float, target: float, side: str, cost_pct: float) -> Optional[float]:
+    """Net reward:risk after round-trip cost — same formula as engine `_breakout_levels`."""
+    cost = entry * (cost_pct or 0) / 100.0
+    reward = ((target - entry) if side == 'LONG' else (entry - target)) - cost
+    risk = abs(entry - stop) + cost
+    return reward / risk if risk > 0 else None
+
+
+def price_trade(direction: str, price: float, zones: list[ConfluenceZone], atr: float,
+                config: dict = None) -> Optional[TradePlan]:
+    """Entry at the nearest reaction zone, stop just beyond the next invalidating zone (ATR-buffered),
+    target at the next opposing zone. Returns None if there's no target or net R:R < the floor."""
+    cfg = config or {}
+    cost_pct = float(cfg.get('estimated_roundtrip_cost_pct', 0.15))
+    min_rr = float(cfg.get('min_net_reward_risk', 2.0))
+    buf = float(cfg.get('zone_stop_atr_buffer', 0.25)) * atr
+    fallback = float(cfg.get('zone_stop_atr_mult', 1.0)) * atr
+
+    below = sorted([z for z in zones if z.center < price], key=lambda z: -z.center)  # nearest first
+    above = sorted([z for z in zones if z.center > price], key=lambda z: z.center)
+
+    if direction == 'LONG':
+        if not below or not above:
+            return None
+        entry_z = below[0]
+        entry = entry_z.hi                                   # limit at top edge (first touch)
+        inval = below[1] if len(below) > 1 else None
+        stop = (inval.lo - buf) if inval else (entry - fallback)
+        target_z = above[0]
+        target = target_z.lo                                 # conservative: near edge
+    elif direction == 'SHORT':
+        if not above or not below:
+            return None
+        entry_z = above[0]
+        entry = entry_z.lo
+        inval = above[1] if len(above) > 1 else None
+        stop = (inval.hi + buf) if inval else (entry + fallback)
+        target_z = below[0]
+        target = target_z.hi
+    else:
+        return None
+
+    if stop == entry:
+        return None
+    rr = net_rr(entry, stop, target, direction, cost_pct)
+    if rr is None or rr < min_rr:
+        return None
+    avg = None
+    if direction == 'LONG' and len(below) > 1:
+        avg = {'price': below[1].hi, 'zone_strength': below[1].strength}
+    elif direction == 'SHORT' and len(above) > 1:
+        avg = {'price': above[1].lo, 'zone_strength': above[1].strength}
+    return TradePlan(direction=direction, entry=entry, stop=stop, targets=[target], qty=0, rr=rr,
+                     score=None, zones_used={'entry': entry_z, 'target': target_z},
+                     avg_add=avg)
+
+
+def score_trade(plan: TradePlan, volume_conviction: float = 0.0, trend_align: float = 0.0,
+                config: dict = None) -> float:
+    """Composite 0-100: entry/target confluence strength + net R:R + volume + trend.
+    `volume_conviction` in [0,1]; `trend_align` in [-1,1] (price/EMA/VWAP agreement)."""
+    cfg = config or {}
+    w = dict(DEFAULT_SCORE_WEIGHTS)
+    w.update(cfg.get('level_score_weights', {}) or {})
+
+    def sat(x):                                   # diminishing returns on raw strength
+        return 1 - 1 / (1 + max(x, 0))
+
+    ez = plan.zones_used.get('entry')
+    tz = plan.zones_used.get('target')
+    comp = {
+        'entry': sat(ez.strength if ez else 0),
+        'target': sat(tz.strength if tz else 0),
+        'rr': min((plan.rr or 0) / 3.0, 1.0),
+        'volume': max(0.0, min(volume_conviction, 1.0)),
+        'trend': (max(-1.0, min(trend_align, 1.0)) + 1) / 2.0,
+    }
+    tot = sum(w.values()) or 1.0
+    return round(100.0 * sum(comp[k] * w[k] for k in comp) / tot, 1)
+
+
+def size_position(entry: float, stop: float, capital: float, risk_pct: float,
+                  confidence: float = 1.0, lot: int = 1) -> int:
+    """Risk-based sizing: qty = (capital * risk% ) / per-share-risk, scaled by confidence [0,1]."""
+    per_share = abs(entry - stop)
+    if per_share <= 0 or capital <= 0 or risk_pct <= 0:
+        return 0
+    risk_amt = capital * risk_pct / 100.0 * max(0.0, min(confidence, 1.0))
+    qty = int(risk_amt / per_share)
+    return (qty // lot) * lot if lot > 1 else qty
+
+
+# --------------------------------------------------------------------------- orchestration
+def collect_levels(*, candles: list[Candle], prev_day: dict = None, or_high: float = None,
+                   or_low: float = None, order_blocks=None, fvgs=None, mtf: dict = None,
+                   extra_levels: list = None, config: dict = None) -> list[Level]:
+    """Gather the full level pool from every producer. Each input is optional; missing inputs just
+    contribute no levels. `extra_levels` lets a caller inject already-known Level objects (e.g. the
+    prior-session support/resistance the engine already tracks)."""
+    cfg = config or {}
+    levels: list[Level] = []
+    if prev_day:
+        levels += fib_pivots(prev_day.get('high'), prev_day.get('low'), prev_day.get('close'), cfg)
+    levels += emas(candles, config=cfg)
+    levels += volume_profile(candles, config=cfg)
+    levels += eqh_eql(candles, config=cfg)
+    levels += opening_range(or_high, or_low, cfg)
+    levels += mtf_levels(mtf, cfg)
+    levels += levels_from_order_blocks(order_blocks, cfg)
+    levels += levels_from_fvgs(fvgs, cfg)
+    levels += list(extra_levels or [])
+    return levels
+
+
+def build_trade_plan(*, direction: str, price: float, candles: list[Candle], capital: float = 0.0,
+                     risk_pct: float = 0.0, config: dict = None, volume_conviction: float = 0.0,
+                     trend_align: float = 0.0, confidence: float = 1.0, **level_inputs) -> Optional[TradePlan]:
+    """End-to-end: collect levels -> cluster -> price the trade -> score -> size. Returns a fully
+    priced TradePlan, or None when no valid confluence trade exists. Pure; the caller gates on
+    `enabled(config)`."""
+    cfg = config or {}
+    atr = _atr(candles)
+    levels = collect_levels(candles=candles, config=cfg, **level_inputs)
+    zones = build_zones(levels, atr, cfg)
+    plan = price_trade(direction, price, zones, atr, cfg)
+    if plan is None:
+        return None
+    plan.score = score_trade(plan, volume_conviction, trend_align, cfg)
+    plan.qty = size_position(plan.entry, plan.stop, capital, risk_pct, confidence)
+    return plan

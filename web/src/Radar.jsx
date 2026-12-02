@@ -91,8 +91,12 @@ export default function Radar() {
       )}
       {d.warming && (
         <div className="banner" style={{ marginBottom: 14, borderColor: '#2b4c8a' }}>
-          ⏳ <strong>Live feed warming up{d.warmup ? ` — ${Math.round(100 * d.warmup.done / Math.max(1, d.warmup.total))}%` : ''}.</strong>{' '}
-          {d.reason || 'Preparing today\'s universe…'} First load is slower — it fetches each stock's prior-session history to anchor the opening ranges. This stays live afterwards.
+          ⏳ <strong>{d.warmup && d.warmup.total > 0 && d.warmup.done >= d.warmup.total
+            ? `Baselines ready — ${d.warmup.total} symbols loaded.`
+            : `Live feed warming up${d.warmup ? ` — ${Math.round(100 * d.warmup.done / Math.max(1, d.warmup.total))}%` : ''}.`}</strong>{' '}
+          {d.warmup && d.warmup.total > 0 && d.warmup.done >= d.warmup.total
+            ? 'Prior-session history is loaded to anchor the opening ranges; the live feed connects at market open (09:15 IST).'
+            : `${d.reason || 'Preparing today\'s universe…'} First load is slower — it fetches each stock's prior-session history to anchor the opening ranges. This stays live afterwards.`}
         </div>
       )}
       {d.fallback && (

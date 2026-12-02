@@ -9,6 +9,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from typing import Callable
+from . import levels as level_engine
 from .models import Candle, Instrument, Signal, SymbolState, Tick
 from .risk import position_size
 from .rvol import RvolConfig, baseline_has_data, rvol_runtime, rvol_thresholds
@@ -56,6 +57,10 @@ class RadarEngine:
         self.or_bar_count = max(1, self.or_minutes // self.bar_minutes)
         self.lock = threading.RLock()
         self.states = {info.symbol: SymbolState(info) for info in instruments}
+        # Optional hook: returns (order_blocks, fair_value_gaps) for a symbol, so the Level Engine can
+        # fold the SMC engine's blocks/gaps into ORB confluence. Set by the service that owns both
+        # engines; left None when ORB runs standalone. Kept as a callback to avoid a hard SMC dependency.
+        self.smc_provider: Callable[[str], tuple] | None = None
         # ONE RVOL metric for the whole product, driven by the user's settings (radar.rvol).
         # `baselines` now holds the richer {'bar':…, 'cum':…} dict build_baseline() produces, so
         # either mode can be evaluated per bar. Gate thresholds are per-mode so switching the metric
@@ -365,6 +370,32 @@ class RadarEngine:
                 rr = reward / risk
         return stop, target, rr
 
+    def _level_plan(self, st: SymbolState, op, entry: float, side: str):
+        """Build a Level-Engine trade plan from the full ORB confluence pool: intraday completed
+        candles (→ EMA / volume profile / EQH-EQL), Fib pivots (prior-day OHLC), the opening range,
+        prior-session S/R, and the SMC engine's order blocks / FVGs (via `smc_provider`). Returns None
+        when no valid confluence trade exists."""
+        candles = [st.completed[k] for k in sorted(st.completed)]
+        if not candles:
+            return None
+        info = st.info
+        prev_day = None
+        if info.previous_high and info.previous_low and info.previous_close:
+            prev_day = {'high': info.previous_high, 'low': info.previous_low,
+                        'close': info.previous_close}
+        obs, fvgs = [], []
+        if self.smc_provider:
+            try:
+                obs, fvgs = self.smc_provider(info.symbol)
+            except Exception:
+                obs, fvgs = [], []
+        extra = level_engine.prior_session_levels(info.resistance, info.support, self.config)
+        return level_engine.build_trade_plan(
+            direction=side, price=entry, candles=candles, config=self.config,
+            or_high=op.high, or_low=op.low, prev_day=prev_day,
+            mtf=level_engine.mtf_from_instrument(info),
+            order_blocks=obs, fvgs=fvgs, extra_levels=extra)
+
     def _attach_breakout_ticket(self, st: SymbolState, side: str, candle: Candle):
         """Price the breakout (CONFIRMED) entry itself and attach it to the state, so auto-trade with
         trigger=CONFIRMED can enter on the breakout instead of only on a later retest. Entry is the
@@ -583,6 +614,23 @@ class RadarEngine:
         # shared helper (orb_stop_mode honoured) — the identical math the aggressive CONFIRMED entry uses.
         stop, target, rr = self._breakout_levels(st, op, entry, st.confirmed_side, c.low, c.high)
         st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
+        # Level Engine (flag `use_level_engine`): AUTHORITATIVE — ORB trades ONLY on confluence. A
+        # confluence plan re-prices entry/stop/target; if NONE is found the retest is not tradeable
+        # (no naked breakout-retest). When the flag is OFF, the formula below runs unchanged.
+        if level_engine.enabled(self.config):
+            lp = self._level_plan(st, op, entry, st.confirmed_side)
+            if lp is not None:
+                entry, stop, target, rr = lp.entry, lp.stop, lp.targets[0], lp.rr
+                st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
+            else:
+                st.entry = st.stop = st.target = st.net_rr = None
+                st.side = st.confirmed_side
+                st.state = 'RISK_FAIL'
+                st.reason = prov_tag + 'No level confluence at the retest — Level Engine found no tradeable setup.'
+                st.score = max(st.score, 40)
+                self._event(st, st.state, c.at + self.bar_delta, st.reason,
+                            op.high if st.side == 'LONG' else op.low, provisional=provisional)
+                return
         if rr is None or rr < self.config['min_net_reward_risk']:
             st.state = 'RISK_FAIL'
             st.reason = (prov_tag + ('No known prior-session target above/below entry'

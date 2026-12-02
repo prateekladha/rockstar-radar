@@ -35,13 +35,23 @@ class ZoneRangeTests(unittest.TestCase):
 
 
 class ZoneClassificationTests(unittest.TestCase):
-    def test_zones_split_25_50_25(self):
+    def test_zones_split_at_50pct_midline(self):
+        # LuxAlgo split (Issue #6): above the 50% midline = premium, below = discount, with only a
+        # thin equilibrium band (default 5% -> 99–101 on an 80–120 range).
         s = state(sh=120, sl=80)
         hi, lo = zone_range(s)
         zones = calculate_zones(hi, lo)
-        self.assertEqual(get_current_zone(115, zones).zone_type, 'PREMIUM')      # top 25% (110-120)
-        self.assertEqual(get_current_zone(100, zones).zone_type, 'EQUILIBRIUM')  # middle (90-110)
-        self.assertEqual(get_current_zone(85, zones).zone_type, 'DISCOUNT')      # bottom 25% (80-90)
+        self.assertEqual(get_current_zone(115, zones).zone_type, 'PREMIUM')
+        self.assertEqual(get_current_zone(105, zones).zone_type, 'PREMIUM')      # was EQUILIBRIUM under 25/50/25
+        self.assertEqual(get_current_zone(100, zones).zone_type, 'EQUILIBRIUM')  # thin band at the midline
+        self.assertEqual(get_current_zone(95, zones).zone_type, 'DISCOUNT')      # was EQUILIBRIUM under 25/50/25
+        self.assertEqual(get_current_zone(85, zones).zone_type, 'DISCOUNT')
+
+    def test_equilibrium_band_configurable(self):
+        zones = calculate_zones(120, 80, eq_band_pct=0.5)   # wide 50% band -> equilibrium 90–110
+        self.assertEqual(get_current_zone(100, zones).zone_type, 'EQUILIBRIUM')
+        self.assertEqual(get_current_zone(95, zones).zone_type, 'EQUILIBRIUM')
+        self.assertEqual(get_current_zone(88, zones).zone_type, 'DISCOUNT')
 
 
 if __name__ == '__main__':

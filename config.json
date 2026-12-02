@@ -34,6 +34,8 @@
   "retest_expiry_minutes": 20,
   "min_net_reward_risk": 2.0,
   "estimated_roundtrip_cost_pct": 0.15,
+  "use_level_engine": true,
+  "smc_faithful_detectors": true,
   "capital_inr": 100000,
   "risk_pct": 1.0,
   "market_feed_stale_seconds": 30,

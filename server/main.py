@@ -250,7 +250,10 @@ def api_get_settings(user: User = Depends(require_user)):
     # sim_speed, which the Preferences page manages via /api/me) would otherwise be echoed back by the
     # settings grid's Save and rejected by validate_config_patch ("Unknown or protected config field").
     overrides = (user.settings.data if user.settings else {}) or {}
-    base.update({k: v for k, v in overrides.items() if k in EDITABLE_CONFIG})
+    # A null/empty override must NOT blank out the config.json default — otherwise a field a user never
+    # set (or that was saved empty by an earlier UI bug, e.g. square_off_time / new_trade_cutoff) shows
+    # blank and fails validation. Fall back to the default for those.
+    base.update({k: v for k, v in overrides.items() if k in EDITABLE_CONFIG and v not in (None, '')})
     return base
 
 

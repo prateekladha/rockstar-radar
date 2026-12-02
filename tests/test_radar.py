@@ -15,7 +15,9 @@ from radar.demo import demo_engine
 # These cases are written against 5-minute bars, so they pin that setting explicitly and stand as
 # the regression guard that `use_one_minute_candles: false` behaves exactly as it always has.
 # The 1-minute path has its own suite in test_one_minute_candles.py.
-CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar')
+# use_level_engine pinned OFF here: these are formula / state-machine unit tests. The Level Engine
+# (default ON in prod) is covered by tests/test_levels.py + tests/test_level_wiring.py.
+CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False)
 DAY = date(2026, 11, 4)
 SYM = 'NSE:TEST-EQ'
 
@@ -85,6 +87,18 @@ class RadarTests(unittest.TestCase):
         e.ingest_closed_bar(SYM, cd('09:25', 1005, 1007, 1003.7, 1004.7, 20000), market_dt(DAY, '09:30'))
         self.assertEqual(e.states[SYM].state, 'RETEST_READY')
         self.assertGreater(e.states[SYM].net_rr, 2)
+
+    def test_level_engine_authoritative_no_confluence_risk_fail(self):
+        # Same retest that reaches RETEST_READY above; with the Level Engine ON and no confluence
+        # plan, ORB is authoritative -> the retest is NOT tradeable (RISK_FAIL).
+        e = engine(highs=[1016], config=dict(CFG, use_level_engine=True))
+        e._level_plan = lambda *a, **k: None   # force "no confluence found"
+        e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
+        e.ingest_closed_bar(SYM, cd('09:20', 1002, 1006, 1001, 1005, 30000), market_dt(DAY, '09:25'))
+        e.ingest_closed_bar(SYM, cd('09:25', 1005, 1007, 1003.7, 1004.7, 20000), market_dt(DAY, '09:30'))
+        self.assertEqual(e.states[SYM].state, 'RISK_FAIL')
+        self.assertIsNone(e.states[SYM].entry)
+        self.assertIn('confluence', e.states[SYM].reason.lower())
 
     def test_confirmed_carries_breakout_ticket(self):
         # A CONFIRMED breakout whose net-R:R clears the gate must carry an entry/stop/target so

@@ -23,14 +23,14 @@ export default function AutoTrade() {
 // Per-user auto-trade / SMC strategy flags — overrides of config.json defaults, resolved by the order
 // engine as sdata.get(key, cfg.get(key)). Only these keys are PATCHed so nothing else is rewritten.
 const STRATEGY_KEYS = [
-  'auto_trade_smc', 'auto_trade_smc_min_score', 'auto_trade_smc_atr_stop_mult', 'auto_trade_trigger',
+  'auto_trade_smc', 'auto_trade_smc_min_score', 'auto_trade_smc_atr_stop_mult',
   'smc_runner_target', 'smc_enforce_min_rr', 'smc_block_reentry_after_stop',
   'smc_stop_mode', 'smc_atr_stop_floor', 'smc_atr_stop_floor_mult', 'orb_stop_mode', 'max_trades_per_symbol',
 ]
 const STRATEGY_SET = new Set(STRATEGY_KEYS)
 // Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
-const TIME_KEYS = ['open_range_start', 'watch_start', 'new_signals_stop']
-const BOOL_KEYS = ['use_one_minute_candles']
+const TIME_KEYS = ['open_range_start', 'watch_start', 'new_signals_stop', 'square_off_time', 'new_trade_cutoff']
+const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors']
 const okTime = (t) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(t))
 const human = (k) => k.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/Pct/g, '%').replace(/Inr/g, '₹').replace(/Cr/g, '(cr)').replace(/Atr/g, 'ATR').replace(/Rvol/g, 'RVOL').replace(/Or /g, 'OR ')
 
@@ -103,6 +103,25 @@ function StrategyRisk() {
                       appear — but a stock that doesn't trade for one minute of 09:15–09:20
                       gets no opening range, and no signals, that day. The opening range stays
                       09:15–09:20 either way. Takes effect when the scanner next starts.
+                    </p>
+                  )}
+                  {k === 'use_level_engine' && (
+                    <p className="note" style={{ marginTop: 8 }}>
+                      On (default): entry, stop and target are priced from the <b>confluence</b> of
+                      your levels — Fib pivots, order blocks, FVG, volume profile (VAH/VAL/POC),
+                      EQH/EQL, EMA 5/20, the opening range and prior-session S/R. Both <b>ORB</b> and
+                      <b>SMC</b> then trade <b>only</b> where levels stack — no confluence, no trade.
+                      Off: the original formula-based pricing runs instead (ORB retest ticket, SMC
+                      zone fade). Takes effect when the scanner next starts.
+                    </p>
+                  )}
+                  {k === 'smc_faithful_detectors' && (
+                    <p className="note" style={{ marginTop: 8 }}>
+                      On (default): SMC structure, order blocks, FVG, pivots, EQH/EQL and
+                      premium/discount zones are computed to match the <b>LuxAlgo</b> chart (leg-based
+                      pivots, extreme-bar order blocks with volatility parsing, momentum-filtered
+                      FVGs, 50% zone split). Off: the older simplified approximations. Takes effect
+                      when the scanner next starts.
                     </p>
                   )}
                 </div>
@@ -212,15 +231,6 @@ function AutoTradeFlags() {
                 { value: 'structure', label: 'Structure (tighter, better R:R)' },
               ]} />
             <p className="note" style={{ marginTop: 8 }}>'Structure' stops the radar hiding valid retests behind the 2:1 gate; 'ATR floor' widens the stop to at least ATR.</p>
-          </div>
-          <div className="field"><label>ORB auto-trade trigger</label>
-            <Select value={cfg.auto_trade_trigger || 'RETEST_READY'} width={'100%'}
-              onChange={(val) => set('auto_trade_trigger', val)}
-              options={[
-                { value: 'RETEST_READY', label: 'Retest ready (safer, default)' },
-                { value: 'CONFIRMED', label: 'Confirmed breakout (earlier, riskier)' },
-              ]} />
-            <p className="note" style={{ marginTop: 8 }}>Which ORB signal state fires an auto entry.</p>
           </div>
           <div className="field"><label>SMC ATR stop multiple (fallback)</label>
             <input type="number" step="0.1" min="0.5" max="5" value={cfg.auto_trade_smc_atr_stop_mult ?? 1.5}

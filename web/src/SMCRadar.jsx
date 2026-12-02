@@ -133,6 +133,9 @@ export default function SMCRadar() {
                 <th>Score</th>
                 <th>Zone</th>
                 <th className="num">Price</th>
+                <th className="num">Entry</th>
+                <th className="num">Target</th>
+                <th className="num">Stop</th>
                 <th>Strong High</th>
                 <th>Strong Low</th>
                 <th>Weak High</th>
@@ -149,7 +152,7 @@ export default function SMCRadar() {
                 ))
               ) : (
                 <tr>
-                  <td colSpan="11">
+                  <td colSpan="14">
                     <div className="empty">
                       No SMC opportunities matching your filters. Adjust filters or wait for market conditions to develop.
                     </div>
@@ -222,6 +225,11 @@ const OpportunityRow = ({ opp }) => (
       </span>
     </td>
     <td className="num">{fmt(opp.price)}</td>
+    <td className="num">{opp.trade && opp.trade.entry ? fmt(opp.trade.entry) : '—'}</td>
+    <td className="num" style={{ color: opp.trade && opp.trade.target ? '#48d3a4' : undefined }}>
+      {opp.trade && opp.trade.target ? fmt(opp.trade.target) : '—'}</td>
+    <td className="num" style={{ color: opp.trade && opp.trade.stop ? '#e5676f' : undefined }}>
+      {opp.trade && opp.trade.stop ? fmt(opp.trade.stop) : '—'}</td>
     <td className="num">{opp.strong_high ? fmt(opp.strong_high) : '—'}</td>
     <td className="num">{opp.strong_low ? fmt(opp.strong_low) : '—'}</td>
     <td className="num">{opp.weak_high ? fmt(opp.weak_high) : '—'}</td>

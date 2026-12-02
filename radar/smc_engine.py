@@ -9,6 +9,8 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Tuple, Dict
+from . import levels as level_engine
+from . import smc_luxalgo
 from .utils import now_ist
 from .models import (
     Candle, Instrument, Tick, SMCPivot, SMCOrderBlock, SMCFairValueGap, SMCZone,
@@ -162,33 +164,26 @@ def detect_order_block(candles: list[Candle], pivot: SMCPivot, bias: str) -> Opt
     )
 
 
-def calculate_zones(trailing_high: float, trailing_low: float) -> list[SMCZone]:
-    """Calculate Premium, Equilibrium, and Discount zones"""
+def calculate_zones(trailing_high: float, trailing_low: float,
+                    eq_band_pct: float = 0.05) -> list[SMCZone]:
+    """Premium / Equilibrium / Discount zones — LuxAlgo split (Issue #6, 2026-12-02).
+
+    LuxAlgo splits the dealing range at the **50% equilibrium midline**: anything above is premium,
+    anything below is discount, with equilibrium only a thin band around the midline (LuxAlgo draws
+    0.475–0.525, i.e. a 5% band). `eq_band_pct` is that band's total width as a fraction of the range
+    (default 0.05 = ±2.5% around the midline). This replaces the old 25/50/25 split, which only called
+    the outer 25% premium/discount and traded far fewer setups than the chart shows.
+    """
     if trailing_high <= trailing_low:
         return []
 
     range_size = trailing_high - trailing_low
+    midline = trailing_low + 0.5 * range_size
+    eq_half = max(0.0, min(eq_band_pct, 0.9)) / 2.0 * range_size
 
-    # Premium: top 25% of range
-    premium = SMCZone(
-        zone_type='PREMIUM',
-        high=trailing_high,
-        low=trailing_high - (0.25 * range_size)
-    )
-
-    # Equilibrium: middle 50% of range
-    equilibrium = SMCZone(
-        zone_type='EQUILIBRIUM',
-        high=trailing_high - (0.25 * range_size),
-        low=trailing_low + (0.25 * range_size)
-    )
-
-    # Discount: bottom 25% of range
-    discount = SMCZone(
-        zone_type='DISCOUNT',
-        high=trailing_low + (0.25 * range_size),
-        low=trailing_low
-    )
+    premium = SMCZone(zone_type='PREMIUM', high=trailing_high, low=midline + eq_half)
+    equilibrium = SMCZone(zone_type='EQUILIBRIUM', high=midline + eq_half, low=midline - eq_half)
+    discount = SMCZone(zone_type='DISCOUNT', high=midline - eq_half, low=trailing_low)
 
     return [premium, equilibrium, discount]
 
@@ -333,6 +328,24 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
         'target': round(target, 2),
         'rr': round(net_reward / risk, 2),
     })
+    # Level Engine (flag `use_level_engine`): SMC is AUTHORITATIVE — it trades ONLY on confluence.
+    # Re-price entry/stop/target from the confluence of SMC's rich level set (order blocks, FVGs, EMA,
+    # volume profile, EQH/EQL, prior S/R). A confluence plan OVERRIDES the zone-fade pricing; if NONE
+    # is found the setup is dropped to untradeable (entry/stop/target removed) — no naked fade. The
+    # setup is still surfaced (side/in_fresh_ob) for the UI, just not auto-traded.
+    if level_engine.enabled(config):
+        extra = level_engine.prior_session_levels(
+            getattr(state.info, 'resistance', None), getattr(state.info, 'support', None), config)
+        lp = level_engine.build_trade_plan(
+            direction=side, price=current_price, candles=getattr(state, 'candles', None) or [],
+            config=config, order_blocks=state.order_blocks, fvgs=state.fair_value_gaps,
+            mtf=level_engine.mtf_from_instrument(state.info), extra_levels=extra)
+        if lp is not None:
+            plan.update({'entry': round(lp.entry, 2), 'stop': round(lp.stop, 2),
+                         'target': round(lp.targets[0], 2), 'rr': round(lp.rr, 2)})
+        else:
+            for k in ('entry', 'stop', 'target', 'rr'):
+                plan.pop(k, None)
     return plan
 
 
@@ -497,44 +510,47 @@ def calculate_smc_score(state: SMCSymbolState, current_price: float) -> int:
     score += min(ob_bonus, 20)  # Cap at 20 points
 
     # === 3B. FAIR VALUE GAP CONFLUENCE (0-15 points) ===
-    # NEW: Scores unfilled FVGs (institutional price imbalances)
-    fvg_bonus = 0
-    if hasattr(state, 'fair_value_gaps') and state.fair_value_gaps:
+    # Scores unfilled FVGs (institutional price imbalances). Credit the STRONGEST qualifying FVG, not
+    # the first one found (audit fix B, 2026-12-02 — mirrors the order-block max() fix).
+    fvg_bonus = 0.0
+    if getattr(state, 'fair_value_gaps', None):
         for fvg in state.fair_value_gaps[-10:]:  # Check last 10 FVGs
-            # Skip filled FVGs (no longer valid)
-            if fvg.filled:
+            if fvg.filled:                        # skip filled FVGs (no longer valid)
                 continue
-
-            # Check if price is within the FVG
+            cand = 0.0
             if fvg.low <= current_price <= fvg.high:
-                # Price IS in the unfilled gap - high value setup
-                if fvg.gap_size_pct > 1.0:
-                    base_score = 15  # Large gap (>1%)
-                elif fvg.gap_size_pct > 0.5:
-                    base_score = 10  # Medium gap
-                else:
-                    base_score = 5   # Small gap
-
-                # Apply zone alignment bonus
+                # Price IS in the unfilled gap
+                base_score = 15 if fvg.gap_size_pct > 1.0 else (10 if fvg.gap_size_pct > 0.5 else 5)
                 if current_zone.zone_type == 'PREMIUM' and fvg.bias == 'BEARISH':
-                    fvg_bonus += base_score  # Bearish FVG in premium
+                    cand = base_score
                 elif current_zone.zone_type == 'DISCOUNT' and fvg.bias == 'BULLISH':
-                    fvg_bonus += base_score  # Bullish FVG in discount
+                    cand = base_score
                 else:
-                    fvg_bonus += base_score * 0.6  # Some value but not aligned
-
-            # Check if price is near the FVG (within 0.5%)
+                    cand = base_score * 0.6       # some value but not aligned
             elif fvg.low > 0:
                 distance_pct = min(abs(current_price - fvg.low) / current_price,
-                                 abs(current_price - fvg.high) / current_price)
-                if distance_pct < 0.005:  # Within 0.5%
-                    fvg_bonus += 8 if fvg.gap_size_pct > 0.5 else 5
-
-            # Only count the best FVG, don't stack
-            if fvg_bonus > 0:
-                break
+                                   abs(current_price - fvg.high) / current_price)
+                if distance_pct < 0.005:          # within 0.5%
+                    cand = 8 if fvg.gap_size_pct > 0.5 else 5
+            fvg_bonus = max(fvg_bonus, cand)
 
     score += min(fvg_bonus, 15)  # Cap at 15 points
+
+    # === 3C. EQUAL HIGHS / LOWS — LIQUIDITY TARGET (0-10 points) ===
+    # Liquidity resting beyond the setup is what price is drawn to: equal HIGHS above a discount/long
+    # (a pool to sweep), equal LOWS below a premium/short. Nearer liquidity scores higher.
+    eq_bonus = 0
+    if current_zone.zone_type == 'DISCOUNT' and getattr(state, 'equal_highs', None):
+        above = [lvl for lvl in state.equal_highs if lvl > current_price]
+        if above:
+            dist = (min(above) - current_price) / current_price
+            eq_bonus = 10 if dist < 0.01 else (7 if dist < 0.02 else 4)
+    elif current_zone.zone_type == 'PREMIUM' and getattr(state, 'equal_lows', None):
+        below = [lvl for lvl in state.equal_lows if lvl < current_price]
+        if below:
+            dist = (current_price - max(below)) / current_price
+            eq_bonus = 10 if dist < 0.01 else (7 if dist < 0.02 else 4)
+    score += min(eq_bonus, 10)
 
     # === 4. STRUCTURE ALIGNMENT (0-10 points) ===
     if state.structures:
@@ -547,9 +563,10 @@ def calculate_smc_score(state: SMCSymbolState, current_price: float) -> int:
             score += 5  # Some structure present
 
     # === 5. RECENCY FACTOR (0-15 points bonus/penalty) ===
-    # Recent pivots and zone entries are more valuable
-    from datetime import datetime, timedelta
-    now = now_ist()
+    # Recent pivots and zone entries are more valuable. Audit fix A (2026-12-02): age against the LATEST
+    # CANDLE time, not the wall clock — otherwise replaying a captured session (the v2 fidelity gate /
+    # any backtest) ages everything against real-now and scores recency wrong.
+    now = state.candles[-1].at if getattr(state, 'candles', None) else now_ist()
     recency_bonus = 0
 
     # Check pivot recency (how recently the pivot was formed)
@@ -777,43 +794,32 @@ def calculate_smc_score_with_breakdown(state: SMCSymbolState, current_price: flo
     breakdown['order_block_score'] = min(ob_bonus, 20)
     breakdown['details']['order_blocks'] = ob_details[0] if ob_details else "None fresh/aligned"
 
-    # === 3B. FAIR VALUE GAP ===
-    fvg_bonus = 0
-    fvg_details = []
-    if hasattr(state, 'fair_value_gaps') and state.fair_value_gaps:
+    # === 3B. FAIR VALUE GAP === (audit fix B: credit the STRONGEST qualifying FVG, not the first)
+    fvg_bonus = 0.0
+    fvg_detail = None
+    if getattr(state, 'fair_value_gaps', None):
         for fvg in state.fair_value_gaps[-10:]:
             if fvg.filled:
                 continue
-
+            cand, detail = 0.0, None
             if fvg.low <= current_price <= fvg.high:
-                if fvg.gap_size_pct > 1.0:
-                    base_score = 15
-                elif fvg.gap_size_pct > 0.5:
-                    base_score = 10
-                else:
-                    base_score = 5
-
+                base_score = 15 if fvg.gap_size_pct > 1.0 else (10 if fvg.gap_size_pct > 0.5 else 5)
                 if current_zone.zone_type == 'PREMIUM' and fvg.bias == 'BEARISH':
-                    fvg_bonus += base_score
-                    fvg_details.append(f"In {fvg.bias} FVG ({fvg.gap_size_pct:.2f}%, aligned)")
+                    cand, detail = base_score, f"In {fvg.bias} FVG ({fvg.gap_size_pct:.2f}%, aligned)"
                 elif current_zone.zone_type == 'DISCOUNT' and fvg.bias == 'BULLISH':
-                    fvg_bonus += base_score
-                    fvg_details.append(f"In {fvg.bias} FVG ({fvg.gap_size_pct:.2f}%, aligned)")
+                    cand, detail = base_score, f"In {fvg.bias} FVG ({fvg.gap_size_pct:.2f}%, aligned)"
                 else:
-                    fvg_bonus += base_score * 0.6
-                    fvg_details.append(f"In {fvg.bias} FVG ({fvg.gap_size_pct:.2f}%, not aligned)")
+                    cand, detail = base_score * 0.6, f"In {fvg.bias} FVG ({fvg.gap_size_pct:.2f}%, not aligned)"
             elif fvg.low > 0:
                 distance_pct = min(abs(current_price - fvg.low) / current_price,
-                                 abs(current_price - fvg.high) / current_price)
+                                   abs(current_price - fvg.high) / current_price)
                 if distance_pct < 0.005:
-                    fvg_bonus += 8 if fvg.gap_size_pct > 0.5 else 5
-                    fvg_details.append(f"Near {fvg.bias} FVG ({distance_pct:.2%})")
-
-            if fvg_bonus > 0:
-                break
+                    cand, detail = (8 if fvg.gap_size_pct > 0.5 else 5), f"Near {fvg.bias} FVG ({distance_pct:.2%})"
+            if cand > fvg_bonus:
+                fvg_bonus, fvg_detail = cand, detail
 
     breakdown['fvg_score'] = min(fvg_bonus, 15)
-    breakdown['details']['fvg'] = fvg_details[0] if fvg_details else "None unfilled"
+    breakdown['details']['fvg'] = fvg_detail or "None unfilled"
 
     # === 4. STRUCTURE ALIGNMENT ===
     structure_score = 0
@@ -833,9 +839,9 @@ def calculate_smc_score_with_breakdown(state: SMCSymbolState, current_price: flo
 
     breakdown['structure_score'] = structure_score
 
-    # === 5. RECENCY FACTOR ===
+    # === 5. RECENCY FACTOR === (audit fix A: age against the latest candle, not the wall clock)
     from datetime import datetime
-    now = now_ist()
+    now = state.candles[-1].at if getattr(state, 'candles', None) else now_ist()
     recency_bonus = 0
     recency_details = []
 
@@ -963,97 +969,108 @@ class SMCEngine:
         # Update ATR
         state.atr = calculate_atr(state.candles)
 
-        # Detect pivots
-        swing_high, swing_low = detect_pivot(state.candles, size=50)
-        internal_high, internal_low = detect_pivot(state.candles, size=5)
+        # Issue #6 faithful LuxAlgo detectors (default ON). Flag off → the legacy approximations.
+        faithful = bool(self.config.get('smc_faithful_detectors', True))
 
-        # Update swing pivots - ONLY update if we found a NEW pivot
-        # This ensures we always have the most recent pivot available
+        # Detect pivots — LuxAlgo leg method, or the legacy symmetric fractal.
+        if faithful:
+            swing_high, swing_low = smc_luxalgo.pivots(state.candles, 50)
+            internal_high, internal_low = smc_luxalgo.pivots(state.candles, 5)
+        else:
+            swing_high, swing_low = detect_pivot(state.candles, size=50)
+            internal_high, internal_low = detect_pivot(state.candles, size=5)
+
+        # Update swing pivots — only on a genuinely new pivot; tag strong/weak vs the previous.
         if swing_high:
-            # Check if this is a different pivot than what we have
             is_new_pivot = (state.swing_high is None or
-                           state.swing_high.time != swing_high.time or
-                           state.swing_high.level != swing_high.level)
-
+                            state.swing_high.time != swing_high.time or
+                            state.swing_high.level != swing_high.level)
             if is_new_pivot:
-                # Determine if strong or weak high compared to previous
-                if state.swing_high:
-                    swing_high.is_strong = swing_high.level > state.swing_high.level
-                else:
-                    swing_high.is_strong = True
-
+                swing_high.is_strong = (state.swing_high is None or swing_high.level > state.swing_high.level)
                 state.swing_high = swing_high
-
-                # Detect order block for new pivot (enhanced with 50% body zones)
-                ob = detect_order_block_enhanced(state.candles, swing_high, 'BEARISH')
-                if ob:
-                    state.order_blocks.append(ob)
-                    if len(state.order_blocks) > 10:
-                        state.order_blocks.pop(0)
+                if not faithful:   # legacy OB = per-pivot; faithful OB regenerated from structure below
+                    ob = detect_order_block_enhanced(state.candles, swing_high, 'BEARISH')
+                    if ob:
+                        state.order_blocks.append(ob)
+                        if len(state.order_blocks) > 10:
+                            state.order_blocks.pop(0)
 
         if swing_low:
-            # Check if this is a different pivot than what we have
             is_new_pivot = (state.swing_low is None or
-                           state.swing_low.time != swing_low.time or
-                           state.swing_low.level != swing_low.level)
-
+                            state.swing_low.time != swing_low.time or
+                            state.swing_low.level != swing_low.level)
             if is_new_pivot:
-                # Determine if strong or weak low compared to previous
-                if state.swing_low:
-                    swing_low.is_strong = swing_low.level < state.swing_low.level
-                else:
-                    swing_low.is_strong = True
-
+                swing_low.is_strong = (state.swing_low is None or swing_low.level < state.swing_low.level)
                 state.swing_low = swing_low
+                if not faithful:
+                    ob = detect_order_block_enhanced(state.candles, swing_low, 'BULLISH')
+                    if ob:
+                        state.order_blocks.append(ob)
+                        if len(state.order_blocks) > 10:
+                            state.order_blocks.pop(0)
 
-                # Detect order block for new pivot (enhanced with 50% body zones)
-                ob = detect_order_block_enhanced(state.candles, swing_low, 'BULLISH')
-                if ob:
-                    state.order_blocks.append(ob)
-                    if len(state.order_blocks) > 10:
-                        state.order_blocks.pop(0)
-
-        # Update internal pivots (these can change more frequently)
+        # Update internal pivots (change more frequently)
         if internal_high:
             state.internal_high = internal_high
         if internal_low:
             state.internal_low = internal_low
 
-        # Detect Fair Value Gaps (FVG) - 3-candle price imbalances
+        # Order blocks — faithful: the extreme parsed bar within each structure-break leg, with LuxAlgo
+        # mitigation (regenerated from the full series each bar, like the indicator).
+        if faithful:
+            state.order_blocks = smc_luxalgo.order_blocks(state.candles, 50)
+
+        # Fair Value Gaps
         if len(state.candles) >= 3:
-            new_fvgs = detect_fair_value_gaps(state.candles)
-            if new_fvgs:
-                state.fair_value_gaps = new_fvgs
-                # Update fill status for all FVGs
+            new_fvgs = (smc_luxalgo.fair_value_gaps(state.candles) if faithful
+                        else detect_fair_value_gaps(state.candles))
+            state.fair_value_gaps = new_fvgs or []
+            if state.fair_value_gaps:
                 update_fvg_fill_status(state.fair_value_gaps, state.candles)
 
-        # Detect structure (simplified - full BOS/CHoCH detection would be more complex)
-        if len(state.candles) >= 2:
+        # Structure (BOS / CHoCH) + EQH/EQL liquidity (faithful)
+        if faithful:
+            breaks = list(smc_luxalgo.structure_breaks(state.candles, 50))
+            if breaks:
+                last = breaks[-1]
+                btime = state.candles[last['index']].at
+                state.trend = last['bias']
+                if not any((not s.internal) and s.time == btime for s in state.structures):
+                    state.structures.append(SMCStructure(structure_type=last['kind'], bias=last['bias'],
+                                                         level=last['level'], time=btime, internal=False))
+                    if len(state.structures) > 10:
+                        state.structures.pop(0)
+            # Internal structure (size 5) — the earlier shift-of-character; skip when it coincides with
+            # the swing level (LuxAlgo's extraCondition).
+            internal_breaks = list(smc_luxalgo.structure_breaks(state.candles, 5))
+            if internal_breaks:
+                li = internal_breaks[-1]
+                itime = state.candles[li['index']].at
+                swing_lvl = (state.swing_high.level if li['bias'] == 'BULLISH' and state.swing_high
+                             else state.swing_low.level if state.swing_low else None)
+                if li['level'] != swing_lvl and not any(s.internal and s.time == itime for s in state.structures):
+                    state.structures.append(SMCStructure(structure_type=li['kind'], bias=li['bias'],
+                                                         level=li['level'], time=itime, internal=True))
+                    if len(state.structures) > 10:
+                        state.structures.pop(0)
+            # Equal highs / lows (liquidity) — LuxAlgo size 3, threshold 0.1 × ATR.
+            eqh, eql = smc_luxalgo.equal_highs_lows(state.candles, 3, 0.1, state.atr)
+            state.equal_highs = [lvl for _, lvl in eqh][-10:]
+            state.equal_lows = [lvl for _, lvl in eql][-10:]
+        elif len(state.candles) >= 2:
             current_candle = state.candles[-1]
             prev_candle = state.candles[-2]
-
-            # Bullish structure break
             if state.swing_high and current_candle.close > state.swing_high.level > prev_candle.close:
-                structure = SMCStructure(
-                    structure_type='BOS' if state.trend == 'BULLISH' else 'CHOCH',
-                    bias='BULLISH',
-                    level=state.swing_high.level,
-                    time=current_candle.at
-                )
-                state.structures.append(structure)
+                state.structures.append(SMCStructure(
+                    structure_type='BOS' if state.trend == 'BULLISH' else 'CHOCH', bias='BULLISH',
+                    level=state.swing_high.level, time=current_candle.at))
                 state.trend = 'BULLISH'
                 if len(state.structures) > 10:
                     state.structures.pop(0)
-
-            # Bearish structure break
             if state.swing_low and current_candle.close < state.swing_low.level < prev_candle.close:
-                structure = SMCStructure(
-                    structure_type='BOS' if state.trend == 'BEARISH' else 'CHOCH',
-                    bias='BEARISH',
-                    level=state.swing_low.level,
-                    time=current_candle.at
-                )
-                state.structures.append(structure)
+                state.structures.append(SMCStructure(
+                    structure_type='BOS' if state.trend == 'BEARISH' else 'CHOCH', bias='BEARISH',
+                    level=state.swing_low.level, time=current_candle.at))
                 state.trend = 'BEARISH'
                 if len(state.structures) > 10:
                     state.structures.pop(0)

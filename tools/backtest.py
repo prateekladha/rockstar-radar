@@ -199,9 +199,12 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                 res = _manage(pos, bar, cfg, use_exit_engine)
                 if res is not None:
                     ex, reason = res
+                    _pnl = _close_pnl(pos, ex)
+                    _risk = abs(pos.entry - pos.init_stop) * pos.qty
                     trades.append({'symbol': sym, 'side': pos.side, 'day': day, 'at': bar.at,
-                                   'pnl': _close_pnl(pos, ex), 'reason': reason,
-                                   'score': pos.score, 'conf': pos.conf, 'sig': pos.sig, 'qty': pos.qty})
+                                   'pnl': _pnl, 'result_r': (_pnl / _risk) if _risk else None,
+                                   'reason': reason, 'score': pos.score, 'conf': pos.conf,
+                                   'sig': pos.sig, 'qty': pos.qty})
                     pos = None
             eng.process_candle(sym, bar)
             eng.process_tick(sym, Tick(symbol=sym, price=bar.close, time=bar.at))

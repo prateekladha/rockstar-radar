@@ -36,7 +36,9 @@ export default function Trades() {
   const hotOrders = useNewRowHighlight(orders && orders.items,
     { resetKey: `${mode}|${f.status}|${f.side}|${f.q}|${page}` })
 
+  // Close CTA: exit the position at CMP (the backend uses the live price when no exit_price is sent).
   const close = async (id) => { await api(`/api/orders/${id}/close`, { method: 'POST', body: {} }); refreshLive(); loadOrders() }
+  const onTargetSaved = () => { refreshLive(); loadOrders() }
   const cancel = async (id) => { await api(`/api/orders/${id}/cancel`, { method: 'POST' }); refreshLive(); loadOrders() }
   const afterPlace = () => { setPlace(false); refreshLive(); loadOrders() }
   if (!pnl || !orders) return <div className="empty">Loading…</div>
@@ -90,7 +92,7 @@ export default function Trades() {
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td><td className="num">{fmt(o.fill_price != null ? o.fill_price : o.entry)}</td>
                   <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
-                  <td className="num">{fmt(o.stop)}</td><td className="num">{fmt(o.target)}</td>
+                  <td className="num">{fmt(o.stop)}</td><TargetCell o={o} onSaved={onTargetSaved} />
                   <td className={'num ' + (o.unrealized != null ? (o.unrealized >= 0 ? 'up' : 'down') : '')}>{o.unrealized != null ? money(o.unrealized) : '—'}</td>
                   <td className="num"><button className="btn danger" onClick={() => close(o.id)}>Close</button></td></tr>
               )) : <tr><td colSpan="10"><div className="empty">No open positions. Place an order or act on a radar signal.</div></td></tr>}
@@ -145,6 +147,41 @@ export default function Trades() {
 
       {place && <PlaceOrder onClose={() => setPlace(false)} onDone={afterPlace} />}
     </div>
+  )
+}
+
+// Editable target cell on an open position — a dedicated CTA to CHANGE the take-profit (separate from
+// Close, which exits at CMP). Saving PATCHes the order's target; the auto-exit then uses the new value.
+function TargetCell({ o, onSaved }) {
+  const [editing, setEditing] = useState(false)
+  const [val, setVal] = useState(o.target != null ? String(o.target) : '')
+  const [err, setErr] = useState('')
+  const save = async () => {
+    try {
+      await api(`/api/orders/${o.id}/target`, { method: 'POST', body: { target: Number(val) } })
+      setErr(''); setEditing(false); onSaved && onSaved()
+    } catch (e) { setErr(e.message || 'Error') }
+  }
+  if (!editing) {
+    return (
+      <td className="num">
+        <span>{o.target != null ? fmt(o.target) : '—'}</span>{' '}
+        <button className="btn" title="Change target price" style={{ padding: '2px 6px', fontSize: 11 }}
+          onClick={() => { setVal(o.target != null ? String(o.target) : ''); setEditing(true) }}>✎</button>
+      </td>
+    )
+  }
+  return (
+    <td className="num">
+      <div style={{ display: 'flex', gap: 4, alignItems: 'center', justifyContent: 'flex-end' }}>
+        <input value={val} autoFocus onChange={e => setVal(e.target.value.replace(/[^\d.]/g, ''))}
+          style={{ width: 62, textAlign: 'right', padding: '3px 5px' }} />
+        <button className="btn primary" style={{ padding: '3px 7px' }} onClick={save}>✓</button>
+        <button className="btn" style={{ padding: '3px 7px' }}
+          onClick={() => { setEditing(false); setErr('') }}>✕</button>
+      </div>
+      {err && <div className="err-txt" style={{ fontSize: 10, textAlign: 'right' }}>{err}</div>}
+    </td>
   )
 }
 

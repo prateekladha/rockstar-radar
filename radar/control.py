@@ -60,13 +60,20 @@ EDITABLE_CONFIG = {
     'retest_expiry_minutes': ('int', 1, 240),
     'min_net_reward_risk': ('num', 0, 100),
     'estimated_roundtrip_cost_pct': ('num', 0, 10),
+    # Level Engine: price entry/stop/target from the CONFLUENCE of all levels (Fib pivots, order
+    # blocks, FVG, volume profile VAH/VAL/POC, EQH/EQL, EMA 5/20, OR, prior-session S/R) instead of
+    # the simple formula. ON = a confluence plan overrides the formula when found; the formula still
+    # stands when none is found (never a no-trade). Applies to both ORB and SMC. Default ON.
+    'use_level_engine': ('bool', None, None),
+    # Faithful LuxAlgo SMC detectors (Issue #6): pivots (leg method), order blocks (extreme parsed bar
+    # + volatility parsing), FVG (momentum + auto threshold), swing + internal structure, EQH/EQL —
+    # matched to the LuxAlgo chart. OFF falls back to the legacy approximations. Default ON.
+    'smc_faithful_detectors': ('bool', None, None),
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0, 10),   # hard ceiling: keep conservative (0.5-1%)
-    # Which signal status fires an auto PAPER entry. RETEST_READY = wait for the breakout to pull
-    # back and re-confirm (safer, fewer trades, default); CONFIRMED = enter on the breakout
-    # confirmation itself (earlier, more trades, riskier). Per-user override via settings; falls
-    # back to the config.json default. (For 'enum', the 2nd tuple slot is the set of allowed values.)
-    'auto_trade_trigger': ('enum', ('RETEST_READY', 'CONFIRMED'), None),
+    # auto_trade_trigger (RETEST_READY vs CONFIRMED) was removed from the editable settings 2026-12-02:
+    # we only enter on RETEST_READY, and under the Level Engine entries fire on confluence. The engine
+    # still defaults to RETEST_READY from config.json; it is just no longer a user-facing toggle.
     # Auto PAPER trading on SMC (Smart Money Concepts) opportunities — separate, opt-in strategy
     # alongside the ORB auto-trade. Enters LONG in a discount zone / SHORT in a premium zone once
     # the score clears `auto_trade_smc_min_score` and the net R:R clears the 2:1 gate. The stop

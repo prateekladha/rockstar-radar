@@ -123,8 +123,24 @@ def compute_daily_profile(symbol: str, industry: str, candles: list[Candle], cut
     below = sorted({round(c.low, 2) for c in completed[-20:] if c.low > 0})
     # Liquidity is primary, volatility secondary. Don't call this probability of winning.
     score = math.log1p(turnover) * 20 + min(atr_pct, 4.0) * 3
+    # MTF reference levels: high/low of the last COMPLETED calendar week and month before `cutoff`.
+    cur_week, cur_month = cutoff.isocalendar()[:2], (cutoff.year, cutoff.month)
+    weeks: dict = {}
+    months: dict = {}
+    for c in completed:
+        weeks.setdefault(c.at.isocalendar()[:2], []).append(c)
+        months.setdefault((c.at.year, c.at.month), []).append(c)
+
+    def _hl(buckets, keys):
+        cs = buckets.get(max(keys)) if keys else None
+        return (max(x.high for x in cs), min(x.low for x in cs)) if cs else (0, 0)
+    pw_hi, pw_lo = _hl(weeks, [k for k in weeks if k < cur_week])
+    pm_hi, pm_lo = _hl(months, [k for k in months if k < cur_month])
     return Instrument(symbol=symbol, industry=industry, median_turnover_cr=round(turnover, 2),
                       daily_atr_pct=round(atr_pct, 2), previous_close=last.close,
+                      previous_high=last.high, previous_low=last.low,
+                      previous_week_high=pw_hi, previous_week_low=pw_lo,
+                      previous_month_high=pm_hi, previous_month_low=pm_lo,
                       resistance=above, support=below,
                       selection_score=round(score, 2))
 

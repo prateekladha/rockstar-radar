@@ -39,6 +39,13 @@ class Instrument:
     support: list[float] = field(default_factory=list)
     selection_score: float = 0
     source: str = 'AUTO'  # MORNING or AUTO; not used to bias trade scoring
+    # Appended at the END so positional construction elsewhere is unaffected.
+    previous_high: float = 0   # prior session's daily high — for Fib pivots
+    previous_low: float = 0    # prior session's daily low — for Fib pivots
+    previous_week_high: float = 0    # MTF reference levels (prev completed week / month)
+    previous_week_low: float = 0
+    previous_month_high: float = 0
+    previous_month_low: float = 0
 
 
 @dataclass
@@ -225,6 +232,10 @@ class SMCSymbolState:
 
     # Recent structures
     structures: list[SMCStructure] = field(default_factory=list)
+
+    # Equal highs / equal lows — liquidity pools (levels only). Populated by the faithful detectors.
+    equal_highs: list[float] = field(default_factory=list)
+    equal_lows: list[float] = field(default_factory=list)
 
     # Current opportunity
     opportunity: Optional[SMCOpportunity] = None

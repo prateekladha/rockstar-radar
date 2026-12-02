@@ -509,6 +509,14 @@ def start_live(config: dict, selection_path: Path, port: int):
             print(f'Telegram notify failed: {type(e).__name__}: {e}')
     engine = RadarEngine(info, config, today, on_signal=on_signal)
     smc_engine = SMCEngine(info, config)  # SMC engine for Smart Money Concepts analysis
+
+    # Let the ORB Level Engine fold the SMC engine's order blocks / FVGs into its confluence.
+    def _smc_levels(symbol):
+        s = smc_engine.states.get(symbol)
+        if s is None:
+            return [], []
+        return list(s.order_blocks or []), list(s.fair_value_gaps or [])
+    engine.smc_provider = _smc_levels
     restored_candles, restored_events = restore_today_from_local_logs(engine, journal)
     if restored_candles or restored_events:
         print(f'Restored {restored_candles} prior completed candles and '

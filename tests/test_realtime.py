@@ -10,7 +10,9 @@ from radar.utils import load_config, market_dt
 DAY = date(2026, 11, 5)
 SYM = 'NSE:BHARTIARTL-EQ'
 # Written against 5-minute bars; see test_one_minute_candles.py for the 1-minute path.
-CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar')
+# use_level_engine OFF: these test the formula / provisional-reconcile path (Level Engine default ON
+# in prod is covered by tests/test_levels.py + tests/test_level_wiring.py).
+CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False)
 
 
 def c(hhmm, o, h, l, cl, v):

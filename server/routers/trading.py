@@ -249,6 +249,35 @@ async def close_order(oid: int, request: Request, user: User = Depends(require_u
     return o.public()
 
 
+@router.post('/orders/{oid}/target')
+async def update_target(oid: int, request: Request, user: User = Depends(require_user),
+                        db: Session = Depends(get_db)):
+    """Change the target (take-profit) of an open position or a working order. The auto-exit uses the
+    new target on its next check. Does NOT close the position — that's /close (which exits at CMP)."""
+    o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
+    if o is None:
+        return JSONResponse({'error': 'Order not found.'}, status_code=404)
+    if o.status not in ('open', 'pending'):
+        return JSONResponse({'error': 'Only an open position or a working order can have its target '
+                             'changed.'}, status_code=400)
+    b = await request.json()
+    try:
+        target = float(b.get('target'))
+    except (TypeError, ValueError):
+        return JSONResponse({'error': 'Target must be a number.'}, status_code=400)
+    if target <= 0:
+        return JSONResponse({'error': 'Target must be greater than zero.'}, status_code=400)
+    ref = o.fill_price if o.fill_price is not None else o.entry
+    if ref is not None:
+        if o.side == 'LONG' and target <= ref:
+            return JSONResponse({'error': f'A LONG target must be above the entry ({ref}).'}, status_code=400)
+        if o.side == 'SHORT' and target >= ref:
+            return JSONResponse({'error': f'A SHORT target must be below the entry ({ref}).'}, status_code=400)
+    o.target = target
+    db.commit()
+    return o.public()
+
+
 @router.post('/orders/{oid}/cancel')
 async def cancel_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
     o = db.query(Order).filter_by(id=oid, user_id=user.id, status='pending').first()
