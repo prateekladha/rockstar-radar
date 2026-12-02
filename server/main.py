@@ -603,6 +603,19 @@ def internal_radar_state(user_id: int, request: Request, db: Session = Depends(g
     return scanners._radar_state_local(db, u)
 
 
+@app.get('/internal/replay')
+def internal_replay(user_id: int, symbol: str, request: Request, db: Session = Depends(get_db),
+                    day: str = ''):
+    """The scanner pod serves the local session replay for the web pod. Not public."""
+    from . import scanners
+    if not _internal_authorized(request):
+        return JSONResponse({'error': 'forbidden'}, status_code=403)
+    u = db.query(User).filter(User.id == user_id).first()
+    if not u:
+        return {'offline': True, 'reason': 'unknown user'}
+    return scanners._replay_state_local(db, u, symbol, day)
+
+
 @app.get('/internal/smc-state')
 def internal_smc_state(user_id: int, request: Request, db: Session = Depends(get_db)):
     """The scanner pod serves the local SMC state for the web pod. Not public."""

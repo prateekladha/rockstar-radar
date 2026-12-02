@@ -614,23 +614,15 @@ class RadarEngine:
         # shared helper (orb_stop_mode honoured) — the identical math the aggressive CONFIRMED entry uses.
         stop, target, rr = self._breakout_levels(st, op, entry, st.confirmed_side, c.low, c.high)
         st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
-        # Level Engine (flag `use_level_engine`): AUTHORITATIVE — ORB trades ONLY on confluence. A
-        # confluence plan re-prices entry/stop/target; if NONE is found the retest is not tradeable
-        # (no naked breakout-retest). When the flag is OFF, the formula below runs unchanged.
+        # Level Engine (flag `use_level_engine`): ENRICH + FALL BACK. A confluence plan re-prices
+        # entry/stop/target; if none is found, the retest FORMULA stands (entry at the OR level, stop/
+        # target from `_breakout_levels`) — ORB still trades the retest. (Not authoritative: retests are
+        # rare, so blocking the non-confluence ones left ORB at ~0 trades.) Flag OFF = formula only.
         if level_engine.enabled(self.config):
             lp = self._level_plan(st, op, entry, st.confirmed_side)
             if lp is not None:
                 entry, stop, target, rr = lp.entry, lp.stop, lp.targets[0], lp.rr
                 st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
-            else:
-                st.entry = st.stop = st.target = st.net_rr = None
-                st.side = st.confirmed_side
-                st.state = 'RISK_FAIL'
-                st.reason = prov_tag + 'No level confluence at the retest — Level Engine found no tradeable setup.'
-                st.score = max(st.score, 40)
-                self._event(st, st.state, c.at + self.bar_delta, st.reason,
-                            op.high if st.side == 'LONG' else op.low, provisional=provisional)
-                return
         if rr is None or rr < self.config['min_net_reward_risk']:
             st.state = 'RISK_FAIL'
             st.reason = (prov_tag + ('No known prior-session target above/below entry'

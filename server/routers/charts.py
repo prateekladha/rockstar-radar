@@ -63,19 +63,8 @@ def replay(symbol: str, user: User = Depends(require_user), db: Session = Depend
     silently answered with today's bars under yesterday's heading.
     """
     from .. import scanners
-    cc = scanners.effective_cc(db, user)
-    if cc is None:
-        return JSONResponse({'offline': True,
-                             'reason': 'No scan is running, so there is no session to replay. '
-                                       'Connect your broker on a trading day, or turn on the '
-                                       'practice simulation.'})
-    data = cc.replay_state(symbol)
-    session = data.get('session')
-    if day and session and day != session:
-        return JSONResponse({'offline': True,
-                             'reason': f'Replay covers the running session ({session}) only. '
-                                       'Earlier sessions are not kept in memory.'})
-    return data
+    # Proxies to the scanner pod on the web pod (where no ControlCenter lives); runs locally otherwise.
+    return scanners.replay_state(db, user, symbol, day)
 
 
 @router.get('/api/chart/{symbol}')

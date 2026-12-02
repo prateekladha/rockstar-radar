@@ -644,6 +644,32 @@ def _feed_for(db, conn, user, source, idx) -> tuple[str, dict]:
     return 'live', st
 
 
+def replay_state(db: Session, user: User, symbol: str, day: str = '') -> dict:
+    """Session replay for one stock. On the `web` pod proxies to the `scanner` pod (which owns the
+    scanners); otherwise runs locally. This was missing the proxy, so replay always said 'no scan
+    running' on the web pod even with a live scanner on the scanner pod."""
+    if SCANNER_HOST:
+        import urllib.parse
+        extra = '&symbol=' + urllib.parse.quote(symbol, safe='') + (('&day=' + day) if day else '')
+        return _proxy_internal('replay', user.id, extra)
+    return _replay_state_local(db, user, symbol, day)
+
+
+def _replay_state_local(db: Session, user: User, symbol: str, day: str = '') -> dict:
+    cc = effective_cc(db, user)
+    if cc is None:
+        return {'offline': True,
+                'reason': 'No scan is running, so there is no session to replay. '
+                          'Connect your broker on a trading day, or turn on the practice simulation.'}
+    data = cc.replay_state(symbol)
+    session = data.get('session')
+    if day and session and day != session:
+        return {'offline': True,
+                'reason': f'Replay covers the running session ({session}) only. '
+                          'Earlier sessions are not kept in memory.'}
+    return data
+
+
 def radar_state(db: Session, user: User) -> dict:
     """The user's radar feed. On the `web` pod proxies to the `scanner` pod; otherwise runs locally."""
     if SCANNER_HOST:

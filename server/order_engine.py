@@ -563,14 +563,21 @@ def _auto_trade_smc(db: Session) -> int:
                 continue
             app_id, token, committed, blocked_manual = ctx
             gate_on = True
+        le_on = bool(cfg.get('use_level_engine', False))
         for o in opps:
             try:
                 score = int(o.get('score') or 0)
             except (TypeError, ValueError):
                 continue
-            if score < min_score:
+            # New logic (use_level_engine ON): the OB-tap trigger + R:R IS the quality gate, so the old
+            # SMC heuristic score is dropped. Flag OFF keeps the legacy `score >= auto_trade_smc_min_score`.
+            if not le_on and score < min_score:
                 continue
             plan = o.get('trade') or {}
+            # New logic: trade ONLY a real trigger — a fresh order-block tap (plan.confluence True). The
+            # non-trigger watch items carry no ticket and are skipped below (no entry).
+            if le_on and not plan.get('confluence'):
+                continue
             side = plan.get('side')
             entry, stop, target, rr = (plan.get('entry'), plan.get('stop'),
                                        plan.get('target'), plan.get('rr'))

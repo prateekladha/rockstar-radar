@@ -114,25 +114,44 @@ class PriceTradeTest(unittest.TestCase):
             ConfluenceZone(105.9, 106.1, 106.0, RESISTANCE, 2.0, [1, 2]), # target
         ]
 
-    def test_long_plan_anchors_to_zones(self):
+    def test_long_entry_anchored_near_cmp(self):
+        # nearest support (98) is ~1.9 below CMP, > snap (0.5*atr=1.0) -> entry stays at CMP, NOT
+        # dragged to a far zone; stop comes from the nearest support below, target from resistance.
         plan = price_trade('LONG', price=100.0, zones=self._zones(), atr=2.0,
                            config={'min_net_reward_risk': 1.0})
         self.assertIsNotNone(plan)
-        self.assertAlmostEqual(plan.entry, 98.1, places=2)          # top edge of entry zone
-        self.assertLess(plan.stop, 95.0)                            # beyond invalidation zone
-        self.assertAlmostEqual(plan.targets[0], 105.9, places=2)    # near edge of target zone
+        self.assertAlmostEqual(plan.entry, 100.0, places=2)         # at CMP (fillable), not a far limit
+        self.assertLess(plan.stop, plan.entry)                      # stop strictly below entry
+        self.assertGreater(plan.stop, 95.0)                         # from the 98 zone, not miles away
+        self.assertAlmostEqual(plan.targets[0], 105.9, places=2)    # confluence target above
         self.assertGreater(plan.rr, 1.0)
-        self.assertIsNotNone(plan.avg_add)                          # next confluence below = avg level
 
-    def test_rejects_when_rr_below_floor(self):
-        zones = [ConfluenceZone(99.4, 99.6, 99.5, SUPPORT, 2.0, []),
-                 ConfluenceZone(100.4, 100.6, 100.5, RESISTANCE, 2.0, [])]  # target far too close
-        self.assertIsNone(price_trade('LONG', 100.0, zones, atr=2.0,
-                                      config={'min_net_reward_risk': 2.0}))
+    def test_entry_snaps_to_a_very_near_level(self):
+        zones = [ConfluenceZone(99.6, 99.7, 99.65, SUPPORT, 3.0, []),   # 0.3 below CMP, within snap
+                 ConfluenceZone(94.9, 95.1, 95.0, SUPPORT, 2.0, []),
+                 ConfluenceZone(105.9, 106.1, 106.0, RESISTANCE, 2.0, [])]
+        plan = price_trade('LONG', 100.0, zones, atr=2.0, config={'min_net_reward_risk': 1.0})
+        self.assertAlmostEqual(plan.entry, 99.7, places=1)          # snapped to the near support top
 
-    def test_none_without_both_sides(self):
-        only_support = [ConfluenceZone(98, 98, 98, SUPPORT, 1.0, [])]
-        self.assertIsNone(price_trade('LONG', 100.0, only_support, atr=2.0))
+    def test_short_anchored_with_correct_sides(self):
+        zones = [ConfluenceZone(101.9, 102.1, 102.0, RESISTANCE, 3.0, []),
+                 ConfluenceZone(94.9, 95.1, 95.0, SUPPORT, 2.0, [])]
+        plan = price_trade('SHORT', 100.0, zones, atr=2.0, config={'min_net_reward_risk': 1.0})
+        self.assertIsNotNone(plan)
+        self.assertGreaterEqual(plan.entry, 100.0)                  # at/above CMP
+        self.assertGreater(plan.stop, plan.entry)                   # stop above entry for a SHORT
+        self.assertLess(plan.targets[0], plan.entry)
+
+    def test_fallback_target_when_no_confluence_ahead(self):
+        # only a support, no resistance above -> target is an R:R-multiple fallback, still a valid plan
+        zones = [ConfluenceZone(97.9, 98.1, 98.0, SUPPORT, 2.0, [])]
+        plan = price_trade('LONG', 100.0, zones, atr=2.0, config={'min_net_reward_risk': 2.0})
+        self.assertIsNotNone(plan)
+        self.assertGreaterEqual(plan.rr, 2.0 - 0.01)                # fallback meets the floor
+        self.assertGreater(plan.targets[0], plan.entry)
+
+    def test_none_when_atr_unknown(self):
+        self.assertIsNone(price_trade('LONG', 100.0, self._zones(), atr=0.0))
 
 
 class ScoreSizeTest(unittest.TestCase):

@@ -268,6 +268,12 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
         if not confirmed:
             return {'side': side, 'in_fresh_ob': in_fresh_ob}
 
+    # NEW-LOGIC TRIGGER (use_level_engine ON): require a fresh ORDER-BLOCK TAP — the SMC entry EVENT,
+    # the analogue of ORB's retest. Entering 'somewhere in the zone' at CMP with no OB is exactly why
+    # SMC entries were arbitrary. No tap -> surfaced as a watch item, never auto-traded.
+    if level_engine.enabled(config) and not in_fresh_ob:
+        return {'side': side, 'in_fresh_ob': False, 'confluence': False}
+
     atr = state.atr or 0.0
     buf = max(atr * 0.1, current_price * 0.0005)  # small cushion beyond the block
     # No-OB fallback: stop a configurable ATR multiple from entry (or 1% if ATR is unavailable).
@@ -299,7 +305,9 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
             stop = current_price - atr_stop_dist
         if floor_dist > 0:
             stop = min(stop, current_price - floor_dist)   # push the stop at least floor_dist below entry
-        target = (state.swing_high.level if (state.swing_high and state.swing_high.level > current_price)
+        eqh_above = [l for l in (getattr(state, 'equal_highs', None) or []) if l > current_price]
+        target = (min(eqh_above) if eqh_above else                              # liquidity pool first
+                  state.swing_high.level if (state.swing_high and state.swing_high.level > current_price)
                   else state.trailing_high)
     else:  # SHORT
         if in_fresh_ob:
@@ -310,7 +318,9 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
             stop = current_price + atr_stop_dist
         if floor_dist > 0:
             stop = max(stop, current_price + floor_dist)   # push the stop at least floor_dist above entry
-        target = (state.swing_low.level if (state.swing_low and state.swing_low.level < current_price)
+        eql_below = [l for l in (getattr(state, 'equal_lows', None) or []) if l < current_price]
+        target = (max(eql_below) if eql_below else                              # liquidity pool first
+                  state.swing_low.level if (state.swing_low and state.swing_low.level < current_price)
                   else state.trailing_low)
 
     plan = {'side': side, 'in_fresh_ob': in_fresh_ob}
@@ -328,24 +338,12 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
         'target': round(target, 2),
         'rr': round(net_reward / risk, 2),
     })
-    # Level Engine (flag `use_level_engine`): SMC is AUTHORITATIVE — it trades ONLY on confluence.
-    # Re-price entry/stop/target from the confluence of SMC's rich level set (order blocks, FVGs, EMA,
-    # volume profile, EQH/EQL, prior S/R). A confluence plan OVERRIDES the zone-fade pricing; if NONE
-    # is found the setup is dropped to untradeable (entry/stop/target removed) — no naked fade. The
-    # setup is still surfaced (side/in_fresh_ob) for the UI, just not auto-traded.
+    # New SMC logic (use_level_engine ON): this is now a REAL trade — a fresh order-block tap (required
+    # above) with entry at the OB, stop beyond the OB, and the target on the nearest liquidity pool
+    # (EQH/EQL). Mark it confluence so the order engine takes it. No generic CMP-confluence override —
+    # that produced the arbitrary "somewhere in the zone" entries.
     if level_engine.enabled(config):
-        extra = level_engine.prior_session_levels(
-            getattr(state.info, 'resistance', None), getattr(state.info, 'support', None), config)
-        lp = level_engine.build_trade_plan(
-            direction=side, price=current_price, candles=getattr(state, 'candles', None) or [],
-            config=config, order_blocks=state.order_blocks, fvgs=state.fair_value_gaps,
-            mtf=level_engine.mtf_from_instrument(state.info), extra_levels=extra)
-        if lp is not None:
-            plan.update({'entry': round(lp.entry, 2), 'stop': round(lp.stop, 2),
-                         'target': round(lp.targets[0], 2), 'rr': round(lp.rr, 2)})
-        else:
-            for k in ('entry', 'stop', 'target', 'rr'):
-                plan.pop(k, None)
+        plan['confluence'] = True
     return plan
 
 

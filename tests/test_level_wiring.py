@@ -35,30 +35,24 @@ class SmcWiringTest(unittest.TestCase):
         # legacy behaviour: SMC enters at market (current_price)
         self.assertEqual(plan['entry'], 100.0)
 
-    def test_flag_on_overrides_with_confluence(self):
+    def test_smc_trades_on_fresh_ob_tap(self):
+        # New logic: price INSIDE a fresh bullish OB (97.8–98.2) -> a real trigger -> tradeable ticket
+        # with entry at the OB, stop just below it, target on liquidity/swing.
+        cfg = {'use_level_engine': True, 'min_net_reward_risk': 1.0}
+        plan = derive_smc_trade_plan(_state(_ramp()), DISCOUNT, 98.0, cfg)
+        self.assertIn('entry', plan)
+        self.assertIs(plan.get('confluence'), True)           # real OB tap -> auto-tradeable
+        self.assertTrue(plan['in_fresh_ob'])
+        self.assertLess(plan['stop'], plan['entry'])          # stop just below the OB
+        self.assertGreater(plan['target'], plan['entry'])     # target above (liquidity/swing)
+
+    def test_smc_no_ob_tap_no_trade(self):
+        # Price NOT in any fresh OB (100 vs OB 97.8–98.2) -> no trigger -> watch item, NOT auto-traded.
         cfg = {'use_level_engine': True, 'min_net_reward_risk': 1.0}
         plan = derive_smc_trade_plan(_state(_ramp()), DISCOUNT, 100.0, cfg)
-        self.assertIn('entry', plan)
-        self.assertLess(plan['stop'], plan['entry'])          # LONG: stop below entry
-        self.assertGreater(plan['target'], plan['entry'])     # target above entry
-        self.assertGreater(plan['rr'], 0)
-        # the engine re-priced away from a naive market entry to a confluence level
-        self.assertNotEqual(plan['entry'], 100.0)
-
-    def test_smc_is_authoritative_no_confluence_no_trade(self):
-        # SMC is authoritative under the Level Engine: no candles + no resistance above -> no confluence
-        # plan -> the setup is dropped to untradeable (no naked fade).
-        info = Instrument(symbol='NSE:X-EQ', resistance=[], support=[94.0],
-                          daily_atr_pct=1.5, previous_close=100.0)
-        state = SMCSymbolState(
-            info=info, candles=[], atr=1.0,
-            order_blocks=[SMCOrderBlock(high=98.2, low=97.8, time=T0, bias='BULLISH',
-                                        block_type='SWING', body_low=98.0, mitigated=False)],
-            swing_high=SMCPivot(level=106.0, time=T0, bar_index=1, pivot_type='HIGH'),
-            trailing_high=106.0, trailing_low=94.0)
-        cfg = {'use_level_engine': True, 'min_net_reward_risk': 1.0}
-        plan = derive_smc_trade_plan(state, DISCOUNT, 100.0, cfg)
-        self.assertNotIn('entry', plan)        # untradeable when no confluence plan
+        self.assertNotIn('entry', plan)        # no OB tap -> no ticket
+        self.assertFalse(plan['in_fresh_ob'])
+        self.assertIs(plan.get('confluence'), False)
         self.assertEqual(plan['side'], 'LONG')
 
 

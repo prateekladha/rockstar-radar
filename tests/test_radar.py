@@ -88,17 +88,16 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(e.states[SYM].state, 'RETEST_READY')
         self.assertGreater(e.states[SYM].net_rr, 2)
 
-    def test_level_engine_authoritative_no_confluence_risk_fail(self):
-        # Same retest that reaches RETEST_READY above; with the Level Engine ON and no confluence
-        # plan, ORB is authoritative -> the retest is NOT tradeable (RISK_FAIL).
+    def test_level_engine_falls_back_to_formula_when_no_confluence(self):
+        # Same retest that reaches RETEST_READY above; with the Level Engine ON but no confluence found,
+        # ORB FALLS BACK to the retest formula (still trades the retest) — not RISK_FAIL.
         e = engine(highs=[1016], config=dict(CFG, use_level_engine=True))
         e._level_plan = lambda *a, **k: None   # force "no confluence found"
         e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
         e.ingest_closed_bar(SYM, cd('09:20', 1002, 1006, 1001, 1005, 30000), market_dt(DAY, '09:25'))
         e.ingest_closed_bar(SYM, cd('09:25', 1005, 1007, 1003.7, 1004.7, 20000), market_dt(DAY, '09:30'))
-        self.assertEqual(e.states[SYM].state, 'RISK_FAIL')
-        self.assertIsNone(e.states[SYM].entry)
-        self.assertIn('confluence', e.states[SYM].reason.lower())
+        self.assertEqual(e.states[SYM].state, 'RETEST_READY')          # formula ticket stands
+        self.assertIsNotNone(e.states[SYM].entry)
 
     def test_confirmed_carries_breakout_ticket(self):
         # A CONFIRMED breakout whose net-R:R clears the gate must carry an entry/stop/target so

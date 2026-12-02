@@ -387,51 +387,72 @@ def net_rr(entry: float, stop: float, target: float, side: str, cost_pct: float)
 
 def price_trade(direction: str, price: float, zones: list[ConfluenceZone], atr: float,
                 config: dict = None) -> Optional[TradePlan]:
-    """Entry at the nearest reaction zone, stop just beyond the next invalidating zone (ATR-buffered),
-    target at the next opposing zone. Returns None if there's no target or net R:R < the floor."""
+    """Price an intraday trade from confluence zones, ANCHORED TO THE CURRENT PRICE.
+
+    Entry sits at CMP — snapped to a confluence level only when one is within `entry_snap_atr`×ATR (a
+    shallow, fillable refinement, never a far limit). Stop = just beyond the nearest confluence level on
+    the risk side (ATR-buffered, floored at `zone_min_stop_atr`×ATR), else an ATR stop — always on the
+    correct side of entry. Target = the nearest confluence level ahead that clears the net-R:R floor,
+    else an ATR/R:R-multiple target that meets it by construction. Returns None only when ATR is unknown
+    or the direction is invalid (so a tradeable setup almost always yields a fillable, sane ticket)."""
     cfg = config or {}
+    if not atr or atr <= 0:
+        return None
     cost_pct = float(cfg.get('estimated_roundtrip_cost_pct', 0.15))
     min_rr = float(cfg.get('min_net_reward_risk', 2.0))
-    buf = float(cfg.get('zone_stop_atr_buffer', 0.25)) * atr
-    fallback = float(cfg.get('zone_stop_atr_mult', 1.0)) * atr
-
-    below = sorted([z for z in zones if z.center < price], key=lambda z: -z.center)  # nearest first
-    above = sorted([z for z in zones if z.center > price], key=lambda z: z.center)
+    snap = float(cfg.get('entry_snap_atr', 0.5)) * atr
+    stop_buf = float(cfg.get('zone_stop_atr_buffer', 0.25)) * atr
+    stop_atr = float(cfg.get('zone_stop_atr_mult', 1.0)) * atr
+    min_stop = float(cfg.get('zone_min_stop_atr', 0.5)) * atr
+    cost = price * cost_pct / 100.0
 
     if direction == 'LONG':
-        if not below or not above:
-            return None
-        entry_z = below[0]
-        entry = entry_z.hi                                   # limit at top edge (first touch)
-        inval = below[1] if len(below) > 1 else None
-        stop = (inval.lo - buf) if inval else (entry - fallback)
-        target_z = above[0]
-        target = target_z.lo                                 # conservative: near edge
+        # Entry at CMP, snapped UP to the strongest support whose top is within `snap` just below price.
+        near = [z for z in zones if z.hi <= price and (price - z.hi) <= snap]
+        entry_z = max(near, key=lambda z: z.strength, default=None)
+        entry = entry_z.hi if entry_z else price
+        # Stop: nearest confluence level below the risk floor, ATR-buffered; else an ATR stop.
+        below = [z for z in zones if z.hi < entry - min_stop]
+        stop_z = max(below, key=lambda z: z.hi, default=None)
+        stop = (stop_z.lo - stop_buf) if stop_z else (entry - stop_atr)
+        if stop > entry - min_stop:                          # guarantee a meaningful stop below entry
+            stop = entry - max(stop_atr, min_stop)
+        risk = entry - stop
+        # Target: nearest confluence above entry that clears the R:R floor; else an R:R-multiple target.
+        aboves = sorted((z for z in zones if z.lo > entry + min_stop), key=lambda z: z.lo)
+        target_z = next((z for z in aboves if (net_rr(entry, stop, z.lo, 'LONG', cost_pct) or 0) >= min_rr), None)
+        target = target_z.lo if target_z else (entry + min_rr * (risk + cost) + cost)
     elif direction == 'SHORT':
-        if not above or not below:
-            return None
-        entry_z = above[0]
-        entry = entry_z.lo
-        inval = above[1] if len(above) > 1 else None
-        stop = (inval.hi + buf) if inval else (entry + fallback)
-        target_z = below[0]
-        target = target_z.hi
+        near = [z for z in zones if z.lo >= price and (z.lo - price) <= snap]
+        entry_z = max(near, key=lambda z: z.strength, default=None)
+        entry = entry_z.lo if entry_z else price
+        above = [z for z in zones if z.lo > entry + min_stop]
+        stop_z = min(above, key=lambda z: z.lo, default=None)
+        stop = (stop_z.hi + stop_buf) if stop_z else (entry + stop_atr)
+        if stop < entry + min_stop:
+            stop = entry + max(stop_atr, min_stop)
+        risk = stop - entry
+        belows = sorted((z for z in zones if z.hi < entry - min_stop), key=lambda z: -z.hi)
+        target_z = next((z for z in belows if (net_rr(entry, stop, z.hi, 'SHORT', cost_pct) or 0) >= min_rr), None)
+        target = target_z.hi if target_z else (entry - min_rr * (risk + cost) - cost)
     else:
         return None
 
-    if stop == entry:
-        return None
     rr = net_rr(entry, stop, target, direction, cost_pct)
-    if rr is None or rr < min_rr:
+    if rr is None or rr < min_rr - 1e-6 or target <= 0:
         return None
+    # Averaging: the next confluence between entry and stop (a pre-planned add on a deeper pullback).
     avg = None
-    if direction == 'LONG' and len(below) > 1:
-        avg = {'price': below[1].hi, 'zone_strength': below[1].strength}
-    elif direction == 'SHORT' and len(above) > 1:
-        avg = {'price': above[1].lo, 'zone_strength': above[1].strength}
+    if direction == 'LONG':
+        adds = [z for z in zones if stop < z.hi < entry]
+        if adds:
+            z = max(adds, key=lambda z: z.hi); avg = {'price': z.hi, 'zone_strength': z.strength}
+    else:
+        adds = [z for z in zones if entry < z.lo < stop]
+        if adds:
+            z = min(adds, key=lambda z: z.lo); avg = {'price': z.lo, 'zone_strength': z.strength}
     return TradePlan(direction=direction, entry=entry, stop=stop, targets=[target], qty=0, rr=rr,
-                     score=None, zones_used={'entry': entry_z, 'target': target_z},
-                     avg_add=avg)
+                     score=None, zones_used={'entry': entry_z, 'target': target_z}, avg_add=avg)
 
 
 def score_trade(plan: TradePlan, volume_conviction: float = 0.0, trend_align: float = 0.0,
