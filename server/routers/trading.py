@@ -364,7 +364,27 @@ def working_orders(user: User = Depends(require_user), db: Session = Depends(get
     """Working (pending, not-yet-filled) orders — cancellable, scoped to the selected context."""
     rows = (_scope(db.query(Order).filter_by(user_id=user.id, status='pending'), user, mode)
             .order_by(Order.created_at.desc()).all())
-    return {'items': [o.public() for o in rows], 'total': len(rows)}
+    from ..order_engine import _price_map
+    pm = _price_map(db, user)   # live CMP so the UI can show price vs entry on an unfilled order
+    return {'items': [o.public(last_price=pm.get(_bare(o.symbol))) for o in rows], 'total': len(rows)}
+
+
+def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
+    """Consolidated live Trades view (pnl + open positions + working orders) in ONE call — the payload the
+    SSE `/api/stream?channel=trades` pushes, so the FE replaces its 5s poll with a server push. Same data
+    the individual /api/pnl, /api/positions, /api/working-orders endpoints return."""
+    from ..order_engine import _price_map
+    pm = _price_map(db, user)
+    opens = (_scope(db.query(Order).filter_by(user_id=user.id, status='open'), user, mode)
+             .order_by(Order.created_at.desc()).all())
+    pend = (_scope(db.query(Order).filter_by(user_id=user.id, status='pending'), user, mode)
+            .order_by(Order.created_at.desc()).all())
+    pos = [o.public(last_price=pm.get(_bare(o.symbol))) for o in opens]
+    wrk = [o.public(last_price=pm.get(_bare(o.symbol))) for o in pend]
+    return {'pnl': compute_pnl(db, user, mode),
+            'positions': {'items': pos, 'total': len(pos),
+                          'running_pnl': round(sum((i['unrealized'] or 0) for i in pos), 2)},
+            'working': {'items': wrk, 'total': len(wrk)}}
 
 
 def compute_pnl(db: Session, user: User, mode: str = '') -> dict:

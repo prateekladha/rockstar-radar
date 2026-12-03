@@ -3,6 +3,7 @@ import { api, fmt, bare, fmtDateTime } from './api.js'
 import { Pager } from './Watchlist.jsx'
 import { Select, SearchInput, label, useNewRowHighlight } from './ui.jsx'
 import { useViewMode } from './viewmode.js'
+import { useStream } from './stream.js'
 
 const money = (x) => (x == null ? '—' : (x < 0 ? '-₹' : '₹') + Math.abs(Math.round(x)).toLocaleString('en-IN'))
 
@@ -15,20 +16,39 @@ export default function Trades() {
   const [sort, setSort] = useState('time')   // server-side: time (newest) | pnl | rr
   const [page, setPage] = useState(1)
   const [place, setPlace] = useState(false)
+  const prevPosIds = useRef(new Set())   // open-position ids seen last poll — to detect a close
+  const loadOrdersRef = useRef()         // always the latest loadOrders (current filters/page)
 
   const mode = useViewMode()   // global Paper/Actual toggle — scopes every number on this page
-  // Self-updating: positions/working/P&L refresh on a timer so running P&L and auto fills/closes
-  // show up on their own.
+  // Self-updating via SSE push (/api/stream?channel=trades): running P&L and auto fills/closes show up on
+  // their own. applySnap renders one consolidated {pnl, positions, working} snapshot.
+  const applySnap = (snap) => {
+    if (snap.pnl) setPnl(snap.pnl)
+    const items = (snap.positions && snap.positions.items) || []
+    setPositions(items)
+    if (snap.working) setWorking(snap.working.items || [])
+    // A position that disappeared since the last snapshot just closed (auto-exit, stop/target, square-off,
+    // or a manual Close) → its row is now in Order history. Refresh history (current filters/page via ref).
+    const ids = new Set(items.map(o => o.id))
+    let aClosed = false
+    prevPosIds.current.forEach(id => { if (!ids.has(id)) aClosed = true })
+    prevPosIds.current = ids
+    if (aClosed && loadOrdersRef.current) loadOrdersRef.current()
+  }
+  // Fallback fetch: instant first paint, and the polling path if SSE never connects (proxy strips it).
   const refreshLive = async () => {
-    setPnl(await api('/api/pnl?mode=' + mode))
-    const p = await api('/api/positions?mode=' + mode); setPositions(p.items)
-    setWorking((await api('/api/working-orders?mode=' + mode)).items)
+    const [pnlR, posR, wrkR] = await Promise.all([
+      api('/api/pnl?mode=' + mode), api('/api/positions?mode=' + mode),
+      api('/api/working-orders?mode=' + mode)])
+    applySnap({ pnl: pnlR, positions: posR, working: wrkR })
   }
   const loadOrders = async () => {
     const p = new URLSearchParams({ ...f, sort, mode, page, page_size: 10 })
     setOrders(await api('/api/orders?' + p.toString()))
   }
-  useEffect(() => { refreshLive(); const t = setInterval(refreshLive, 5000); return () => clearInterval(t) }, [mode])
+  loadOrdersRef.current = loadOrders
+  useEffect(() => { refreshLive() }, [mode])                        // instant first paint
+  useStream('trades', mode, applySnap, { fallback: refreshLive })   // then live server push (SSE)
   useEffect(() => { const t = setTimeout(loadOrders, 250); return () => clearTimeout(t) }, [f, sort, page, mode])
 
   // Blink a position the moment it opens (the 5s live poll surfaces new auto-trades) and a new order row.
@@ -60,13 +80,14 @@ export default function Trades() {
           <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
             <table>
               <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
-                <th className="num">Stop</th><th className="num">Target</th><th>Mode</th><th></th></tr></thead>
+                <th className="num">CMP</th><th className="num">Stop</th><th className="num">Target</th><th>Mode</th><th></th></tr></thead>
               <tbody>
                 {working.map(o => (
                   <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
                     <td><SourceTag src={o.source} /></td>
                     <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                     <td className="num">{o.qty}</td><td className="num">{fmt(o.entry)}</td>
+                    <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
                     <td className="num">{fmt(o.stop)}</td><td className="num">{fmt(o.target)}</td>
                     <td><span className="chip WATCH">{o.mode === 'live' ? 'Live · working' : 'Paper · working'}</span></td>
                     <td className="num"><button className="btn" onClick={() => cancel(o.id)}>Cancel</button></td></tr>
@@ -120,7 +141,8 @@ export default function Trades() {
         <div className="tbl-wrap">
           <table>
             <thead><tr><th>Placed</th><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th>
-              <th className="num">Entry → Exit</th><th>Status</th>
+              <th className="num">Entry → Exit</th><th className="num" title="Stop-loss as originally set">Stop</th>
+              <th className="num">Target</th><th>Status</th>
               <th className="num" title="Realised P&L before trading costs">Gross</th>
               <th className="num" title="Brokerage + statutory charges modelled for a real FYERS intraday round-trip">Charges</th>
               <th className="num" title="P&L after costs — what a live trade would have netted">Net P&L</th>
@@ -133,6 +155,8 @@ export default function Trades() {
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td>
                   <td className="num">{fmt(o.fill_price != null ? o.fill_price : o.entry)} → {o.exit_price != null ? fmt(o.exit_price) : '—'}</td>
+                  <td className="num">{fmt(o.init_stop != null ? o.init_stop : o.stop)}</td>
+                  <td className="num">{fmt(o.target)}</td>
                   <td><span className={'chip ' + statusChip(o)} title={o.exit_reason ? 'exit: ' + o.exit_reason : undefined}>{statusLabel(o.status)}</span></td>
                   <td className="num dim">{o.gross_pnl != null ? money(o.gross_pnl) : '—'}</td>
                   <td className="num down">{o.charges ? money(-o.charges) : (o.status === 'closed' && o.mode !== 'live' ? '₹0' : '—')}</td>

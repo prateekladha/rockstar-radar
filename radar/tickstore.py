@@ -171,22 +171,30 @@ class TickLog:
 
 def read_ticks(root: str | Path, day: str, symbol: Optional[str] = None,
                store: Optional[ObjectStore] = None) -> Iterator[Tick]:
-    """Yield the day's ticks (optionally one symbol), sorted by exchange time — the replay input.
-    Reads the local log if present, else the object store."""
+    """Yield the day's ticks (optionally one symbol) in FILE (append) order — which is ~exchange time, as
+    the writer appends ticks as they arrive.
+
+    STREAMS the log line-by-line and yields each tick immediately — a full session is millions of ticks /
+    hundreds of MB, so the old read_text().splitlines() + accumulate + sort loaded the whole file (and a
+    second list copy) into memory and OOM-killed the completeness/fidelity tools. `derive_bars` re-sorts
+    its input, so minor out-of-order never affects bar building; order-sensitive consumers get the
+    append (≈time) order."""
     p = Path(root) / 'ticks' / f'{day}.ndjson'
-    lines: Iterable[str]
-    if p.exists():
-        lines = p.read_text(encoding='utf-8').splitlines()
-    elif store is not None:
-        blob = store.get(f'ticks/{day}.ndjson')
-        lines = blob.decode('utf-8').splitlines() if blob else []
-    else:
-        lines = []
-    ticks = []
-    for ln in lines:
+
+    def _lines() -> Iterator[str]:
+        if p.exists():
+            with p.open(encoding='utf-8') as fh:
+                yield from fh                       # streamed; the file is never read whole
+        elif store is not None:
+            blob = store.get(f'ticks/{day}.ndjson')
+            if blob:
+                yield from blob.decode('utf-8').splitlines()
+
+    needle = f'"s":"{symbol}"' if symbol else None
+    for ln in _lines():
         if not ln.strip():
             continue
-        if symbol and f'"s":"{symbol}"' not in ln:
+        if needle and needle not in ln:            # cheap pre-filter before JSON parse
             continue
         try:
             t = json_to_tick(ln)
@@ -194,9 +202,7 @@ def read_ticks(root: str | Path, day: str, symbol: Optional[str] = None,
             continue
         if symbol and t.symbol != symbol:
             continue
-        ticks.append(t)
-    ticks.sort(key=lambda t: t.time)
-    yield from ticks
+        yield t
 
 
 # --------------------------------------------------------------------------- derive bars (multi-res)

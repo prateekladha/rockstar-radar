@@ -247,6 +247,26 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
             break
     in_fresh_ob = ob is not None
 
+    # Sweep ENTRY trigger (config smc_sweep_entry, default OFF): a liquidity GRAB + reclaim on the latest
+    # candle is a valid SMC entry EVENT even without an OB tap — price wicks BEYOND a liquidity pool
+    # (equal-lows / swing-low for a long; equal-highs / swing-high for a short) then CLOSES back across it,
+    # trapping the swept side. Pairs with smc_stop_beyond_liquidity (the stop then sits past the swept level).
+    in_sweep = False
+    if bool(config.get('smc_sweep_entry', False)):
+        cs = getattr(state, 'candles', None) or []
+        if cs:
+            c = cs[-1]
+            if side == 'LONG':
+                pool = [l for l in (getattr(state, 'equal_lows', None) or []) if l < current_price]
+                if state.swing_low and state.swing_low.level < current_price:
+                    pool.append(state.swing_low.level)
+                in_sweep = any(c.low < lvl <= c.close for lvl in pool)
+            else:
+                pool = [h for h in (getattr(state, 'equal_highs', None) or []) if h > current_price]
+                if state.swing_high and state.swing_high.level > current_price:
+                    pool.append(state.swing_high.level)
+                in_sweep = any(c.high > lvl >= c.close for lvl in pool)
+
     # Optional ENTRY TRIGGER / confirmation (config-gated, default OFF → unchanged behaviour). Without it,
     # a plan fires the instant price sits in the zone — i.e. catching a falling knife, the main reason the
     # SMC fade loses. When enabled, require the latest completed candle to REJECT the zone in the trade's
@@ -271,7 +291,7 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
     # NEW-LOGIC TRIGGER (use_level_engine ON): require a fresh ORDER-BLOCK TAP — the SMC entry EVENT,
     # the analogue of ORB's retest. Entering 'somewhere in the zone' at CMP with no OB is exactly why
     # SMC entries were arbitrary. No tap -> surfaced as a watch item, never auto-traded.
-    if level_engine.enabled(config) and not in_fresh_ob:
+    if level_engine.enabled(config) and not in_fresh_ob and not in_sweep:
         return {'side': side, 'in_fresh_ob': False, 'confluence': False}
 
     atr = state.atr or 0.0
@@ -305,6 +325,15 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
             stop = current_price - atr_stop_dist
         if floor_dist > 0:
             stop = min(stop, current_price - floor_dist)   # push the stop at least floor_dist below entry
+        if bool(config.get('smc_stop_beyond_liquidity', False)):
+            # Place the stop BEYOND the sell-side liquidity pool (equal-lows / swing-low — where the crowd's
+            # stops cluster) so a liquidity SWEEP that spikes through it and reverses doesn't stop us out
+            # (the ABB case). Only ever widens the stop.
+            pool = [l for l in (getattr(state, 'equal_lows', None) or []) if l < current_price]
+            if swing_lo is not None and swing_lo < current_price:
+                pool.append(swing_lo)
+            if pool:
+                stop = min(stop, min(pool) - buf)
         eqh_above = [l for l in (getattr(state, 'equal_highs', None) or []) if l > current_price]
         target = (min(eqh_above) if eqh_above else                              # liquidity pool first
                   state.swing_high.level if (state.swing_high and state.swing_high.level > current_price)
@@ -318,12 +347,20 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
             stop = current_price + atr_stop_dist
         if floor_dist > 0:
             stop = max(stop, current_price + floor_dist)   # push the stop at least floor_dist above entry
+        if bool(config.get('smc_stop_beyond_liquidity', False)):
+            # Stop BEYOND the buy-side liquidity pool (equal-highs / swing-high) so a sweep that spikes
+            # through it and reverses doesn't stop the short out. Only ever widens the stop.
+            pool = [l for l in (getattr(state, 'equal_highs', None) or []) if l > current_price]
+            if swing_hi is not None and swing_hi > current_price:
+                pool.append(swing_hi)
+            if pool:
+                stop = max(stop, max(pool) + buf)
         eql_below = [l for l in (getattr(state, 'equal_lows', None) or []) if l < current_price]
         target = (max(eql_below) if eql_below else                              # liquidity pool first
                   state.swing_low.level if (state.swing_low and state.swing_low.level < current_price)
                   else state.trailing_low)
 
-    plan = {'side': side, 'in_fresh_ob': in_fresh_ob}
+    plan = {'side': side, 'in_fresh_ob': in_fresh_ob, 'in_sweep': in_sweep}
     if stop is None or target is None:
         return plan
     risk = abs(current_price - stop)
@@ -1170,7 +1207,9 @@ class SMCEngine:
             from .rvol import RvolConfig
             side = (state.opportunity.trade or {}).get('side')
             state.opportunity.confluence = confluence_stack.compute_confluence_stack(
-                state, side, rvol_cfg=RvolConfig.from_config(self.config))
+                # SMC uses CUMULATIVE RVOL (day accumulation/distribution) — config `smc_rvol_mode`,
+                # independent of ORB's per-bar mode; falls back to the shared `rvol_mode`.
+                state, side, rvol_cfg=RvolConfig.from_config(self.config, mode=self.config.get('smc_rvol_mode')))
         except Exception:
             state.opportunity.confluence = None
 

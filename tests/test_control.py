@@ -25,9 +25,9 @@ class ControlLogicTests(unittest.TestCase):
 
     # ---- config ----
     def test_update_config_valid_persists(self):
-        out = self.c.update_config({'min_price_inr': 250, 'min_confirm_rvol': 1.8})
+        out = self.c.update_config({'min_price_inr': 250, 'min_daily_atr_pct': 0.8})
         self.assertEqual(out['min_price_inr'], 250)
-        self.assertEqual(out['min_confirm_rvol'], 1.8)
+        self.assertEqual(out['min_daily_atr_pct'], 0.8)
         saved = json.loads((self.tmp / 'config.json').read_text())
         self.assertEqual(saved['min_price_inr'], 250)
 

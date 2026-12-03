@@ -50,8 +50,8 @@ EDITABLE_CONFIG = {
     'new_trade_cutoff': ('time', None, None),           # no NEW auto entries at/after this IST time (default 14:30)
     'near_boundary_pct': ('num', 0, 10),
     'ready_boundary_pct': ('num', 0, 10),
-    'min_confirm_rvol': ('num', 0, 100),
-    'min_watch_rvol': ('num', 0, 100),
+    # (min_confirm_rvol / min_watch_rvol removed from the UI 2026-12-03 — the per-mode `rvol_thresholds`
+    #  table supersedes them, so the fallback never fired. Kept in config.json only as a dead fallback.)
     'min_bar_turnover_cr': ('num', 0, 10000),
     'min_open_range_width_pct': ('num', 0, 50),
     'max_open_range_width_pct': ('num', 0, 50),
@@ -69,6 +69,11 @@ EDITABLE_CONFIG = {
     # + volatility parsing), FVG (momentum + auto threshold), swing + internal structure, EQH/EQL —
     # matched to the LuxAlgo chart. OFF falls back to the legacy approximations. Default ON.
     'smc_faithful_detectors': ('bool', None, None),
+    # Pre-planned averaging (ORB): two half-risk legs sharing the stop/target — leg 1 at the retest, leg 2
+    # a limit at a better level (orb_avg_pullback_frac of the way to the stop). Total risk stays within the
+    # cap; the blend improves R on a pullback. Backtest: win 49->54%, avg_r +0.22->+0.39. Default OFF.
+    'orb_averaging': ('bool', None, None),
+    'orb_avg_pullback_frac': ('num', 0, 1),
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0, 10),   # hard ceiling: keep conservative (0.5-1%)
     # auto_trade_trigger (RETEST_READY vs CONFIRMED) was removed from the editable settings 2026-12-02:
@@ -80,7 +85,8 @@ EDITABLE_CONFIG = {
     # anchors to a fresh (unmitigated) order block when price is inside one, else falls back to
     # `auto_trade_smc_atr_stop_mult` x ATR from entry.
     'auto_trade_smc': ('bool', None, None),
-    'auto_trade_smc_min_score': ('int', 50, 100),
+    # (auto_trade_smc_min_score removed from the UI 2026-12-03 — with the Level Engine ON, SMC enters on
+    #  OB-tap/sweep + R:R, not the score, so this gate did nothing. Kept in config.json for LE-off fallback.)
     'auto_trade_smc_atr_stop_mult': ('float', 0.5, 5.0),
     # SMC exit/entry shaping (data-driven from the 2026-11-23 live run — see docs/BACKTEST_FINDINGS.md).
     # 'smc_runner_target' lets winners ride to the stop/square-off instead of a fixed target (the
@@ -90,6 +96,11 @@ EDITABLE_CONFIG = {
     'smc_runner_target': ('bool', None, None),
     'smc_enforce_min_rr': ('bool', None, None),
     'smc_block_reentry_after_stop': ('bool', None, None),
+    # SMC averaging (default OFF): two half-risk legs sharing stop/target, ONLY on an OB-tap entry (never
+    # a sweep — a 2nd dip after a reclaim may be a failing grab). Leg 2 is a limit smc_avg_pullback_frac
+    # of the way into the order block. Backtest-gated before enabling.
+    'smc_averaging': ('bool', None, None),
+    'smc_avg_pullback_frac': ('num', 0, 1),
     # Stop placement. 'choice' is a case-sensitive enum (unlike 'enum', which upper-cases) because
     # the engines compare these against lowercase literals. SMC: order-block edge, then either a flat
     # ATR distance ('ob_atr') or the nearest swing ('structure'). ORB retest: structural level

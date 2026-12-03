@@ -382,6 +382,21 @@ def _entries_cut_off(sdata: dict, cfg: dict, *, sim: bool) -> bool:
     return now_ist().strftime('%H:%M') >= cutoff
 
 
+def _in_no_entry_window(sdata: dict, cfg: dict, *, sim: bool) -> bool:
+    """True when now (IST) falls in the configured ORB midday no-entry window [start, end) and we should
+    NOT open fresh ORB positions. Backtest (60d) showed the 12:00-13:00 hour is a dead zone for ORB
+    breakouts (avg_r -0.39 at 12h; skipping it lifted total P&L +53.5k->+58.9k). Gates ENTRIES only —
+    exits/square-off unaffected. Empty start/end disables it. Not applied in sim (accelerated clock)."""
+    if sim:
+        return False
+    start = str(sdata.get('orb_no_entry_start', cfg.get('orb_no_entry_start', '')) or '')
+    end = str(sdata.get('orb_no_entry_end', cfg.get('orb_no_entry_end', '')) or '')
+    if not start or not end:
+        return False
+    from radar.utils import now_ist
+    return start <= now_ist().strftime('%H:%M') < end
+
+
 def _auto_trade(db: Session) -> int:
     """Per-user auto PAPER trading (admin-enabled). For each user with it on, drive trades off their
     live feed with no delay:
@@ -425,7 +440,8 @@ def _auto_trade(db: Session) -> int:
         pending_auto = {watchpins.bare(o.symbol) for o in db.query(Order)
                         .filter_by(user_id=u.id, source='auto', status='pending').all()}
         sdata = (u.settings.data if u.settings else {}) or {}
-        entries_off = _entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled))
+        entries_off = (_entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled))
+                       or _in_no_entry_window(sdata, cfg, sim=bool(u.sim_enabled)))
         capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
         risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
         max_risk = capital * risk_pct / 100 if (capital and risk_pct) else 0
@@ -510,6 +526,43 @@ def _auto_trade(db: Session) -> int:
             if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(cfg.get('max_trades_per_symbol', 4) or 4):
                 continue
             rps = abs(entry - stop)
+            # Pre-planned AVERAGING (config orb_averaging, default OFF): instead of one full-size entry,
+            # place TWO half-risk legs that SHARE the stop/target — leg 1 at the retest (fills now), leg 2 a
+            # limit at a better level A between entry and the stop (fills only on a pullback). Total risk
+            # stays within the cap (½+½); the blended entry improves R when price pulls back. Each leg is
+            # margin-gated on its own, so leg 2 is simply skipped if unfundable. Backtest: win 49→54%,
+            # avg_r +0.22→+0.39 (risk-adjusted win). Not martingale — the stop never widens.
+            if bool(cfg.get('orb_averaging', False)):
+                frac = float(cfg.get('orb_avg_pullback_frac', 0.5) or 0.5)
+                A = round(entry - frac * (entry - stop) if side == 'LONG'
+                          else entry + frac * (stop - entry), 2)
+                legs = [('market', entry, rps), ('limit', A, abs(A - stop))]
+                placed = 0
+                for ltype, lpx, lrps in legs:
+                    if not lrps:
+                        continue
+                    lq = _cap_qty(int(floor((max_risk / 2) / lrps)), lpx, capital, cfg)
+                    if lq < 1:
+                        continue
+                    mu = None
+                    if gate_on:
+                        mu = _gate_entry(cfg, app_id=app_id, token=token, side=side,
+                                         fy_symbol=_fy_symbol(r.get('symbol')), qty=lq, entry=lpx,
+                                         turnover_cr=r.get('turnover_cr'), committed=committed,
+                                         paper_capital=capital)
+                        if mu is None:
+                            continue
+                        committed += mu
+                    leg = 'leg 2/2 (avg-in)' if ltype == 'limit' else 'leg 1/2'
+                    db.add(Order(user_id=u.id, symbol=sym, side=side, qty=lq, entry=lpx, stop=stop,
+                                 target=target, status='pending', order_type=ltype, mode='paper',
+                                 sim=1 if u.sim_enabled else 0, source='auto', margin_used=mu,
+                                 note=f'Auto paper trade — algo {state} {leg} ({today}).'))
+                    placed += 1
+                if placed:
+                    pending_auto.add(sym)
+                    changed += 1
+                continue
             qty = int(floor(max_risk / rps)) if (max_risk and rps) else 0
             qty = _cap_qty(qty, entry, capital, cfg)   # don't let one tight-stop trade eat the budget
             if qty < 1:
@@ -640,6 +693,39 @@ def _auto_trade_smc(db: Session) -> int:
             if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(cfg.get('max_trades_per_symbol', 4) or 4):
                 continue
             rps = abs(entry - stop)
+            # SMC averaging (config smc_averaging, default OFF): two half-risk legs sharing the stop/target,
+            # ONLY on an OB-TAP entry (not a sweep — a 2nd dip after a liquidity reclaim may be a FAILING
+            # sweep, so averaging there adds to a loser). Leg 2 is a limit deeper into the order block.
+            if bool(cfg.get('smc_averaging', False)) and plan.get('in_fresh_ob') and not runner:
+                frac = float(cfg.get('smc_avg_pullback_frac', 0.5) or 0.5)
+                A = round(entry - frac * (entry - stop) if side == 'LONG'
+                          else entry + frac * (stop - entry), 2)
+                placed = 0
+                for ltype, lpx, lrps in [('market', entry, rps), ('limit', A, abs(A - stop))]:
+                    if not lrps:
+                        continue
+                    lq = _cap_qty(int(floor((max_risk / 2) / lrps)), lpx, capital, cfg)
+                    if lq < 1:
+                        continue
+                    mu = None
+                    if gate_on:
+                        mu = _gate_entry(cfg, app_id=app_id, token=token, side=side,
+                                         fy_symbol=_fy_symbol(o.get('symbol')), qty=lq, entry=lpx,
+                                         turnover_cr=o.get('turnover_cr'), committed=committed,
+                                         paper_capital=capital)
+                        if mu is None:
+                            continue
+                        committed += mu
+                    leg = 'leg 2/2 (avg-in)' if ltype == 'limit' else 'leg 1/2'
+                    db.add(Order(user_id=u.id, symbol=sym, side=side, qty=lq, entry=lpx, stop=stop,
+                                 target=target, status='pending', order_type=ltype, mode='paper',
+                                 sim=1 if u.sim_enabled else 0, source='auto_smc', margin_used=mu,
+                                 note=f'Auto SMC trade — {side} score {score} {leg} ({today}).'))
+                    placed += 1
+                if placed:
+                    held.add(sym)
+                    changed += 1
+                continue
             qty = int(floor(max_risk / rps)) if rps else 0
             qty = _cap_qty(qty, entry, capital, cfg)   # don't let one tight-stop trade eat the budget
             if qty < 1:

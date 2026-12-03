@@ -17,10 +17,18 @@ export const fmt = (x) =>
   typeof x === 'number' ? x.toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—'
 export const bare = (s) => (s || '').replace('NSE:', '').replace('-EQ', '')
 
-// Readable date-time, e.g. "5 Nov, 12:37" (never MM-dd).
+// Treat a backend timestamp as UTC. The API sends naive UTC (datetime.utcnow().isoformat(), no 'Z'/offset),
+// which `new Date()` would otherwise mis-read as LOCAL time — so order history showed the UTC clock value
+// instead of the viewer's time. Append 'Z' when no timezone marker is present.
+function _asUtc(iso) {
+  return new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : iso + 'Z')
+}
+
+// Readable date-time in the VIEWER'S OWN timezone (browser-local), e.g. "5 Nov, 18:07".
 export function fmtDateTime(iso) {
   if (!iso) return '—'
-  const d = new Date(iso)
+  const d = _asUtc(iso)
   if (isNaN(d)) return iso
+  // No `timeZone` option → toLocaleString uses the browser's local timezone (IST for us).
   return d.toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })
 }

@@ -14,7 +14,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from radar.tickstore import completeness, derive_bars, read_ticks
+from radar.tickstore import expected_bar_starts, read_ticks
+from radar.utils import bar_start
 
 DEFAULT_ROOT = str(Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
 
@@ -22,18 +23,24 @@ DEFAULT_ROOT = str(Path(__file__).resolve().parent.parent / 'data' / 'tickstore'
 def report(root: str, day: str, interval: int = 5, session_close: str = '15:30') -> dict:
     """Per-symbol capture report for `day`. Returns {total_ticks, symbols, rows:[(sym, ticks, bars,
     present, expected, missing)]}. `missing` is how many expected 5m bars have no data (gaps)."""
-    by_sym: dict[str, list] = defaultdict(list)
+    # Stream once, aggregating per symbol only a tick COUNT and the SET of bar-starts that have data —
+    # never the raw ticks (a full day is millions; accumulating them OOM-killed this report). Completeness
+    # only needs which expected bar-starts are present, which the set gives directly.
+    counts: dict[str, int] = defaultdict(int)
+    seen: dict[str, set] = defaultdict(set)
     total = 0
     for t in read_ticks(root, day):
-        by_sym[t.symbol].append(t)
         total += 1
+        counts[t.symbol] += 1
+        seen[t.symbol].add(bar_start(t.time, interval))
+    exp = expected_bar_starts(day, interval, session_close=session_close)
+    exp_set = set(exp)
     rows = []
-    for sym, ticks in by_sym.items():
-        bars = derive_bars(ticks, interval)
-        c = completeness(bars, day, interval, session_close=session_close)
-        rows.append((sym, len(ticks), len(bars), c.present, c.expected, len(c.missing)))
+    for sym, n in counts.items():
+        present = len(seen[sym] & exp_set)
+        rows.append((sym, n, len(seen[sym]), present, len(exp), len(exp) - present))
     rows.sort(key=lambda r: (r[5], -r[1]))   # most-complete first; ties by more ticks
-    return {'total_ticks': total, 'symbols': len(by_sym), 'rows': rows}
+    return {'total_ticks': total, 'symbols': len(counts), 'rows': rows}
 
 
 def _fmt(rep: dict) -> str:

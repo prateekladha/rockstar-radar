@@ -246,7 +246,7 @@ class Order(Base):
             'closed_at': self.closed_at.isoformat() if self.closed_at else None,
             'filled_at': self.filled_at.isoformat() if self.filled_at else None,
             'symbol': self.symbol, 'side': self.side, 'qty': self.qty,
-            'entry': self.entry, 'stop': self.stop, 'target': self.target,
+            'entry': self.entry, 'stop': self.stop, 'init_stop': self.init_stop, 'target': self.target,
             'fill_price': self.fill_price, 'exit_price': self.exit_price,
             'status': self.status, 'order_type': self.order_type, 'mode': self.mode,
             'working': self.status == 'pending', 'source': self.source,

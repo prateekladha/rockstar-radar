@@ -30,7 +30,17 @@ _PRIORITY = {
 
 
 def _s(v):
-    return None if v is None else str(v)
+    """Compact string for a String(16) journal column. Round off float dust and hard-cap the width:
+    an unrounded 274.9100000000001 (18 chars) overflowed the 16-char ENTRY/STOP column (ORA-12899) and
+    failed EVERY journal sweep — signal history stopped persisting and SQLAlchemy dumped the failing
+    statement each tick (the log spam). 2 decimals is plenty for prices, R:R, RVOL and risk."""
+    if v is None:
+        return None
+    try:
+        v = str(round(float(v), 2))
+    except (TypeError, ValueError):
+        v = str(v)
+    return v[:16]
 
 
 def record_opportunities(db: Session, user_id: int, state: dict, strategy: str = 'ORB') -> None:

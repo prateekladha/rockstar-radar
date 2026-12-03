@@ -124,6 +124,59 @@ def ema_cross(values: list[float], fast: int = 5, slow: int = 20, offset: int = 
 
 
 # --------------------------------------------------------------------------------------------------
+# ADX — Average Directional Index (Wilder). Trend STRENGTH (not direction).
+# --------------------------------------------------------------------------------------------------
+def _wilder_smooth(vals: list[float], period: int) -> list[float]:
+    """Wilder's smoothing: seed = sum of the first `period`, then s = s - s/period + v."""
+    if len(vals) < period:
+        return []
+    out = [sum(vals[:period])]
+    for v in vals[period:]:
+        out.append(out[-1] - out[-1] / period + v)
+    return out
+
+
+def adx(highs: list[float], lows: list[float], closes: list[float], period: int = 14):
+    """Average Directional Index (Wilder). Returns {'adx','plus_di','minus_di'} or None if too short.
+
+    ADX is 0-100 and measures TREND STRENGTH, not direction: < ~20-25 = weak/chop (where breakouts
+    whipsaw and stops get hit), > ~25 = a real trend. +DI/-DI give the direction. Used as a regime
+    filter — arm ORB/SMC entries only when a trend is actually present, stand down in chop."""
+    n = len(closes)
+    if n < 2 * period + 1 or len(highs) != n or len(lows) != n:
+        return None
+    trs, plus_dm, minus_dm = [], [], []
+    for i in range(1, n):
+        up = highs[i] - highs[i - 1]
+        dn = lows[i - 1] - lows[i]
+        plus_dm.append(up if (up > dn and up > 0) else 0.0)
+        minus_dm.append(dn if (dn > up and dn > 0) else 0.0)
+        trs.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
+    atr_s = _wilder_smooth(trs, period)
+    pdm_s = _wilder_smooth(plus_dm, period)
+    mdm_s = _wilder_smooth(minus_dm, period)
+    if not atr_s:
+        return None
+    dxs = []
+    for a, pd, md in zip(atr_s, pdm_s, mdm_s):
+        if a == 0:
+            dxs.append(0.0)
+            continue
+        pdi, mdi = 100 * pd / a, 100 * md / a
+        s = pdi + mdi
+        dxs.append(100 * abs(pdi - mdi) / s if s else 0.0)
+    if len(dxs) < period:
+        return None
+    adx_val = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx_val = (adx_val * (period - 1) + dx) / period
+    a = atr_s[-1]
+    pdi = 100 * pdm_s[-1] / a if a else 0.0
+    mdi = 100 * mdm_s[-1] / a if a else 0.0
+    return {'adx': round(adx_val, 2), 'plus_di': round(pdi, 2), 'minus_di': round(mdi, 2)}
+
+
+# --------------------------------------------------------------------------------------------------
 # Fibonacci pivot points
 # --------------------------------------------------------------------------------------------------
 # TradingView "Pivots Fibonacci" multipliers for R1-R3 / S1-S3.

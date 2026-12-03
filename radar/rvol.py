@@ -50,13 +50,14 @@ class RvolConfig:
     anchor: str = 'day'
 
     @classmethod
-    def from_config(cls, config: dict) -> 'RvolConfig':
+    def from_config(cls, config: dict, mode: str | None = None) -> 'RvolConfig':
         """Build from the scanner config dict (keys `rvol_mode`, `rvol_length`).
 
-        utils.load_config injects these from the RADAR_RVOL_* env the scanner is spawned with, so a
-        per-user choice reaches the subprocess exactly like the one-minute-candle flag does.
+        `mode` overrides `rvol_mode` for PER-STRATEGY RVOL: ORB passes `orb_rvol_mode` (per-bar — a
+        breakout BAR's volume conviction) and SMC passes `smc_rvol_mode` (cumulative — the day's
+        accumulation/distribution context). Falls back to the shared `rvol_mode` when not given.
         """
-        mode = str(config.get('rvol_mode', DEFAULT_MODE) or DEFAULT_MODE).lower()
+        mode = str(mode or config.get('rvol_mode', DEFAULT_MODE) or DEFAULT_MODE).lower()
         if mode not in VALID_MODES:
             mode = DEFAULT_MODE
         try:

@@ -528,6 +528,19 @@ def build_trade_plan(*, direction: str, price: float, candles: list[Candle], cap
     plan = price_trade(direction, price, zones, atr, cfg)
     if plan is None:
         return None
+    # Sweep-aware stop (orb_stop_beyond_liquidity): widen the stop BEYOND the opposite OR boundary — the
+    # liquidity shelf where the crowd's breakout stops sit — so a sweep of the range that reverses doesn't
+    # take us out. Wider risk => lower R:R (some setups then fail the gate). rr is recomputed. Default OFF.
+    if bool(cfg.get('orb_stop_beyond_liquidity', False)):
+        or_hi, or_lo = level_inputs.get('or_high'), level_inputs.get('or_low')
+        buf = (cfg.get('orb_struct_buffer_pct', 0.10) or 0.10) / 200.0
+        if direction == 'LONG' and or_lo and or_lo * (1 - buf) < plan.stop:
+            plan.stop = or_lo * (1 - buf)
+        elif direction == 'SHORT' and or_hi and or_hi * (1 + buf) > plan.stop:
+            plan.stop = or_hi * (1 + buf)
+        if plan.targets:
+            plan.rr = net_rr(plan.entry, plan.stop, plan.targets[0], direction,
+                             cfg.get('estimated_roundtrip_cost_pct', 0.15))
     plan.score = score_trade(plan, volume_conviction, trend_align, cfg)
     plan.qty = size_position(plan.entry, plan.stop, capital, risk_pct, confidence)
     return plan

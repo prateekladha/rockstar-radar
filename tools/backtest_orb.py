@@ -1,117 +1,256 @@
-#!/usr/bin/env python3
-"""Backtest the ORB strategy over cached historical candles, via the REAL RadarEngine.
+"""ORB backtest harness — replay captured history through the ORB RadarEngine, enter on RETEST_READY,
+simulate stop/target/square-off exits, report P&L.
 
-Per session it builds the prior-day support/resistance + daily ATR% profile and the same-slot RVOL
-baseline from the data, replays the day's 5m candles through RadarEngine (mode SIM), and opens a
-trade when a symbol reaches the chosen signal state (RETEST_READY by default, or CONFIRMED). Exits are
-static stop/target + 15:15 square-off (the let-winners-run baseline the SMC study validated). Reports
-P&L per day/week so ORB can be compared head-to-head with SMC.
+Why separate from backtest.py: that harness drives the SMCEngine; this one drives the ORB RadarEngine
+(radar/engine.py), which has a per-day opening range + per-slot RVOL baselines. So we use a FRESH engine
+per day (clean OR) seeded with a baseline built from the prior `baseline_len` sessions — the same shape as
+live warm-up. Reuses backtest.py's Pos / _manage / _close_pnl / _daily_atr_pct so metrics are comparable.
 
-Usage:  python3 tools/backtest_orb.py <history.json> [--trigger RETEST_READY|CONFIRMED]
+Usage (programmatic):
+    import backtest_orb as obt
+    trades = obt.run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0)
 """
-import json
 import os
 import sys
 from collections import defaultdict
-from math import floor
+from datetime import timedelta
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))                 # tools/
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 
-from radar.models import Instrument                  # noqa: E402
-from radar.engine import RadarEngine, same_time_baseline  # noqa: E402
-import backtest as bt                                 # noqa: E402
+import backtest as smcbt  # noqa: E402  (load_history, Pos, _manage, _close_pnl, _daily_atr_pct)
+from radar.engine import RadarEngine  # noqa: E402
+from radar.rvol import build_baseline  # noqa: E402
+from radar.models import Instrument, Tick  # noqa: E402
+from radar.indicators import adx as _adx, ema as _ema, fib_pivots as _fib  # noqa: E402
+from radar.volume_profile import volume_profile as _vp  # noqa: E402
+from radar import smc_luxalgo  # noqa: E402
 
-MAX_RISK = 1960
+
+def _source_target(mode, side, entry, prev_ohlc, prev_bars):
+    """Target from a specific indicator source (prior session), for the #C 'which target is best' test.
+    'fib' = nearest Fibonacci pivot beyond entry; 'vp' = prior-day Value-Area edge (VAH long / VAL short).
+    Returns None when that source has no level beyond entry (caller falls back to the structural target)."""
+    if mode == 'fib' and prev_ohlc:
+        fp = _fib(prev_ohlc[1], prev_ohlc[2], prev_ohlc[3])     # (high, low, close)
+        if side == 'LONG':
+            above = sorted(v for k, v in fp.items() if k[0] == 'R' and v > entry)
+            return above[0] if above else None
+        below = sorted((v for k, v in fp.items() if k[0] == 'S' and v < entry), reverse=True)
+        return below[0] if below else None
+    if mode == 'vp' and prev_bars:
+        vp = _vp(prev_bars)
+        if vp:
+            if side == 'LONG' and vp['vah'] > entry:
+                return vp['vah']
+            if side == 'SHORT' and vp['val'] < entry:
+                return vp['val']
+    return None
+
+NEW_ENTRY_CUTOFF = '15:00'   # stop opening new ORB positions after this
 
 
-def to_daily(candles):
-    byday = defaultdict(list)
+def _by_day(candles):
+    d = defaultdict(list)
     for c in candles:
-        byday[c.at.date()].append(c)
-    out = {}
-    for d, cs in byday.items():
-        cs = sorted(cs, key=lambda x: x.at)
-        out[d] = (cs[0].open, max(x.high for x in cs), min(x.low for x in cs), cs[-1].close)
-    return out  # date -> (o,h,l,c)
+        d[c.at.date()].append(c)
+    return d
 
 
-def atr_pct(daily_list, n=14):
-    if len(daily_list) < 2:
-        return 0.0
-    trs = []
-    for i in range(1, len(daily_list)):
-        h, l, pc = daily_list[i][1], daily_list[i][2], daily_list[i - 1][3]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    atr = sum(trs[-n:]) / min(n, len(trs))
-    lc = daily_list[-1][3]
-    return (atr / lc * 100) if lc else 0.0
+def _daily_ohlc(by_day):
+    """Collapse intraday bars to one OHLC per day, chronological."""
+    out = []
+    for d in sorted(by_day):
+        bars = by_day[d]
+        out.append((d, bars[0].open, max(b.high for b in bars),
+                    min(b.low for b in bars), bars[-1].close))
+    return out
 
 
-def run_orb(history, cfg, trigger='RETEST_READY'):
+def _daily_adx_upto(daily, day, period=14):
+    """Daily-timeframe ADX computed from sessions STRICTLY BEFORE `day` (so it's known at the open).
+    This is the textbook regime use — is the stock trending day-to-day — unlike intraday ADX, which
+    isn't computable yet when morning ORB retests fire."""
+    prior = [row for row in daily if row[0] < day]
+    if len(prior) < 2 * period + 1:
+        return None
+    return _adx([r[2] for r in prior], [r[3] for r in prior], [r[4] for r in prior], period)
+
+
+def _confluence_target(entry, side, structural, fib, vp, band_pct=0.4):
+    """#C/#3 confluence target: when >=2 sources agree within `band_pct`% of each other, target their MEAN
+    (a level several methods point to is a stronger magnet). Otherwise fall back to the structural target.
+    Weights are implicit/equal here — reliable per-source weights need more out-of-sample data (40d would
+    overfit); this tests whether AGREEMENT alone (combining > picking one) helps."""
+    cands = [x for x in (structural, fib, vp) if x is not None]
+    if side == 'LONG':
+        cands = [x for x in cands if x > entry]
+    else:
+        cands = [x for x in cands if x < entry]
+    if len(cands) < 2:
+        return structural
+    cands.sort()
+    best = None
+    for i in range(len(cands)):
+        grp = [c for c in cands if abs(c - cands[i]) / cands[i] * 100 <= band_pct]
+        if len(grp) >= 2 and (best is None or len(grp) > len(best)):
+            best = grp
+    return (sum(best) / len(best)) if best else structural
+
+
+def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
+            baseline_len=20, use_exit_engine=False, daily_adx_min=0.0, target_mode='plan',
+            ema_filter=False, structure_exit=False, averaging=False, avg_pullback_frac=0.5) -> list:
+    """Replay each symbol day-by-day through a fresh ORB engine; return a list of trade dicts shaped like
+    backtest.run() (symbol, side, day, at, pnl, result_r, reason, qty)."""
     trades = []
     for sym, candles in history.items():
-        byday = defaultdict(list)
-        for c in candles:
-            byday[c.at.date()].append(c)
-        alldays = sorted(byday)
-        daily = to_daily(candles)
-        for di, day in enumerate(alldays):
-            prior = alldays[:di]
-            if len(prior) < 10:
-                continue
-            pd = [daily[d] for d in prior[-20:]]
-            inst = Instrument(symbol=sym, daily_atr_pct=atr_pct([daily[d] for d in prior]),
-                              previous_close=daily[prior[-1]][3],
-                              resistance=sorted(x[1] for x in pd), support=sorted(x[2] for x in pd))
-            eng = RadarEngine([inst], cfg, session=day, mode='SIM')
-            eng.set_baseline(sym, same_time_baseline(candles, cutoff=day, lookback_sessions=20))
+        if len(candles) < 2:
+            continue
+        datr = smcbt._daily_atr_pct(candles)
+        by_day = _by_day(candles)
+        daily = _daily_ohlc(by_day) if daily_adx_min > 0 else None
+        for d in sorted(by_day):
+            bl = build_baseline(candles, cutoff=d, length=baseline_len)
+            if not bl.get('bar') and not bl.get('cum'):
+                continue   # not enough prior history to compute RVOL -> engine can't score
+            if daily_adx_min > 0:                        # daily-timeframe regime gate (known at the open)
+                dax = _daily_adx_upto(daily, d)
+                if dax is None or dax['adx'] < daily_adx_min:
+                    continue
+            eng = RadarEngine([Instrument(symbol=sym, daily_atr_pct=datr)], cfg, d, mode='REPLAY')
+            eng.set_baseline(sym, bl)
             st = eng.states[sym]
-            pos, prev = None, None
-            bars = sorted(byday[day], key=lambda x: x.at)
-            for bar in bars:
-                if pos is not None:
-                    res = bt._manage(pos, bar, cfg, use_exit_engine=False)
+            day_bars = by_day[d]
+            delta = (day_bars[1].at - day_bars[0].at) if len(day_bars) > 1 else timedelta(minutes=5)
+            # Precompute the day's internal (size-5) structure breaks once; a break is actionable at its
+            # own bar index (no lookahead — it crosses a pivot established `size` bars earlier).
+            day_breaks = list(smc_luxalgo.structure_breaks(day_bars, 5)) if structure_exit else []
+            prev = next((dd for dd in reversed(sorted(by_day)) if dd < d), None)   # prior session (fib/vp)
+            prev_bars = by_day[prev] if prev is not None else None
+            prev_ohlc = ((prev_bars[0].open, max(b.high for b in prev_bars),
+                          min(b.low for b in prev_bars), prev_bars[-1].close) if prev_bars else None)
+            pos, prev_state, entry_i = None, None, None
+            for i, bar in enumerate(day_bars):
+                if pos is not None and averaging and pos.sig and not pos.sig.get('added'):
+                    A = pos.sig.get('add_level')        # add leg 2 when price pulls back to the planned level
+                    if A is not None and ((bar.low <= A) if pos.side == 'LONG' else (bar.high >= A)):
+                        q2 = pos.sig.get('add_qty') or 0
+                        if q2 >= 1:
+                            tot = pos.qty + q2
+                            pos.entry = (pos.entry * pos.qty + A * q2) / tot   # blended avg entry
+                            pos.qty = tot                                       # init_stop (R basis) unchanged
+                        pos.sig['added'] = True
+                if pos is not None and structure_exit:   # exit on an OPPOSING CHoCH/BOS after entry
+                    opp = 'BEARISH' if pos.side == 'LONG' else 'BULLISH'
+                    hit = next((b for b in day_breaks
+                                if b['bias'] == opp and entry_i < b['index'] <= i), None)
+                    if hit is not None:
+                        pnl = smcbt._close_pnl(pos, bar.close)
+                        risk = abs(pos.entry - pos.init_stop) * pos.qty
+                        trades.append({'symbol': sym, 'side': pos.side, 'day': str(d), 'at': bar.at,
+                                       'pnl': pnl, 'result_r': (pnl / risk) if risk else None,
+                                       'reason': 'structure', 'qty': pos.qty, 'score': pos.score,
+                                       **(pos.sig or {})})
+                        pos = None
+                if pos is not None:                      # manage an open position first
+                    res = smcbt._manage(pos, bar, cfg, use_exit_engine)
                     if res is not None:
                         ex, reason = res
-                        trades.append({'symbol': sym, 'side': pos.side, 'day': day.isoformat(),
-                                       'pnl': bt._close_pnl(pos, ex), 'reason': reason,
-                                       'score': pos.score, 'conf': 0, 'sig': None, 'qty': pos.qty})
+                        pnl = smcbt._close_pnl(pos, ex)
+                        risk = abs(pos.entry - pos.init_stop) * pos.qty
+                        trades.append({'symbol': sym, 'side': pos.side, 'day': str(d), 'at': bar.at,
+                                       'pnl': pnl, 'result_r': (pnl / risk) if risk else None,
+                                       'reason': reason, 'qty': pos.qty, 'score': pos.score, **(pos.sig or {})})
                         pos = None
-                eng.ingest_closed_bar(sym, bar)
-                if (pos is None and st.state == trigger and prev != trigger
-                        and st.entry and st.stop and st.target and st.side in ('LONG', 'SHORT')):
-                    rps = abs(st.entry - st.stop)
-                    qty = int(floor(MAX_RISK / rps)) if rps else 0
-                    if qty >= 1:
-                        pos = bt.Pos(st.side, st.entry, st.stop, st.target, qty, bar.at, st.score, 0)
-                prev = st.state
-            if pos is not None:
-                last = bars[-1]
-                trades.append({'symbol': sym, 'side': pos.side, 'day': day.isoformat(),
-                               'pnl': bt._close_pnl(pos, last.close), 'reason': 'eod',
-                               'score': pos.score, 'conf': 0, 'sig': None, 'qty': pos.qty})
+                # Drive the state machine the way the live feed does: the OR/WATCH/READY/breakout-approach
+                # logic runs on TICKS (update_tick); CONFIRMED/RETEST land on the closed bar. Feed a tick
+                # at the bar close, then the authoritative bar. received_at=bar.at keeps it non-stale.
+                eng.update_tick(Tick(symbol=sym, price=bar.close, time=bar.at), received_at=bar.at)
+                eng.ingest_closed_bar(sym, bar, observed_at=bar.at + delta, provisional=False)
+                # Enter only on the TRANSITION into RETEST_READY (it's a persistent state — otherwise we'd
+                # re-enter the same setup every bar after it closes).
+                enter_now = (pos is None and bar.at.strftime('%H:%M') < NEW_ENTRY_CUTOFF
+                             and st.state == 'RETEST_READY' and prev_state != 'RETEST_READY'
+                             and st.entry and st.stop and st.target and st.side)
+                if enter_now:
+                    e, s, side = st.entry, st.stop, st.side
+                    risk = abs(e - s)
+                    t = st.target                        # 'plan' = engine's target (nearest prior level)
+                    if target_mode == 'rr2':             # fixed 2R target
+                        t = e + 2 * risk if side == 'LONG' else e - 2 * risk
+                    elif target_mode == 'rr3':           # fixed 3R target
+                        t = e + 3 * risk if side == 'LONG' else e - 3 * risk
+                    elif target_mode in ('fib', 'vp'):   # indicator-source target; fall back to structural
+                        src = _source_target(target_mode, side, e, prev_ohlc, prev_bars)
+                        if src is not None:
+                            t = src
+                    elif target_mode == 'confluence':    # #3: target where >=2 sources agree, else structural
+                        t = _confluence_target(e, side, st.target,
+                                               _source_target('fib', side, e, prev_ohlc, prev_bars),
+                                               _source_target('vp', side, e, prev_ohlc, prev_bars))
+                    rr = (abs(t - e) / risk) if risk else 0
+                    ok = rr >= min_rr
+                    if ok and ema_filter:                # only trade WITH the EMA5/EMA20 trend
+                        cl = [c.close for c in day_bars if c.at <= bar.at]
+                        e5, e20 = _ema(cl, 5), _ema(cl, 20)
+                        if e5 is None or e20 is None:
+                            ok = False
+                        else:
+                            ok = (e5 > e20) if side == 'LONG' else (e5 < e20)
+                    if ok and adx_min > 0:               # regime filter (ORB = trend-following)
+                        upto = [c for c in day_bars if c.at <= bar.at]
+                        ax = _adx([c.high for c in upto], [c.low for c in upto],
+                                  [c.close for c in upto], adx_period)
+                        ok = ax is not None and ax['adx'] >= adx_min
+                    if ok:
+                        op = st.opening
+                        factors = {'rvol': round(st.rvol, 2) if st.rvol is not None else None,
+                                   'rr': round(rr, 2),
+                                   'or_width': round((op.high - op.low) / op.open * 100, 3) if op else None,
+                                   'hhmm': bar.at.strftime('%H:%M')}
+                        if averaging:
+                            # Pre-planned 2-leg entry within the SAME total risk cap (not martingale): leg 1
+                            # at the retest (E), leg 2 at a better level A between E and the stop. Split the
+                            # risk budget 50/50 so if BOTH fill total risk == cap; if only leg 1 fills, risk
+                            # is half (and we keep the full target). Averaging improves the entry when price
+                            # pulls back to A before target.
+                            A = e - avg_pullback_frac * (e - s) if side == 'LONG' else e + avg_pullback_frac * (s - e)
+                            q1 = int((max_risk / 2) / risk) if risk else 0
+                            q2 = int((max_risk / 2) / abs(A - s)) if abs(A - s) else 0
+                            if q1 >= 1:
+                                factors.update({'add_level': A, 'add_qty': q2, 'added': False})
+                                pos = smcbt.Pos(side, e, s, t, q1, bar.at, st.score or 0, 0, factors)
+                                entry_i = i
+                        else:
+                            qty = int(max_risk / risk) if risk else 0
+                            if qty >= 1:
+                                pos = smcbt.Pos(side, e, s, t, qty, bar.at, st.score or 0, 0, factors)
+                                entry_i = i
+                prev_state = st.state
+            if pos is not None:                          # square off at EOD
+                last = day_bars[-1]
+                pnl = smcbt._close_pnl(pos, last.close)
+                risk = abs(pos.entry - pos.init_stop) * pos.qty
+                trades.append({'symbol': sym, 'side': pos.side, 'day': str(d), 'at': last.at,
+                               'pnl': pnl, 'result_r': (pnl / risk) if risk else None,
+                               'reason': 'square_off', 'qty': pos.qty, 'score': pos.score, **(pos.sig or {})})
     return trades
 
 
-def main():
-    path = sys.argv[1]
-    trig = sys.argv[sys.argv.index('--trigger') + 1] if '--trigger' in sys.argv else 'RETEST_READY'
-    cfg = json.loads(open(os.path.join(os.path.dirname(__file__), '..', 'config.json')).read())
-    hist = bt.load_history(path)
-    print(f'ORB backtest: {len(hist)} symbols, trigger={trig}')
-    for trig in ([trig] if '--trigger' in sys.argv else ['RETEST_READY', 'CONFIRMED']):
-        tr = run_orb(hist, cfg, trig)
-        from datetime import date
-        byw = defaultdict(float)
-        for t in tr:
-            iso = date.fromisoformat(t['day']).isocalendar()
-            byw[f'W{iso[1]:02d}'] += t['pnl']
-        n = len(tr); w = sum(1 for t in tr if t['pnl'] > 0); tot = sum(t['pnl'] for t in tr)
-        wk = ' '.join(f'{k}:{byw[k]/1000:+.0f}k' for k in sorted(byw))
-        print(f'  {trig:13} trades={n:4d} win%={100*w//max(n,1):3d} TOTAL=₹{tot:>9,.0f} '
-              f'avg₹{tot/max(n,1):>5,.0f} [{wk}]')
+def _summary(trades):
+    rr = [t['result_r'] for t in trades if t.get('result_r') is not None]
+    pnl = sum(t['pnl'] for t in trades if t.get('pnl') is not None)
+    w = sum(1 for r in rr if r > 0) / len(rr) if rr else 0
+    a = sum(rr) / len(rr) if rr else 0
+    return len(trades), w, a, pnl
 
 
 if __name__ == '__main__':
-    main()
+    from radar.utils import load_config
+    hist = smcbt.load_history(sys.argv[1])
+    cfg = load_config()
+    mr = float(cfg['capital_inr']) * float(cfg['risk_pct']) / 100
+    for label, adxm in [('ORB adx OFF', 0), ('ORB adx>=20', 20), ('ORB adx>=25', 25), ('ORB adx>=30', 30)]:
+        n, w, a, p = _summary(run_orb(hist, cfg, mr, min_rr=2.0, adx_min=adxm))
+        print('%-18s trades %4d  win %3.0f%%  avg_r %+0.3f  pnl %+11.0f' % (label, n, w * 100, a, p))

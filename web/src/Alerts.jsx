@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api, bare } from './api.js'
 import { label, Toast } from './ui.jsx'
+import { useStream } from './stream.js'
 
 const okTime = (t) => !t || /^([01]?\d|2[0-3]):[0-5]\d$/.test(t)
 
@@ -14,10 +15,8 @@ export default function Alerts() {
   useEffect(() => { load() }, [])
   // Auto-dismiss the toast so the confirmation on any Save CTA is visible then clears itself.
   useEffect(() => { if (!msg) return; const t = setTimeout(() => setMsg(''), 3500); return () => clearTimeout(t) }, [msg])
-  useEffect(() => {
-    const id = setInterval(() => api('/api/alerts').then(setA).catch(() => {}), 15000)
-    return () => clearInterval(id)
-  }, [])
+  // Live delivery-log updates via SSE (only setA — never `load`, which would reset an in-progress token).
+  useStream('alerts', '', setA, { fallback: () => api('/api/alerts').then(setA).catch(() => {}) })
   if (!a) return <div className="empty">Loading alerts…</div>
 
   const states = a.available_states || ['CONFIRMED', 'RETEST_READY', 'BREAKOUT_PENDING', 'READY']

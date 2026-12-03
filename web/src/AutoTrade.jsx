@@ -30,7 +30,9 @@ const STRATEGY_KEYS = [
 const STRATEGY_SET = new Set(STRATEGY_KEYS)
 // Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
 const TIME_KEYS = ['open_range_start', 'watch_start', 'new_signals_stop', 'square_off_time', 'new_trade_cutoff']
-const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors']
+const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging']
+// Secondary knobs kept out of the grid (still saved with their value; tune via config/API if needed).
+const HIDDEN_KEYS = ['orb_avg_pullback_frac', 'smc_avg_pullback_frac']
 const okTime = (t) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(t))
 const human = (k) => k.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/Pct/g, '%').replace(/Inr/g, '₹').replace(/Cr/g, '(cr)').replace(/Atr/g, 'ATR').replace(/Rvol/g, 'RVOL').replace(/Or /g, 'OR ')
 
@@ -70,7 +72,7 @@ function StrategyRisk() {
   useEffect(() => { api('/api/settings').then(setCfg).catch(e => setMsg('Error: ' + e.message)) }, [])
   if (!cfg) return null
   const err = (k, v) => {
-    if (STRATEGY_SET.has(k)) return ''
+    if (STRATEGY_SET.has(k) || HIDDEN_KEYS.includes(k)) return ''
     if (BOOL_KEYS.includes(k)) return ''
     if (TIME_KEYS.includes(k)) return okTime(v) ? '' : 'HH:MM'
     return v === '' || isNaN(Number(v)) ? 'number' : (Number(v) < 0 ? '≥ 0' : '')
@@ -89,7 +91,7 @@ function StrategyRisk() {
       <div className="panel-b">
         {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')}>{msg}</div>}
         <div className="settings-grid">
-          {Object.entries(cfg).filter(([k]) => !STRATEGY_SET.has(k)).map(([k, v]) => {
+          {Object.entries(cfg).filter(([k]) => !STRATEGY_SET.has(k) && !HIDDEN_KEYS.includes(k)).map(([k, v]) => {
             const e = err(k, v)
             if (BOOL_KEYS.includes(k)) {
               return (
@@ -330,18 +332,12 @@ function RvolSettings() {
           </div>
           <div className="field">
             <label>Calculation Mode</label>
-            <Select value={rvol.calculation_mode || 'cumulative'} width={'100%'}
-              onChange={(val) => setRvol({ ...rvol, calculation_mode: val })}
-              options={[
-                { value: 'cumulative', label: 'Cumulative (Default)' },
-                { value: 'per_bar', label: 'Per Bar (Spot)' },
-              ]} />
-            <p className="note" style={{ marginTop: 8 }}>
-              How to aggregate volume. "Cumulative" compares total volume from the session open
-              (smooth); "Per Bar" compares each bar to its same-time median (spiky). This one metric
-              now drives every strategy — the radar, SMC and the Debug tab all read it.
-              (Mean/Median modes are coming soon.)
-            </p>
+            <div className="note" style={{ marginTop: 4 }}>
+              Set <strong>per strategy</strong> (not configurable): <strong>ORB uses Per-Bar</strong> — a
+              breakout bar's volume conviction — and <strong>SMC uses Cumulative</strong> — the day's
+              accumulation/distribution context. Each is calibrated to how that strategy reads volume, so
+              there's no single toggle.
+            </div>
           </div>
         </div>
         <div style={{ marginTop: 16 }}>

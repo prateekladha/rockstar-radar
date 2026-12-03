@@ -113,6 +113,30 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(st.state, 'RETEST_READY')
         self.assertGreaterEqual(abs(st.entry - st.stop) / st.entry, 0.0089)   # ~0.9% floor, not 0.1%
 
+    def test_retest_ready_invalidated_when_price_runs_away(self):
+        # A RETEST_READY is persistent; once price runs > retest_runaway_pct past the entry it's no longer
+        # a clean fill, so it must flip to EXPIRED (not keep showing as tradeable).
+        e = engine(config=dict(CFG, retest_runaway_pct=0.6))
+        st = e.states[SYM]
+        st.confirmed_side, st.state, st.entry = 'LONG', 'RETEST_READY', 1000.0
+        st.confirmed_at = market_dt(DAY, '09:30')
+        e._check_retest_runaway(st, cd('10:05', 1002, 1004, 1001, 1003, 1000))   # +0.3% — still fine
+        self.assertEqual(st.state, 'RETEST_READY')
+        e._check_retest_runaway(st, cd('10:10', 1008, 1012, 1007, 1010, 1000))   # +1.0% — ran away
+        self.assertEqual(st.state, 'EXPIRED')
+
+    def test_decision_record_exposes_blocking_gate(self):
+        # P3 live observability: every radar row carries a structured 'decision' with the blocking gate
+        # + each gate's value vs threshold, so "why is X stuck?" is queryable, not just a prose reason.
+        e = engine()
+        e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
+        e.ingest_closed_bar(SYM, cd('09:20', 1002, 1006, 1001, 1005, 30000), market_dt(DAY, '09:25'))
+        d = e.snapshot(market_dt(DAY, '09:30'))['all'][0]['decision']
+        for k in ('blocked_by', 'rvol', 'rvol_thresholds', 'or_width_pct', 'net_rr', 'min_rr'):
+            self.assertIn(k, d)
+        self.assertIn(d['blocked_by'], (None, 'awaiting_breakout', 'rvol_below_watch', 'or_width',
+                                        'reward_risk', 'no_opening_range', 'failed', 'expired', 'retracted'))
+
     def test_confirmed_carries_breakout_ticket(self):
         # A CONFIRMED breakout whose net-R:R clears the gate must carry an entry/stop/target so
         # trigger=CONFIRMED can enter on the breakout itself (not only on a later retest).

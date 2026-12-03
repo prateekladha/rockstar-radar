@@ -65,7 +65,9 @@ class RadarEngine:
         # `baselines` now holds the richer {'bar':…, 'cum':…} dict build_baseline() produces, so
         # either mode can be evaluated per bar. Gate thresholds are per-mode so switching the metric
         # keeps the WATCH/READY/confirm gates calibrated to whatever scale is active.
-        self.rvol_cfg = RvolConfig.from_config(config)
+        # ORB uses PER-BAR RVOL (a breakout bar's volume conviction) — config `orb_rvol_mode`, falling back
+        # to the shared `rvol_mode`. (SMC uses cumulative, set independently in its own engine.)
+        self.rvol_cfg = RvolConfig.from_config(config, mode=config.get('orb_rvol_mode'))
         self.rvol_th = rvol_thresholds(config, self.rvol_cfg.mode)
         self.baselines: dict[str, dict] = {}
         self.events: list[Signal] = []
@@ -369,6 +371,13 @@ class RadarEngine:
         if min_dist > 0:
             stop = (entry - min_dist) if (side == 'LONG' and stop > entry - min_dist) else \
                    (entry + min_dist) if (side == 'SHORT' and stop < entry + min_dist) else stop
+        # Sweep-aware stop (orb_stop_beyond_liquidity): widen the stop BEYOND the OPPOSITE OR boundary —
+        # the obvious liquidity shelf where the crowd's breakout stops sit — so a sweep of the range that
+        # then reverses doesn't stop us out. Wider risk => lower R:R / fewer trades: a deliberate trade-off,
+        # default OFF. rr (below) recomputes against the widened stop.
+        if bool(self.config.get('orb_stop_beyond_liquidity', False)):
+            liq = op.low * (1 - wick_buf) if side == 'LONG' else op.high * (1 + wick_buf)
+            stop = min(stop, liq) if side == 'LONG' else max(stop, liq)
         target = targets[0] if targets else None
         rr = None
         if target:
@@ -478,7 +487,9 @@ class RadarEngine:
             st.retest_provisional = False
             self._evaluate_retest(st, candle, wall, provisional=False)
             return
-        if st.confirmed_at and st.state not in (
+        if st.confirmed_at and st.state == 'RETEST_READY':
+            self._check_retest_runaway(st, candle)       # invalidate a RETEST_READY that ran past entry
+        elif st.confirmed_at and st.state not in (
                 'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED'):
             self._evaluate_retest(st, candle, wall, provisional=False)
 
@@ -584,6 +595,22 @@ class RadarEngine:
             if not ok:
                 return
             self._apply_confirmation(st, side, level, candle, ts, provisional)
+
+    def _check_retest_runaway(self, st: SymbolState, candle: Candle):
+        """Invalidate a RETEST_READY whose price has run too far PAST the entry to still be a clean retest
+        fill. RETEST_READY is otherwise persistent (never re-evaluated), so a signal that broke out and ran
+        away keeps showing as tradeable and the auto-trader would chase a limit that no longer fills. When
+        the latest close is more than `retest_runaway_pct` beyond the entry (in the trade direction), mark
+        it EXPIRED. 0 disables. Gates the SIGNAL only; open positions are unaffected."""
+        runaway = float(self.config.get('retest_runaway_pct', 0) or 0)
+        if runaway <= 0 or not st.entry or not st.confirmed_side:
+            return
+        beyond = ((candle.close - st.entry) / st.entry * 100) if st.confirmed_side == 'LONG' \
+            else ((st.entry - candle.close) / st.entry * 100)
+        if beyond > runaway:
+            st.reason = f'Price ran {beyond:.2f}% past the retest entry — no longer a clean entry'
+            st.state = 'EXPIRED'
+            self._event(st, 'EXPIRED', candle.at + self.bar_delta, st.reason, st.entry)
 
     def _evaluate_retest(self, st: SymbolState, c: Candle, now: datetime,
                          provisional: bool = False):
@@ -742,6 +769,45 @@ class RadarEngine:
                 'bar_minutes': self.bar_minutes,
             }
 
+    def _blocking_gate(self, st: SymbolState, width, rr):
+        """P3: the single gate currently stopping this symbol from reaching a tradeable RETEST_READY (None
+        when it's tradeable). Makes 'why is X stuck?' a queryable field instead of only a prose reason."""
+        if st.state == 'RETEST_READY':
+            return None
+        if st.state == 'RISK_FAIL':
+            return 'reward_risk'          # retested, but net R:R < min
+        if st.state in ('FAILED', 'EXPIRED', 'RETRACTED'):
+            return st.state.lower()       # breakout/retest invalidated
+        if width is not None and not (self.config['min_open_range_width_pct'] <= width
+                                      <= self.config['max_open_range_width_pct']):
+            return 'or_width'
+        if st.rvol is not None and st.rvol < self.rvol_th.get('watch', 1):
+            return 'rvol_below_watch'
+        if st.opening is None:
+            return 'no_opening_range'
+        return 'awaiting_breakout'        # WATCH/READY/BREAKOUT_PENDING/NONE — approaching, not yet confirmed
+
+    def _decision(self, st: SymbolState) -> dict:
+        """P3 live-observability DECISION RECORD: the key gates behind this symbol's state, each value vs its
+        threshold, plus the single blocking gate — so the radar/debug shows exactly WHY (feeds #1 tuning)."""
+        op = st.opening
+        width = round((op.high - op.low) / op.open * 100, 3) if op else None
+        rr = st.net_rr
+        return {
+            'blocked_by': self._blocking_gate(st, width, rr),
+            'rvol': round(st.rvol, 2) if st.rvol is not None else None,
+            'rvol_thresholds': {'watch': self.rvol_th.get('watch'), 'ready': self.rvol_th.get('ready'),
+                                'confirm': self.rvol_th.get('confirm')},
+            'or_width_pct': width,
+            'or_width_band': [self.config['min_open_range_width_pct'], self.config['max_open_range_width_pct']],
+            'distance_pct': st.distance_pct,
+            'boundaries': {'near': self.config['near_boundary_pct'], 'ready': self.config['ready_boundary_pct']},
+            'net_rr': round(rr, 2) if rr else None,
+            'min_rr': self.config['min_net_reward_risk'],
+            'vwap_aligned': (None if (st.vwap is None or not st.last_tick or st.side not in ('LONG', 'SHORT'))
+                             else ((st.last_tick.price >= st.vwap) == (st.side == 'LONG'))),
+        }
+
     def snapshot(self, reference_time: datetime | None = None):
         with self.lock:
             now = (reference_time or now_ist()).astimezone(IST)
@@ -799,6 +865,7 @@ class RadarEngine:
                     'signal_age_sec': signal_age_sec,
                     # Entry status for smart display: 'fresh' (0-2m), 'aging' (2-5m), 'aged' (>5m), or None
                     'entry_status': entry_status,
+                    'decision': self._decision(st),   # P3: structured "why this state / what's blocking"
                     **self._ticket_size(st)
                 })
             priority = {'RETEST_READY': 0, 'CONFIRMED': 1, 'BREAKOUT_PENDING': 2,

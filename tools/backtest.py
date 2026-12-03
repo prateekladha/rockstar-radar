@@ -106,13 +106,19 @@ def compute_signals(state, side, candles, i, days, slots, by_day_vol) -> dict:
 # ----------------------------------------------------------------------------- sim position
 class Pos:
     __slots__ = ('side', 'entry', 'stop', 'target', 'init_stop', 'qty', 'opened_at',
-                 'be_moved', 'booked_qty', 'booked_pnl', 'score', 'conf', 'sig')
+                 'be_moved', 'booked_qty', 'booked_pnl', 'score', 'conf', 'sig',
+                 'pend_px', 'pend_qty', 'risk_amt')
 
-    def __init__(self, side, entry, stop, target, qty, opened_at, score, conf, sig=None):
+    def __init__(self, side, entry, stop, target, qty, opened_at, score, conf, sig=None,
+                 pend_px=None, pend_qty=0, risk_amt=None):
         self.side, self.entry, self.stop, self.target = side, entry, stop, target
         self.init_stop, self.qty, self.opened_at = stop, qty, opened_at
         self.be_moved, self.booked_qty, self.booked_pnl = 0, 0, 0.0
         self.score, self.conf, self.sig = score, conf, sig
+        # Averaging: a pending 2nd leg (limit at pend_px for pend_qty). risk_amt is the TOTAL ₹ risk of
+        # the leg(s) actually on at entry, used for result_r (blended entry + summed qty would misstate it).
+        self.pend_px, self.pend_qty = pend_px, pend_qty
+        self.risk_amt = risk_amt if risk_amt is not None else abs(entry - stop) * qty
 
 
 def _close_pnl(p: Pos, exit_price: float) -> float:
@@ -192,13 +198,31 @@ def nearest_target(side, entry, state, candles, day_start, i):
     return max(below) if below else None
 
 
+def _daily_atr_pct(candles, lookback=14):
+    """Avg daily range % over the last `lookback` sessions — a proxy for Instrument.daily_atr_pct, which
+    the live scanner computes in compute_daily_profile but the replay harness otherwise leaves at 0. That
+    zero silently made the SMC stop-floor (which scales off daily_atr_pct) a no-op in backtests."""
+    from collections import OrderedDict
+    days = OrderedDict()
+    for c in candles:
+        d = c.at.date()
+        o = days.get(d)
+        if o is None:
+            days[d] = [c.high, c.low, c.close]
+        else:
+            o[0] = max(o[0], c.high); o[1] = min(o[1], c.low); o[2] = c.close
+    rngs = [(hi - lo) / cl * 100 for hi, lo, cl in list(days.values())[-lookback:] if cl]
+    return sum(rngs) / len(rngs) if rngs else 0.0
+
+
 def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw', conf_min=0,
-        target_mode='plan', min_rr=MIN_RR, stop_mode='plan', tight_mult=0.5, regime=False, reg_thr=0.005) -> list:
+        target_mode='plan', min_rr=MIN_RR, stop_mode='plan', tight_mult=0.5, regime=False, reg_thr=0.005,
+        adx_min=0.0, adx_period=14, averaging=False, avg_frac=0.5) -> list:
     trades = []
     max_tps = int(cfg.get('max_trades_per_symbol', 4) or 4)
     for sym, candles in history.items():
         days, slots, by_day_vol = _day_slots(candles)
-        eng = SMCEngine([Instrument(symbol=sym)], cfg)
+        eng = SMCEngine([Instrument(symbol=sym, daily_atr_pct=_daily_atr_pct(candles))], cfg)
         eng.load_historical_candles(sym, candles[:WARMUP])
         state = eng.states[sym]
         pos, trades_today = None, defaultdict(int)
@@ -206,11 +230,21 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
             bar = candles[i]
             day = days[i]
             if pos is not None:
+                # Averaging: fill the pending 2nd leg if price traded to its limit (checked BEFORE the
+                # stop/target on this bar — on a bar that sweeps to the limit then the stop, both fill).
+                if pos.pend_px is not None and (
+                        (pos.side == 'LONG' and bar.low <= pos.pend_px)
+                        or (pos.side == 'SHORT' and bar.high >= pos.pend_px)):
+                    tot = pos.qty + pos.pend_qty
+                    pos.entry = (pos.entry * pos.qty + pos.pend_px * pos.pend_qty) / tot
+                    pos.risk_amt += abs(pos.pend_px - pos.init_stop) * pos.pend_qty
+                    pos.qty = tot
+                    pos.pend_px, pos.pend_qty = None, 0
                 res = _manage(pos, bar, cfg, use_exit_engine)
                 if res is not None:
                     ex, reason = res
                     _pnl = _close_pnl(pos, ex)
-                    _risk = abs(pos.entry - pos.init_stop) * pos.qty
+                    _risk = pos.risk_amt
                     trades.append({'symbol': sym, 'side': pos.side, 'day': day, 'at': bar.at,
                                    'pnl': _pnl, 'result_r': (_pnl / _risk) if _risk else None,
                                    'reason': reason, 'score': pos.score, 'conf': pos.conf,
@@ -221,6 +255,13 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
             if pos is None and bar.at.strftime('%H:%M') < '15:00' and trades_today[day] < max_tps:
                 opp = state.opportunity
                 if opp and (opp.score or 0) >= min_score and opp.trade:
+                    if adx_min > 0:   # regime filter: only enter when a real trend is present (not chop)
+                        lo = max(0, i - 2 * adx_period - 2)
+                        ax = indicators.adx([c.high for c in candles[lo:i + 1]],
+                                            [c.low for c in candles[lo:i + 1]],
+                                            [c.close for c in candles[lo:i + 1]], adx_period)
+                        if ax is None or ax['adx'] < adx_min:
+                            continue
                     pl = opp.trade
                     side, e, s, t, rr = (pl.get('side'), pl.get('entry'), pl.get('stop'),
                                          pl.get('target'), pl.get('rr'))
@@ -258,10 +299,22 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                         if entry_mode == 'confluence' and conf < conf_min:
                             continue
                         rps = abs(e - s)
-                        qty = int(floor(max_risk / rps)) if rps else 0
-                        if qty >= 1:
-                            pos = Pos(side, e, s, t, qty, bar.at, opp.score, conf, sig)
-                            trades_today[day] += 1
+                        if averaging and pl.get('in_fresh_ob') and rps:
+                            # OB-tap only (not sweeps): two half-risk legs, leg 2 limit avg_frac into the OB.
+                            A = e - avg_frac * (e - s) if side == 'LONG' else e + avg_frac * (s - e)
+                            q1 = int(floor((max_risk / 2) / rps))
+                            r2 = abs(A - s)
+                            q2 = int(floor((max_risk / 2) / r2)) if r2 else 0
+                            if q1 >= 1:
+                                pos = Pos(side, e, s, t, q1, bar.at, opp.score, conf, sig,
+                                          pend_px=(A if q2 >= 1 else None), pend_qty=(q2 if q2 >= 1 else 0),
+                                          risk_amt=rps * q1)
+                                trades_today[day] += 1
+                        else:
+                            qty = int(floor(max_risk / rps)) if rps else 0
+                            if qty >= 1:
+                                pos = Pos(side, e, s, t, qty, bar.at, opp.score, conf, sig)
+                                trades_today[day] += 1
         if pos is not None:
             last = candles[-1]
             trades.append({'symbol': sym, 'side': pos.side, 'day': last.at.date().isoformat(),

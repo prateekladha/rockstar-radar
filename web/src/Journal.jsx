@@ -3,6 +3,7 @@ import { api, fmtDateTime } from './api.js'
 import { Pager } from './Watchlist.jsx'
 import Replay from './Replay.jsx'
 import { Select, SearchInput, Chip, label, useNewRowHighlight } from './ui.jsx'
+import { useStream } from './stream.js'
 
 const fmtDay = (d) => { try { return new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short' }) } catch { return d } }
 
@@ -25,7 +26,9 @@ export default function Journal() {
   }
   // Re-run on any filter/sort/page/day change; also poll gently so new live signals surface (and blink).
   useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t) }, [f, view, sort, page, day])
-  useEffect(() => { const t = setInterval(load, 20000); return () => clearInterval(t) }, [f, view, sort, page, day])
+  // Live updates via SSE (replaces the 20s poll). The current filters/page flow to the stream so the
+  // pushed page matches what's on screen; the REST load stays as the fallback.
+  useStream('journal', { q: f.q, side: f.side, view, sort, page, day }, setData, { fallback: load })
 
   // Blink rows that just appeared on this same day/view/sort/filter (e.g. a fresh signal from the poll).
   const hot = useNewRowHighlight(data && data.items,

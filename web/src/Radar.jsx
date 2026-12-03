@@ -5,6 +5,7 @@ import Chart from './Chart.jsx'
 import Replay from './Replay.jsx'
 import { PlaceOrder } from './Trades.jsx'
 import { Chip, Select, Checkbox, SearchInput, label } from './ui.jsx'
+import { useStream } from './stream.js'
 
 const ACTIVE = ['WATCH', 'READY', 'BREAKOUT_PENDING', 'CONFIRMED', 'RETEST_CANDIDATE', 'RETEST_READY']
 const NOISE = new Set(['NONE', 'WAIT_OR', 'NO_SETUP', 'FILTERED', 'WAIT_VOLUME', 'SESSION_CLOSED', ''])
@@ -24,11 +25,9 @@ export default function Radar() {
   const timer = useRef(null)
   const toPreset = (r) => ({ symbol: r.symbol, side: r.side, qty: r.qty, entry: r.entry, stop: r.stop, target: r.target })
 
-  useEffect(() => {
-    const poll = async () => { try { setD(await api('/api/radar')) } catch {} }
-    poll(); timer.current = setInterval(poll, 3000)
-    return () => clearInterval(timer.current)
-  }, [])
+  const pollRadar = async () => { try { setD(await api('/api/radar')) } catch {} }
+  useEffect(() => { pollRadar() }, [])                        // instant first paint
+  useStream('radar', '', setD, { fallback: pollRadar })      // then live server push (SSE)
 
   const rows = useMemo(() => {
     if (!d || d.offline) return []
@@ -225,11 +224,22 @@ const Ticket = ({ r, onChart, onReplay, onTrade }) => (
     </div>
   </div>
 )
+// P3 live observability: a one-line "why this state / what's blocking" from the engine's decision record.
+const decisionTip = (r) => {
+  const d = r.decision
+  if (!d) return r.reason || ''
+  const p = []
+  if (d.blocked_by) p.push('blocked: ' + d.blocked_by)
+  if (d.rvol != null) p.push(`RVOL ${d.rvol}× (watch ${d.rvol_thresholds?.watch ?? '—'})`)
+  if (d.net_rr != null) p.push(`R:R ${d.net_rr} (min ${d.min_rr})`)
+  if (d.or_width_pct != null) p.push(`OR ${d.or_width_pct}%`)
+  return [p.join(' · '), r.reason].filter(Boolean).join('\n')
+}
 const Row = ({ r, onReplay }) => (
   <tr style={{ cursor: 'pointer' }} onClick={onReplay}>
     <td className="sym-cell"><a onClick={e => { e.preventDefault(); onReplay() }} href="#">{bare(r.symbol)}</a></td>
     <td className={sideCls(r.side)}>{r.side ? label(r.side) : '—'}</td>
-    <td><Chip state={r.state} prov={r.provisional} /></td>
+    <td title={decisionTip(r)}><Chip state={r.state} prov={r.provisional} /></td>
     <td className="num">{fmt(r.price)}</td>
     <td className="num">{fmt(r.orh)} / {fmt(r.orl)}</td>
     <td className="num">{r.rvol != null ? r.rvol.toFixed(2) + '×' : '—'}</td>

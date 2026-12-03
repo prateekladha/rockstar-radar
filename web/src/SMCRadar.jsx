@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, fmt, bare } from './api.js'
+import { useStream } from './stream.js'
 
 const ZONE_COLORS = {
   'PREMIUM': '#ff8797',
@@ -23,19 +24,11 @@ export default function SMCRadar() {
   const nav = useNavigate()
   const timer = useRef(null)
 
-  useEffect(() => {
-    const poll = async () => {
-      try {
-        const data = await api('/api/smc-radar')
-        setD(data)
-      } catch (e) {
-        console.error('SMC radar fetch failed:', e)
-      }
-    }
-    poll()
-    timer.current = setInterval(poll, 3000)
-    return () => clearInterval(timer.current)
-  }, [])
+  const pollSmc = async () => {
+    try { setD(await api('/api/smc-radar')) } catch (e) { console.error('SMC radar fetch failed:', e) }
+  }
+  useEffect(() => { pollSmc() }, [])                       // instant first paint
+  useStream('smc', '', setD, { fallback: pollSmc })        // then live server push (SSE)
 
   if (!d) return <div className="empty">Loading SMC Radar…</div>
 

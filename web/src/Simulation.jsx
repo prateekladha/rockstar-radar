@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from './api.js'
 import { Select, Chip, label } from './ui.jsx'
+import { useStream } from './stream.js'
 
 export default function Simulation() {
   const [view, setView] = useState('list')  // 'list', 'create', 'details', 'compare'
@@ -327,11 +328,9 @@ function SimRunList({ onView, onCreate, onCompare }) {
   const [loading, setLoading] = useState(true)
   const [selected, setSelected] = useState(new Set())
 
-  useEffect(() => {
-    loadRuns()
-    const interval = setInterval(loadRuns, 5000)  // Poll every 5s for status updates
-    return () => clearInterval(interval)
-  }, [])
+  useEffect(() => { loadRuns() }, [])   // initial load
+  // Live run-status updates via SSE (replaces the 5s poll); the REST poll stays as the fallback.
+  useStream('sim', '', (snap) => setRuns(snap.runs || []), { fallback: () => loadRuns() })
 
   const loadRuns = async () => {
     try {
