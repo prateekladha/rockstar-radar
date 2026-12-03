@@ -23,7 +23,7 @@ export default function AutoTrade() {
 // Per-user auto-trade / SMC strategy flags — overrides of config.json defaults, resolved by the order
 // engine as sdata.get(key, cfg.get(key)). Only these keys are PATCHed so nothing else is rewritten.
 const STRATEGY_KEYS = [
-  'auto_trade_smc', 'auto_trade_smc_min_score', 'auto_trade_smc_atr_stop_mult',
+  'auto_trade_smc', 'auto_trade_smc_atr_stop_mult',
   'smc_runner_target', 'smc_enforce_min_rr', 'smc_block_reentry_after_stop',
   'smc_stop_mode', 'smc_atr_stop_floor', 'smc_atr_stop_floor_mult', 'orb_stop_mode', 'max_trades_per_symbol',
 ]
@@ -177,11 +177,6 @@ function AutoTradeFlags() {
             <button className={'toggle' + (cfg.auto_trade_smc ? ' on' : '')} role="switch" aria-checked={!!cfg.auto_trade_smc}
               onClick={() => set('auto_trade_smc', !cfg.auto_trade_smc)}><span className="knob" />{cfg.auto_trade_smc ? 'On' : 'Off'}</button>
             <p className="note" style={{ marginTop: 8 }}>Auto-enter high-conviction SMC opportunities (separate strategy from the ORB auto-trade).</p>
-          </div>
-          <div className="field"><label>Min SMC score to auto-trade</label>
-            <input type="number" min="50" max="100" value={cfg.auto_trade_smc_min_score ?? 80}
-              onChange={ev => set('auto_trade_smc_min_score', ev.target.value)} />
-            <p className="note" style={{ marginTop: 8 }}>Only SMC setups scoring at least this (50–100) auto-trade. Default 80.</p>
           </div>
           <div className="field"><label>Let winners run (no fixed target)</label>
             <button className={'toggle' + (cfg.smc_runner_target ? ' on' : '')} role="switch" aria-checked={!!cfg.smc_runner_target}

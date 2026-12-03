@@ -39,7 +39,6 @@ function CreateSimRunForm({ onCancel, onCreated }) {
     auto_paper_trade: true,
     auto_trade_trigger: 'RETEST_READY',
     // SMC-specific
-    auto_trade_smc_min_score: 80,
     smc_stop_mode: 'ob_atr',
     smc_enforce_min_rr: true,
     smc_runner_target: false,
@@ -70,7 +69,6 @@ function CreateSimRunForm({ onCancel, onCreated }) {
         auto_paper_trade: form.auto_paper_trade ? 1 : 0,
         auto_trade_trigger: form.auto_trade_trigger,
         // SMC strategy params (ignored by the ORB engine)
-        auto_trade_smc_min_score: parseInt(form.auto_trade_smc_min_score) || 80,
         smc_stop_mode: form.smc_stop_mode,
         smc_enforce_min_rr: form.smc_enforce_min_rr ? 1 : 0,
         smc_runner_target: form.smc_runner_target ? 1 : 0,
@@ -206,12 +204,6 @@ function CreateSimRunForm({ onCancel, onCreated }) {
 
             {form.strategy === 'SMC' && (
               <>
-                <div className="field">
-                  <label>Min SMC Score</label>
-                  <input type="number" step="1" min="0" max="100" value={form.auto_trade_smc_min_score} onChange={e => setForm({...form, auto_trade_smc_min_score: e.target.value})} />
-                  <p className="note">Only trade setups scoring at least this (default 80). Lower → more trades; raise for A+ setups only.</p>
-                </div>
-
                 <div className="field">
                   <label>SMC Stop Mode</label>
                   <Select
@@ -752,10 +744,6 @@ function SimComparison({ runIds, onBack }) {
               <tr>
                 <td>Retest Tolerance %</td>
                 {runs.map(r => <td key={r.id} className="num">{r.config.strategy === 'SMC' ? '—' : (r.config.retest_tolerance_pct ?? '—')}</td>)}
-              </tr>
-              <tr>
-                <td>Min SMC Score</td>
-                {runs.map(r => <td key={r.id} className="num">{r.config.strategy === 'SMC' ? (r.config.auto_trade_smc_min_score ?? '—') : '—'}</td>)}
               </tr>
               <tr>
                 <td>Min Reward:Risk</td>
