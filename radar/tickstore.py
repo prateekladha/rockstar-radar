@@ -230,6 +230,58 @@ def derive_bars(ticks: Iterable[Tick], interval_minutes: int) -> list[Candle]:
     return out
 
 
+def _bucket_volume(cum_end, prev_cum, first_dv):
+    """Per-bar volume = cumulative-daily-volume delta — identical rule to derive_bars()."""
+    if prev_cum is not None and cum_end >= prev_cum:
+        return cum_end - prev_cum
+    if cum_end >= first_dv:
+        return cum_end - first_dv
+    return 0
+
+
+def stream_bars(root, day: str, interval_minutes: int, store=None):
+    """MEMORY-BOUNDED bar derivation: stream the day's tick log ONCE and yield (symbol, Candle) as each
+    per-symbol bar completes, holding only one partial bar per symbol — never all ticks. Reproduces
+    derive_bars() exactly (same slot bucketing + cumulative-volume delta), so replay stays faithful while
+    fitting the scanner's memory at boot (the batch path OOMs on ~5M ticks in a 1.5Gi pod). Relies on the
+    append log being per-symbol time-ordered (it is — exchange ticks arrive monotonically per symbol)."""
+    acc: dict = {}   # symbol -> [slot, open, high, low, close, cum_end, first_dv, prev_cum]
+
+    def _emit(a):
+        try:
+            return Candle(at=a[0], open=a[1], high=a[2], low=a[3], close=a[4],
+                          volume=max(0, int(_bucket_volume(a[5], a[7], a[6]))))
+        except (ValueError, TypeError):
+            return None
+
+    for t in read_ticks(root, day, store=store):
+        sl = bar_start(t.time, interval_minutes)
+        a = acc.get(t.symbol)
+        if a is None:
+            acc[t.symbol] = [sl, t.price, t.price, t.price, t.price, t.daily_volume, t.daily_volume, None]
+        elif sl == a[0]:
+            a[2] = max(a[2], t.price); a[3] = min(a[3], t.price); a[4] = t.price; a[5] = t.daily_volume
+        elif sl > a[0]:
+            c = _emit(a)
+            if c is not None:
+                yield (t.symbol, c)
+            acc[t.symbol] = [sl, t.price, t.price, t.price, t.price, t.daily_volume, t.daily_volume, a[5]]
+        # sl < a[0]: a late/out-of-order tick for a closed slot — skip (rare; append log is time-ordered).
+    for sym, a in acc.items():
+        c = _emit(a)
+        if c is not None:
+            yield (sym, c)
+
+
+def symbols_for_day(root, day: str, store=None) -> set:
+    """Distinct symbols in a day's tick log — one streaming pass, ~100 strings. Lets a streaming replay
+    build its engine (which skips unknown symbols) without loading any ticks into memory."""
+    syms: set = set()
+    for t in read_ticks(root, day, store=store):
+        syms.add(t.symbol)
+    return syms
+
+
 # --------------------------------------------------------------------------- gaps / completeness
 def expected_bar_starts(day: str, interval_minutes: int,
                         session_open: str = '09:15', session_close: str = '15:30') -> list[datetime]:

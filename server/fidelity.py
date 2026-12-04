@@ -18,7 +18,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from radar.replay import STATE_PRIORITY, fidelity_diff, load_ticks_by_symbol, replay_to_engine
+from radar.replay import STATE_PRIORITY, fidelity_diff, replay_stream
 
 DEFAULT_ROOT = str(Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
 # Only these states are compared (what the live SignalLog records as actionable).
@@ -48,14 +48,17 @@ def run(db, day: str, user_id: int, root: str = DEFAULT_ROOT, interval: int = 5)
     from radar.utils import load_config
     from .models import SignalLog
 
+    from radar.tickstore import symbols_for_day
+
     d = date.fromisoformat(day)
-    ticks_by_symbol = load_ticks_by_symbol(root, day)
-    if not ticks_by_symbol:
+    symbols = symbols_for_day(root, day)   # one cheap streaming pass (no ticks held in RAM)
+    if not symbols:
         return {'clean': False, 'error': f'no captured ticks for {day} under {root}'}
 
-    engine = RadarEngine([Instrument(s) for s in ticks_by_symbol], load_config(), d, mode='SIMULATION')
+    engine = RadarEngine([Instrument(s) for s in symbols], load_config(), d, mode='SIMULATION')
     load_existing_baselines(engine, d)   # restore the SAME baselines the live run used
-    result = replay_to_engine(engine, None, ticks_by_symbol, interval)
+    # Memory-bounded streaming replay — the batch path OOMs the 1.5Gi scanner pod on a full session.
+    result = replay_stream(engine, None, root, day, interval)
 
     rows = db.query(SignalLog).filter(SignalLog.user_id == user_id, SignalLog.day == day).all()
     live = signal_log_best_states(rows)

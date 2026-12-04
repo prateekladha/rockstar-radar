@@ -40,8 +40,29 @@ def replay_to_engine(engine, smc_engine, ticks_by_symbol: dict[str, list[Tick]],
             if until is not None and bar_end > until:
                 continue
             events.append((bar_end, symbol, candle))
-    events.sort(key=lambda e: (e[0], e[1]))
+    return _feed_events(engine, smc_engine, events)
 
+
+def replay_stream(engine, smc_engine, root, day: str, interval: int,
+                  until: Optional[datetime] = None, store=None) -> dict:
+    """MEMORY-BOUNDED replay (the boot + fidelity path): derive bars by streaming the tick log once
+    (`tickstore.stream_bars`) instead of loading all ticks into RAM, then feed them exactly like
+    `replay_to_engine`. The derived bars are the only thing held (~100 symbols × ~75 bars), so this fits
+    the scanner's 1.5Gi pod where the batch path OOMs on a full session's ~5M ticks. Same result."""
+    from .tickstore import stream_bars
+    events = []
+    for symbol, candle in stream_bars(root, day, interval, store=store):
+        bar_end = candle.at + timedelta(minutes=interval)
+        if until is not None and bar_end > until:
+            continue
+        events.append((bar_end, symbol, candle))
+    return _feed_events(engine, smc_engine, events)
+
+
+def _feed_events(engine, smc_engine, events: list) -> dict:
+    """Feed derived bars via the authoritative `ingest_closed_bar` in global time order (observed_at = bar
+    close); track the best state reached per symbol (for the fidelity diff). Deterministic."""
+    events.sort(key=lambda e: (e[0], e[1]))
     best: dict[str, str] = {}
     for bar_end, symbol, candle in events:
         engine.ingest_closed_bar(symbol, candle, observed_at=bar_end)

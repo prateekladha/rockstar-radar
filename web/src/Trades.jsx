@@ -156,9 +156,10 @@ export default function Trades() {
             { value: '', label: 'All statuses' }, { value: 'pending', label: 'Working' },
             { value: 'open', label: 'Open' }, { value: 'closed', label: 'Closed' },
             { value: 'cancelled', label: 'Cancelled' }]} />
-          <Select value={sort} onChange={v => { setPage(1); setSort(v) }} width={150} options={[
-            { value: 'time', label: 'Newest first' }, { value: 'pnl', label: 'P&L' },
-            { value: 'rr', label: 'R multiple' }]} />
+          <Select value={sort} onChange={v => { setPage(1); setSort(v) }} width={170} options={[
+            { value: 'time', label: 'Placed (newest)' }, { value: 'time_asc', label: 'Placed (oldest)' },
+            { value: 'exit', label: 'Exit (newest)' }, { value: 'exit_asc', label: 'Exit (oldest)' },
+            { value: 'pnl', label: 'P&L' }, { value: 'rr', label: 'R multiple' }]} />
           <span className="spring" /><span className="hint">{orders.total} orders</span>
         </div>
         <div className="tbl-wrap">

@@ -18,7 +18,10 @@ from ..watchpins import bare as _bare
 
 # Whitelisted order-history sorts (client sends a key, never a column). Default newest-first.
 _ORDERS_SORT = {
-    'time': (Order.created_at.desc(), Order.id.desc()),
+    'time': (Order.created_at.desc(), Order.id.desc()),            # placed, newest first
+    'time_asc': (Order.created_at.asc(), Order.id.asc()),          # placed, oldest first
+    'exit': (Order.closed_at.desc().nullslast(), Order.id.desc()),  # exit, newest first (open/working last)
+    'exit_asc': (Order.closed_at.asc().nullslast(), Order.id.asc()),
     'pnl': (Order.pnl.desc(), Order.created_at.desc()),
     'rr': (Order.result_r.desc(), Order.created_at.desc()),
 }
