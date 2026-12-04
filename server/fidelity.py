@@ -55,7 +55,7 @@ def run(db, day: str, user_id: int, root: str = DEFAULT_ROOT, interval: int = 5)
     if not symbols:
         return {'clean': False, 'error': f'no captured ticks for {day} under {root}'}
 
-    engine = RadarEngine([Instrument(s) for s in symbols], load_config(), d, mode='SIMULATION')
+    engine = RadarEngine([Instrument(s) for s in symbols], load_config(), d, mode='REPLAY')
     load_existing_baselines(engine, d)   # restore the SAME baselines the live run used
     # Memory-bounded streaming replay — the batch path OOMs the 1.5Gi scanner pod on a full session.
     result = replay_stream(engine, None, root, day, interval)
@@ -64,7 +64,7 @@ def run(db, day: str, user_id: int, root: str = DEFAULT_ROOT, interval: int = 5)
     live = signal_log_best_states(rows)
     report = fidelity_diff(result['best_state'], live)
     report['bars_replayed'] = result['bars']
-    report['symbols'] = len(ticks_by_symbol)
+    report['symbols'] = len(symbols)
     return report
 
 

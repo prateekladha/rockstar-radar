@@ -45,18 +45,65 @@ def replay_to_engine(engine, smc_engine, ticks_by_symbol: dict[str, list[Tick]],
 
 def replay_stream(engine, smc_engine, root, day: str, interval: int,
                   until: Optional[datetime] = None, store=None) -> dict:
-    """MEMORY-BOUNDED replay (the boot + fidelity path): derive bars by streaming the tick log once
-    (`tickstore.stream_bars`) instead of loading all ticks into RAM, then feed them exactly like
-    `replay_to_engine`. The derived bars are the only thing held (~100 symbols × ~75 bars), so this fits
-    the scanner's 1.5Gi pod where the batch path OOMs on a full session's ~5M ticks. Same result."""
-    from .tickstore import stream_bars
-    events = []
-    for symbol, candle in stream_bars(root, day, interval, store=store):
-        bar_end = candle.at + timedelta(minutes=interval)
+    """MEMORY-BOUNDED, FAITHFUL replay (the boot + fidelity path). Streams the tick log ONCE and drives the
+    engine the SAME way the live feed did — BOTH paths, interleaved in per-symbol time order:
+      • every tick → `update_tick` (drives WATCH/READY/BREAKOUT_PENDING, the tick-path states);
+      • each completed bar → `ingest_closed_bar` (drives CONFIRMED/RETEST), fed right before the first
+        tick of the next slot, so a symbol's bar closes after its own ticks — exactly as live.
+    Holds only ~100 per-symbol bar accumulators, never the ticks, so it fits the 1.5Gi pod where the batch
+    path OOMs. Engine should be mode='REPLAY' (skips wall-clock/staleness so historical data replays).
+    `best_state` tracks the highest state each symbol reached (for the fidelity diff)."""
+    from .models import Candle, Tick
+    from .tickstore import _bucket_volume, bar_start, read_ticks
+    delta = timedelta(minutes=interval)
+    accs: dict = {}          # symbol -> [slot, open, high, low, close, cum_end, first_dv, prev_cum]
+    best: dict[str, str] = {}
+    nbars = 0
+
+    def _track(sym):
+        st = engine.states.get(sym)
+        if st is not None:
+            pr = STATE_PRIORITY.get(st.state, 0)
+            if pr and pr > STATE_PRIORITY.get(best.get(sym, ''), 0):
+                best[sym] = st.state
+
+    def _close_bar(sym, a):
+        nonlocal nbars
+        bar_end = a[0] + delta
         if until is not None and bar_end > until:
-            continue
-        events.append((bar_end, symbol, candle))
-    return _feed_events(engine, smc_engine, events)
+            return
+        try:
+            c = Candle(at=a[0], open=a[1], high=a[2], low=a[3], close=a[4],
+                       volume=max(0, int(_bucket_volume(a[5], a[7], a[6]))))
+        except (ValueError, TypeError):
+            return
+        engine.ingest_closed_bar(sym, c, observed_at=bar_end)
+        if smc_engine is not None:
+            try:
+                smc_engine.process_candle(sym, c)
+            except Exception:
+                pass
+        nbars += 1
+        _track(sym)
+
+    for t in read_ticks(root, day, store=store):
+        if until is not None and t.time > until:
+            break
+        sl = bar_start(t.time, interval)
+        a = accs.get(t.symbol)
+        if a is None:
+            accs[t.symbol] = [sl, t.price, t.price, t.price, t.price, t.daily_volume, t.daily_volume, None]
+        elif sl == a[0]:
+            a[2] = max(a[2], t.price); a[3] = min(a[3], t.price); a[4] = t.price; a[5] = t.daily_volume
+        elif sl > a[0]:
+            _close_bar(t.symbol, a)   # the prior slot closed before this tick → ingest it first
+            accs[t.symbol] = [sl, t.price, t.price, t.price, t.price, t.daily_volume, t.daily_volume, a[5]]
+        engine.update_tick(Tick(symbol=t.symbol, price=t.price, time=t.time,
+                                daily_volume=t.daily_volume), received_at=t.time)
+        _track(t.symbol)
+    for sym, a in list(accs.items()):
+        _close_bar(sym, a)
+    return {'bars': nbars, 'best_state': best}
 
 
 def _feed_events(engine, smc_engine, events: list) -> dict:
