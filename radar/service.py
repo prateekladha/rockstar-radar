@@ -675,6 +675,17 @@ def start_live(config: dict, selection_path: Path, port: int):
             print(f'[tickstore] capture init failed (non-critical): {type(e).__name__}: {e}')
             _tick_log = None
 
+    # v2 P2: optionally snapshot the FULL engine state periodically, so the replay fidelity gate can diff
+    # state-to-state (the SignalLog is lossy — ACTIONABLE-only + sampled). OFF by default
+    # (RADAR_STATE_SNAPSHOT=1). Same tickstore dir; non-critical (never affects the live engine).
+    _snap_on = os.environ.get('RADAR_STATE_SNAPSHOT') == '1'
+    _snap_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(
+        Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
+    _snap_every = int(os.environ.get('RADAR_STATE_SNAPSHOT_SECONDS') or 300)
+    _snap_last = None
+    if _snap_on:
+        print(f'[snapshot] engine-state snapshot ON -> {_snap_dir} every {_snap_every}s')
+
     def on_tick(t):
         engine.update_tick(t)      # intrabar WATCH/READY/BREAKOUT_PENDING early warning
         smc_engine.process_tick(t.symbol, t)  # Update SMC with current price
@@ -727,6 +738,13 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
     or_end = or_start + timedelta(minutes=engine.or_minutes)
     while True:
         now = now_ist()
+        if _snap_on and (_snap_last is None or (now - _snap_last).total_seconds() >= _snap_every):
+            try:
+                from .snapshot import snapshot_engine, write_snapshot
+                write_snapshot(_snap_dir, journal.day, now, snapshot_engine(engine, now))
+                _snap_last = now
+            except Exception as e:
+                print(f'[snapshot] failed (non-critical): {type(e).__name__}: {e}')
         mono = time.monotonic()
         if mono - last_heartbeat >= 120:   # visibility: how fast are we spending the daily REST budget
             last_heartbeat = mono

@@ -88,6 +88,13 @@ cronJobs:
 tickCapture:
   enabled: true
 
+# P2 fidelity: periodic full engine-state snapshots to the PVC, so the state-to-state gate can prove
+# replay reconstructs the EXACT live state (the SignalLog is lossy). ON so a live session produces the
+# snapshots to run `python -m server.fidelity_state <day>`. Non-critical — never touches the engine.
+stateSnapshot:
+  enabled: true
+  everySeconds: 300
+
 # P5 (Scanner Architecture v2): per-owner scan Jobs managed by the scanner-service controller (replaces
 # the in-pod subprocess model). OFF by default. Enabling provisions the RBAC the controller needs; the
 # controller + KubeJobManager are rolled out and verified on the cluster, not blind. See

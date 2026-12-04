@@ -61,6 +61,12 @@ spec:
             # (/app/data/tickstore). Non-blocking + best-effort — cannot affect the live engine.
             - { name: RADAR_TICK_CAPTURE, value: "1" }
             {{- end }}
+            {{- if .Values.stateSnapshot.enabled }}
+            # P2 fidelity: periodic full engine-state snapshots to the PVC, so the state-to-state gate can
+            # prove replay reconstructs the EXACT live state. Non-critical — cannot affect the live engine.
+            - { name: RADAR_STATE_SNAPSHOT, value: "1" }
+            - { name: RADAR_STATE_SNAPSHOT_SECONDS, value: {{ .Values.stateSnapshot.everySeconds | default 300 | quote }} }
+            {{- end }}
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }
           ports: [{ name: http, containerPort: 8080 }]
