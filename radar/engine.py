@@ -489,6 +489,8 @@ class RadarEngine:
             return
         if st.confirmed_at and st.state == 'RETEST_READY':
             self._check_retest_runaway(st, candle)       # invalidate a RETEST_READY that ran past entry
+            if st.state == 'RETEST_READY':               # still ready? check the opposite failure
+                self._check_retest_reversal(st, candle)  # ...reversed back past its own stop (breakout failed)
         elif st.confirmed_at and st.state not in (
                 'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED'):
             self._evaluate_retest(st, candle, wall, provisional=False)
@@ -611,6 +613,24 @@ class RadarEngine:
             st.reason = f'Price ran {beyond:.2f}% past the retest entry — no longer a clean entry'
             st.state = 'EXPIRED'
             self._event(st, 'EXPIRED', candle.at + self.bar_delta, st.reason, st.entry)
+
+    def _check_retest_reversal(self, st: SymbolState, candle: Candle):
+        """Invalidate a RETEST_READY whose price has REVERSED back past its own stop — the breakout failed
+        AFTER the signal became retest-ready, so the setup is dead (any entry would already be stopped out).
+        The mirror of `_check_retest_runaway` (price running too far the OTHER way). Without this, a standing
+        RETEST_READY (a persistent state, never re-evaluated) keeps showing as tradeable while price collapses
+        through it, and the auto-trader would enter an already-failed setup. Config `retest_reversal_invalidate`
+        (default ON). Gates the SIGNAL only; an open position has its own protective stop."""
+        if not bool(self.config.get('retest_reversal_invalidate', True)):
+            return
+        if not st.stop or not st.confirmed_side:
+            return
+        reversed_past_stop = (candle.close < st.stop) if st.confirmed_side == 'LONG' \
+            else (candle.close > st.stop)
+        if reversed_past_stop:
+            st.reason = 'Breakout reversed — price closed past the stop; retest no longer valid'
+            st.state = 'RETRACTED'
+            self._event(st, 'RETRACTED', candle.at + self.bar_delta, st.reason, st.stop)
 
     def _evaluate_retest(self, st: SymbolState, c: Candle, now: datetime,
                          provisional: bool = False):

@@ -2,6 +2,15 @@ import React, { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, fmt, bare } from './api.js'
 import { useStream } from './stream.js'
+import Chart from './Chart.jsx'
+import Replay from './Replay.jsx'
+import { PlaceOrder } from './Trades.jsx'
+
+// An SMC row is tradeable only when it carries a full ticket (OB-tap / sweep / confluence trigger);
+// the zone-only "watch" rows get Chart + Replay but no Trade button.
+const actionable = (o) => !!(o.trade && o.trade.entry && o.trade.stop && o.trade.target)
+const toPreset = (o) => ({ symbol: o.symbol, side: o.trade?.side, qty: o.trade?.qty,
+  entry: o.trade?.entry, stop: o.trade?.stop, target: o.trade?.target })
 
 const ZONE_COLORS = {
   'PREMIUM': '#ff8797',
@@ -21,6 +30,9 @@ const getZoneColor = (zone) => {
 export default function SMCRadar() {
   const [d, setD] = useState(null)
   const [filter, setFilter] = useState({ zone: '', minScore: 0 })
+  const [chartFor, setChartFor] = useState(null)
+  const [replayFor, setReplayFor] = useState(null)
+  const [orderFor, setOrderFor] = useState(null)
   const nav = useNavigate()
   const timer = useRef(null)
 
@@ -136,16 +148,19 @@ export default function SMCRadar() {
                 <th>Structure</th>
                 <th>Confluence</th>
                 <th>Note</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
               {filtered.length ? (
                 filtered.map((opp, i) => (
-                  <OpportunityRow key={i} opp={opp} />
+                  <OpportunityRow key={i} opp={opp}
+                    onChart={() => setChartFor(opp)} onReplay={() => setReplayFor(opp)}
+                    onTrade={() => setOrderFor(opp)} />
                 ))
               ) : (
                 <tr>
-                  <td colSpan="14">
+                  <td colSpan="15">
                     <div className="empty">
                       No SMC opportunities matching your filters. Adjust filters or wait for market conditions to develop.
                     </div>
@@ -178,6 +193,9 @@ export default function SMCRadar() {
           </div>
         </div>
       </div>
+      {chartFor && <Chart symbol={chartFor.symbol} levels={toPreset(chartFor)} onClose={() => setChartFor(null)} />}
+      {replayFor && <Replay symbol={replayFor.symbol} onClose={() => setReplayFor(null)} />}
+      {orderFor && <PlaceOrder preset={toPreset(orderFor)} onClose={() => setOrderFor(null)} onDone={() => setOrderFor(null)} />}
     </>
   )
 }
@@ -190,7 +208,7 @@ const Kpi = ({ label, val, sub, cls }) => (
   </div>
 )
 
-const OpportunityRow = ({ opp }) => (
+const OpportunityRow = ({ opp, onChart, onReplay, onTrade }) => (
   <tr>
     <td className="sym-cell">
       <span style={{ fontWeight: 700 }}>{bare(opp.symbol)}</span>
@@ -233,6 +251,13 @@ const OpportunityRow = ({ opp }) => (
     <ConfluenceCell c={opp.confluence} />
     <td style={{ fontSize: 11, color: '#93a0b6', maxWidth: 300 }}>
       {opp.note || '—'}
+    </td>
+    <td className="num">
+      <div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+        {actionable(opp) && <button className="btn primary" onClick={onTrade}>Trade</button>}
+        <button className="btn" onClick={onReplay}>Replay</button>
+        <button className="btn" onClick={onChart}>Chart</button>
+      </div>
     </td>
   </tr>
 )

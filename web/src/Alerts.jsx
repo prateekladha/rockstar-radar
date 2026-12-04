@@ -24,7 +24,7 @@ export default function Alerts() {
     enabled: a.enabled, states: a.states, min_score: a.min_score, channels: a.channels,
     telegram_chat_id: a.telegram_chat_id, telegram_token: token || undefined,
     quiet_from: a.quiet_from, quiet_to: a.quiet_to,
-    smc_alerts_enabled: a.smc_alerts_enabled, smc_min_score: a.smc_min_score,
+    smc_alerts_enabled: a.smc_alerts_enabled,
     ...over,
   })
   const toggleState = (s) => {
@@ -110,19 +110,6 @@ export default function Alerts() {
             Get alerts for Smart Money Concepts (SMC) opportunities from the SMC Radar tab.
             These are separate from ORB breakout alerts and use the same Telegram channel.
           </p>
-          <div className="field">
-            <label>Minimum SMC score</label>
-            <input
-              type="number"
-              min="35"
-              max="100"
-              value={a.smc_min_score || 70}
-              onChange={e => setA({ ...a, smc_min_score: parseInt(e.target.value) || 70 })}
-            />
-            <div className="hint" style={{ fontSize: 11, color: 'var(--faint)', marginTop: 4 }}>
-              Alert when SMC score ≥ this value (recommended: 70-85)
-            </div>
-          </div>
           <button className="btn primary" onClick={save}>Save SMC alerts</button>
         </div>
       </div>

@@ -298,7 +298,9 @@ def _manage_open_paper(order: Order, px: float, cfg: dict, now_ist_dt) -> bool:
         elapsed_min = (datetime.utcnow() - order.filled_at).total_seconds() / 60.0
         if exit_engine.velocity_exit(side, fill, px, order.target, elapsed_min, now_ist_dt,
                                      str(cfg.get('exit_mgmt_cutoff', '15:00')),
-                                     float(cfg.get('exit_velocity_slack', 1.5) or 1.5)):
+                                     float(cfg.get('exit_velocity_slack', 1.5) or 1.5),
+                                     rps=abs(fill - (order.init_stop or order.stop or fill)),
+                                     min_r=float(cfg.get('velocity_min_r', 0) or 0)):
             mark_closed(order, _apply_slippage(px, side, cfg.get('paper_slippage_bps', 0), 'exit'),
                         reason='velocity')
             return True
@@ -395,6 +397,57 @@ def _in_no_entry_window(sdata: dict, cfg: dict, *, sim: bool) -> bool:
         return False
     from radar.utils import now_ist
     return start <= now_ist().strftime('%H:%M') < end
+
+
+def _hhmm_min(s, default: int) -> int:
+    """'HH:MM' -> minutes since midnight; `default` on any parse failure."""
+    try:
+        h, m = str(s).split(':')
+        return int(h) * 60 + int(m)
+    except Exception:
+        return default
+
+
+def _reserve_amount(capital: float, frac: float, open_min: int, until_min: int,
+                    now_min: int, demand_present: bool) -> float:
+    """PURE (unit-tested + reused by the combined backtest): ₹ of capital held back for ORB so early SMC
+    fills don't starve the later ORB retests. Decays LINEARLY from frac×capital at `open_min` to 0 at
+    `until_min`, and is 0 when ORB has no pending demand (never idle capital on a quiet ORB day) or when
+    now is outside [open_min, until_min). This is the only lever that works, because capital SMC has
+    already committed at 09:15 can't be clawed back when an ORB retest appears at 09:30."""
+    if capital <= 0 or frac <= 0 or not demand_present:
+        return 0.0
+    if now_min >= until_min or now_min < open_min:
+        return 0.0
+    span = until_min - open_min
+    decay = 1.0 if span <= 0 else max(0.0, min(1.0, (until_min - now_min) / span))
+    return capital * frac * decay
+
+
+def _orb_reserve_for_smc(sdata: dict, cfg: dict, capital: float, now_hhmm: str,
+                         orb_demand_present: bool) -> float:
+    """Live wrapper over `_reserve_amount`: ₹ reserved for ORB right now, read from config/settings.
+    0 unless `orb_capital_reserve` is on (default OFF — backtest-gated before enabling)."""
+    if not bool(sdata.get('orb_capital_reserve', cfg.get('orb_capital_reserve', False))):
+        return 0.0
+    frac = float(sdata.get('orb_reserve_frac', cfg.get('orb_reserve_frac', 0.5)) or 0.0)
+    open_min = _hhmm_min(cfg.get('open_range_start', '09:15'), 9 * 60 + 15)
+    until_min = _hhmm_min(sdata.get('orb_reserve_until', cfg.get('orb_reserve_until', '11:00')), 11 * 60)
+    return _reserve_amount(capital, frac, open_min, until_min, _hhmm_min(now_hhmm, 0), orb_demand_present)
+
+
+def _smc_dyn_target(opp: dict, side: str, ref: float):
+    """Current nearest OPPOSING liquidity target for a held SMC position — the symbol's live trade-plan
+    target when one exists, else the nearest strong/weak liquidity level in the trade direction. Used by
+    the live SMC dynamic-target (symmetric). None when no level sits in profit."""
+    pl = (opp.get('trade') or {})
+    if pl.get('target'):
+        return pl['target']
+    if side == 'LONG':
+        cands = [c for c in (opp.get('strong_high'), opp.get('weak_high')) if c and c > ref * 1.001]
+        return min(cands) if cands else None
+    cands = [c for c in (opp.get('strong_low'), opp.get('weak_low')) if c and c < ref * 0.999]
+    return max(cands) if cands else None
 
 
 def _auto_trade(db: Session) -> int:
@@ -633,6 +686,24 @@ def _auto_trade_smc(db: Session) -> int:
             opps = (scanners.smc_state(db, u).get('opportunities')) or []
         except Exception:
             continue
+        # Live SMC dynamic target (flag smc_dynamic_target, default OFF): as liquidity evolves intraday,
+        # re-aim an OPEN SMC position at the CURRENT nearest opposing liquidity (symmetric — can pull in or
+        # push out). Backtest (faithful min_score=0): SMC -831 -> +2573, the ONLY lever that flips SMC
+        # positive. Thin edge, so watch under paper-live-parity. ORB is deliberately excluded (it cost -19%).
+        if bool(sdata.get('smc_dynamic_target', cfg.get('smc_dynamic_target', False))):
+            opp_by = {watchpins.bare(o.get('symbol') or ''): o for o in opps}
+            tgt_changed = False
+            for p in (db.query(Order).filter(Order.user_id == u.id, Order.source == 'auto_smc',
+                                              Order.status == 'open').all()):
+                o = opp_by.get(watchpins.bare(p.symbol))
+                ref = p.fill_price if p.fill_price is not None else p.entry
+                nt = _smc_dyn_target(o, p.side, ref) if (o and ref) else None
+                if nt and p.target != nt and (
+                        (p.side == 'LONG' and nt > ref) or (p.side == 'SHORT' and nt < ref)):
+                    p.target = nt
+                    tgt_changed = True
+            if tgt_changed:
+                db.commit()
         # Symbols already held by EITHER auto strategy — never stack the same stock.
         held = {watchpins.bare(o.symbol) for o in db.query(Order)
                 .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
@@ -658,6 +729,17 @@ def _auto_trade_smc(db: Session) -> int:
                 continue
             app_id, token, committed, blocked_manual = ctx
             gate_on = True
+        # ORB-priority capital reservation: hold back a decaying share of capital for ORB so these SMC
+        # entries (tradeable from pre-open) can't starve the later ORB retests (~09:30+). Pure fundability
+        # constraint on real-money paper (sim has no gate). ORB demand = any ORB signal close to entering
+        # in the radar feed `st` already fetched above — no extra scanner call.
+        if gate_on:
+            orb_demand = any(r.get('state') in ('READY', 'CONFIRMED', 'RETEST_READY')
+                             for r in (st.get('all') or []))
+            smc_capital = max(0.0, capital - _orb_reserve_for_smc(
+                sdata, cfg, capital, now_ist().strftime('%H:%M'), orb_demand))
+        else:
+            smc_capital = capital
         le_on = bool(cfg.get('use_level_engine', False))
         for o in opps:
             try:
@@ -712,7 +794,7 @@ def _auto_trade_smc(db: Session) -> int:
                         mu = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                          fy_symbol=_fy_symbol(o.get('symbol')), qty=lq, entry=lpx,
                                          turnover_cr=o.get('turnover_cr'), committed=committed,
-                                         paper_capital=capital)
+                                         paper_capital=smc_capital)
                         if mu is None:
                             continue
                         committed += mu
@@ -735,7 +817,7 @@ def _auto_trade_smc(db: Session) -> int:
                 margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                           fy_symbol=_fy_symbol(o.get('symbol')), qty=qty, entry=entry,
                                           turnover_cr=o.get('turnover_cr'), committed=committed,
-                                          paper_capital=capital)
+                                          paper_capital=smc_capital)
                 if margin_used is None:
                     continue
                 committed += margin_used

@@ -26,7 +26,8 @@ export default function Insights() {
   return (
     <div>
       <div className="kpis">
-        <Tile label="Running P&L" val={money(s.running_pnl)} num={s.running_pnl} cls="live" sub={s.sim ? 'practice · live' : 'this session · live'} />
+        <Tile label="Gross P&L" val={money(s.running_pnl_gross ?? s.running_pnl)} num={s.running_pnl_gross ?? s.running_pnl} cls="live" sub="this session · before charges" />
+        <Tile label="Net P&L" val={money(s.running_pnl_net ?? s.running_pnl)} num={s.running_pnl_net ?? s.running_pnl} cls="live" sub="after charges · live" />
         <Tile label="Realised P&L" val={money(s.realised)} num={s.realised} sub={s.sim ? 'sim — not booked' : 'booked · ended sessions'} />
         <Tile label="Win rate" val={s.win_rate + '%'} cls="accent" sub={`${s.wins}W / ${s.losses}L`} />
         <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub="per trade" />

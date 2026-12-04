@@ -58,6 +58,9 @@ EDITABLE_CONFIG = {
     'max_extension_pct': ('num', 0, 50),
     'retest_tolerance_pct': ('num', 0, 50),
     'retest_expiry_minutes': ('int', 1, 240),
+    # Invalidate a RETEST_READY that REVERSED back past its own stop (breakout failed after becoming
+    # retest-ready) so the auto-trader never enters an already-dead setup. Mirror of the runaway check.
+    'retest_reversal_invalidate': ('bool', None, None),
     'min_net_reward_risk': ('num', 0, 100),
     'estimated_roundtrip_cost_pct': ('num', 0, 10),
     # Level Engine: price entry/stop/target from the CONFLUENCE of all levels (Fib pivots, order
@@ -74,6 +77,13 @@ EDITABLE_CONFIG = {
     # cap; the blend improves R on a pullback. Backtest: win 49->54%, avg_r +0.22->+0.39. Default OFF.
     'orb_averaging': ('bool', None, None),
     'orb_avg_pullback_frac': ('num', 0, 1),
+    # ORB-priority capital reservation (default OFF): hold back a decaying share of capital for ORB so
+    # early SMC fills (pre-open/09:15) don't starve the later ORB retests (~09:30+). orb_reserve_frac is
+    # the max fraction reserved at open; it decays linearly to 0 by orb_reserve_until, and is 0 when ORB
+    # has no pending demand. Backtest-gated before enabling.
+    'orb_capital_reserve': ('bool', None, None),
+    'orb_reserve_frac': ('num', 0, 1),
+    'orb_reserve_until': ('time', None, None),
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0, 10),   # hard ceiling: keep conservative (0.5-1%)
     # auto_trade_trigger (RETEST_READY vs CONFIRMED) was removed from the editable settings 2026-12-02:
@@ -101,6 +111,9 @@ EDITABLE_CONFIG = {
     # of the way into the order block. Backtest-gated before enabling.
     'smc_averaging': ('bool', None, None),
     'smc_avg_pullback_frac': ('num', 0, 1),
+    # Live SMC dynamic target (default OFF): re-aim an open SMC position at the current nearest opposing
+    # liquidity as levels evolve. Backtest flips SMC positive (-831->+2573); thin edge — watch under parity.
+    'smc_dynamic_target': ('bool', None, None),
     # Stop placement. 'choice' is a case-sensitive enum (unlike 'enum', which upper-cases) because
     # the engines compare these against lowercase literals. SMC: order-block edge, then either a flat
     # ATR distance ('ob_atr') or the nearest swing ('structure'). ORB retest: structural level

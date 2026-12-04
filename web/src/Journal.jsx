@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { api, fmtDateTime } from './api.js'
 import { Pager } from './Watchlist.jsx'
 import Replay from './Replay.jsx'
+import Chart from './Chart.jsx'
 import { Select, SearchInput, Chip, label, useNewRowHighlight } from './ui.jsx'
 import { useStream } from './stream.js'
 
@@ -16,6 +17,7 @@ export default function Journal() {
   const [page, setPage] = useState(1)
   const [open, setOpen] = useState(null)       // row whose timeline is expanded
   const [replayFor, setReplayFor] = useState(null)
+  const [chartFor, setChartFor] = useState(null)
 
   const load = async () => {
     const p = new URLSearchParams({ ...f, view, sort, page, page_size: 25 })
@@ -95,6 +97,7 @@ export default function Journal() {
                       <td>{s.acted ? <span className="chip CONFIRMED">traded</span> : <span className="chip">—</span>}</td>
                       <td className="num">
                         <div className="row" style={{ gap: 8, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                          <button className="btn" onClick={() => setChartFor(s)}>Chart</button>
                           <button className="btn" onClick={() => setReplayFor(s)}>Replay</button>
                           <button className="btn" onClick={() => setOpen(open === s.id ? null : s.id)}>{open === s.id ? 'Hide' : 'Timeline'}</button>
                         </div>
@@ -123,6 +126,9 @@ export default function Journal() {
       </div>
       {replayFor && <Replay symbol={replayFor.symbol} day={data.day}
         onClose={() => setReplayFor(null)} />}
+      {chartFor && <Chart symbol={chartFor.symbol}
+        levels={{ entry: chartFor.entry, stop: chartFor.stop, target: chartFor.target }}
+        onClose={() => setChartFor(null)} />}
     </div>
   )
 }

@@ -125,6 +125,26 @@ class RadarTests(unittest.TestCase):
         e._check_retest_runaway(st, cd('10:10', 1008, 1012, 1007, 1010, 1000))   # +1.0% — ran away
         self.assertEqual(st.state, 'EXPIRED')
 
+    def test_retest_ready_invalidated_when_price_reverses_past_stop(self):
+        # Mirror of the runaway case: a RETEST_READY whose price REVERSES back past its own stop (the
+        # breakout failed after becoming retest-ready) must flip to RETRACTED, not keep showing tradeable.
+        e = engine(config=dict(CFG, retest_reversal_invalidate=True))
+        st = e.states[SYM]
+        st.confirmed_side, st.state, st.entry, st.stop = 'LONG', 'RETEST_READY', 1000.0, 995.0
+        st.confirmed_at = market_dt(DAY, '09:30')
+        e._check_retest_reversal(st, cd('10:05', 998, 999, 996, 997, 1000))   # close 997 > stop — still ready
+        self.assertEqual(st.state, 'RETEST_READY')
+        e._check_retest_reversal(st, cd('10:10', 996, 997, 992, 993, 1000))   # close 993 < stop — reversed
+        self.assertEqual(st.state, 'RETRACTED')
+
+    def test_retest_reversal_invalidation_can_be_disabled(self):
+        e = engine(config=dict(CFG, retest_reversal_invalidate=False))
+        st = e.states[SYM]
+        st.confirmed_side, st.state, st.entry, st.stop = 'LONG', 'RETEST_READY', 1000.0, 995.0
+        st.confirmed_at = market_dt(DAY, '09:30')
+        e._check_retest_reversal(st, cd('10:10', 996, 997, 992, 993, 1000))   # closed past stop but flag off
+        self.assertEqual(st.state, 'RETEST_READY')
+
     def test_decision_record_exposes_blocking_gate(self):
         # P3 live observability: every radar row carries a structured 'decision' with the blocking gate
         # + each gate's value vs threshold, so "why is X stuck?" is queryable, not just a prose reason.

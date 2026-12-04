@@ -307,6 +307,62 @@ async def update_stop(oid: int, request: Request, user: User = Depends(require_u
     return o.public()
 
 
+@router.post('/orders/{oid}/entry')
+async def update_entry(oid: int, request: Request, user: User = Depends(require_user),
+                       db: Session = Depends(get_db)):
+    """Change the limit ENTRY of a WORKING (pending) order before it fills. A filled position's entry is
+    its fill price and can't be edited. Keeps the stop/target on the correct side of the new entry."""
+    o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
+    if o is None:
+        return JSONResponse({'error': 'Order not found.'}, status_code=404)
+    if o.status != 'pending':
+        return JSONResponse({'error': "Only a working (unfilled) order can have its entry changed — a "
+                             "filled position's entry is the fill price."}, status_code=400)
+    b = await request.json()
+    try:
+        entry = float(b.get('entry'))
+    except (TypeError, ValueError):
+        return JSONResponse({'error': 'Entry must be a number.'}, status_code=400)
+    if entry <= 0:
+        return JSONResponse({'error': 'Entry must be greater than zero.'}, status_code=400)
+    if o.stop is not None:
+        if o.side == 'LONG' and entry <= o.stop:
+            return JSONResponse({'error': f'A LONG entry must be above the stop ({o.stop}).'}, status_code=400)
+        if o.side == 'SHORT' and entry >= o.stop:
+            return JSONResponse({'error': f'A SHORT entry must be below the stop ({o.stop}).'}, status_code=400)
+    if o.target is not None:
+        if o.side == 'LONG' and entry >= o.target:
+            return JSONResponse({'error': f'A LONG entry must be below the target ({o.target}).'}, status_code=400)
+        if o.side == 'SHORT' and entry <= o.target:
+            return JSONResponse({'error': f'A SHORT entry must be above the target ({o.target}).'}, status_code=400)
+    o.entry = entry
+    db.commit()
+    return o.public()
+
+
+@router.post('/orders/{oid}/qty')
+async def update_qty(oid: int, request: Request, user: User = Depends(require_user),
+                     db: Session = Depends(get_db)):
+    """Change the QUANTITY of a WORKING (pending) order before it fills. A filled position's size can't
+    be edited here (that would be a partial close / add-on)."""
+    o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
+    if o is None:
+        return JSONResponse({'error': 'Order not found.'}, status_code=404)
+    if o.status != 'pending':
+        return JSONResponse({'error': 'Only a working (unfilled) order can have its quantity changed.'},
+                            status_code=400)
+    b = await request.json()
+    try:
+        qty = int(b.get('qty'))
+    except (TypeError, ValueError):
+        return JSONResponse({'error': 'Quantity must be a whole number.'}, status_code=400)
+    if qty < 1:
+        return JSONResponse({'error': 'Quantity must be at least 1.'}, status_code=400)
+    o.qty = qty
+    db.commit()
+    return o.public()
+
+
 @router.post('/orders/{oid}/cancel')
 async def cancel_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
     o = db.query(Order).filter_by(id=oid, user_id=user.id, status='pending').first()
@@ -416,19 +472,37 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             return today
         return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).astimezone(IST).date()
 
-    realised = today_closed = 0.0
+    from .. import charges
+    from radar.utils import load_config
+    rates = charges.rates_from_config(load_config())
+
+    realised = today_closed = today_closed_gross = 0.0
     for o in closed:
-        p = o.pnl or 0
+        p = o.pnl or 0                                    # NET (charges already deducted at close)
+        g = o.gross_pnl if o.gross_pnl is not None else p  # pre-cost
         ended = (not sim_ctx) and (_sess_date(o) < today or
                                    (_sess_date(o) == today and real_session_ended))
         if ended:
             realised += p
         else:
             today_closed += p
-    open_unreal = sum((o.public(last_price=pm.get(_bare(o.symbol)))['unrealized'] or 0)
-                      for o in open_orders)
+            today_closed_gross += g
+    # Open positions are marked-to-market GROSS (not yet closed, so no charges booked). For the NET view,
+    # subtract the round-trip charges that WOULD apply if each were closed now at its CMP.
+    open_gross = open_charges = 0.0
+    for o in open_orders:
+        px = pm.get(_bare(o.symbol))
+        open_gross += (o.public(last_price=px)['unrealized'] or 0)
+        if px:
+            try:
+                open_charges += charges.trade_charges(o.side, o.fill_price or o.entry, px,
+                                                       o.qty, rates).get('total', 0.0)
+            except Exception:
+                pass
     wins = [o for o in closed if (o.pnl or 0) > 0]
-    return {'realised': round(realised, 2), 'running_pnl': round(today_closed + open_unreal, 2),
+    return {'realised': round(realised, 2), 'running_pnl': round(today_closed + open_gross, 2),
+            'running_pnl_gross': round(today_closed_gross + open_gross, 2),
+            'running_pnl_net': round(today_closed + open_gross - open_charges, 2),
             'trades': len(closed), 'open': len(open_orders), 'working': working, 'wins': len(wins),
             'sim': sim_ctx, 'win_rate': round(100 * len(wins) / len(closed), 1) if closed else 0}
 

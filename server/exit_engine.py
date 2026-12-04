@@ -47,16 +47,23 @@ def mins_until(now_ist_dt: datetime, cutoff_hhmm: str) -> float:
 
 def velocity_exit(side: str, fill: float, px: float, target: Optional[float], elapsed_min: float,
                   now_ist_dt: datetime, cutoff_hhmm: str, slack: float,
-                  min_elapsed_min: float = 5.0) -> bool:
+                  min_elapsed_min: float = 5.0, rps: float = 0.0, min_r: float = 0.0) -> bool:
     """Book-the-profit-now decision (the APL Apollo velocity rule).
 
     True when the position is IN PROFIT but the far target is unreachable at the realised favourable
     pace before the management cutoff — so take the nearest profit now rather than waiting. Also True
     once past the cutoff while in profit. Never forces an exit at a loss.
+
+    `min_r` gates the whole rule in R-MULTIPLES (gain / risk-per-share `rps`), so the floor auto-scales
+    with the trade's own stop distance, the capital and the risk % — NOT a fixed ₹ amount. Only a gain
+    worth >= min_r R with no runway to the far target is locked in; smaller winners keep working. 0
+    disables the floor (original behaviour).
     """
     fav = favorable(side, fill, px)
     if fav <= 0 or target is None:
         return False
+    if min_r > 0 and rps > 0 and (fav / rps) < min_r:
+        return False  # gain below the R floor — not yet worth locking in; let it keep working
     remaining = (target - px) if side == 'LONG' else (px - target)
     if remaining <= 0:
         return False  # target essentially reached — let the normal target fill handle it

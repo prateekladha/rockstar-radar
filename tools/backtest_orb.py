@@ -98,12 +98,34 @@ def _confluence_target(entry, side, structural, fib, vp, band_pct=0.4):
     return (sum(best) / len(best)) if best else structural
 
 
+def _orb_dyn_target(side, entry, day_bars_upto, prev_ohlc):
+    """ORB analog of the SMC nearest_target: the nearest opposing level IN PROFIT from the evolving pool —
+    intraday day-high/low so far (the piece that actually moves during the trade), prior-day H/L, and Fib
+    pivots. Used by the dynamic-target modes. None if no level sits beyond 0.1% in the trade direction."""
+    levels = []
+    if day_bars_upto:
+        levels += [max(b.high for b in day_bars_upto), min(b.low for b in day_bars_upto)]
+    if prev_ohlc:
+        levels += [prev_ohlc[1], prev_ohlc[2]]
+        fp = _fib(prev_ohlc[1], prev_ohlc[2], prev_ohlc[3])
+        levels += [v for v in fp.values() if v]
+    if side == 'LONG':
+        cands = [L for L in levels if L and L > entry * 1.001]
+        return min(cands) if cands else None
+    cands = [L for L in levels if L and L < entry * 0.999]
+    return max(cands) if cands else None
+
+
 def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
             baseline_len=20, use_exit_engine=False, daily_adx_min=0.0, target_mode='plan',
-            ema_filter=False, structure_exit=False, averaging=False, avg_pullback_frac=0.5) -> list:
+            ema_filter=False, structure_exit=False, averaging=False, avg_pullback_frac=0.5,
+            pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0,
+            dynamic_target='off', midday_skip=False) -> list:
     """Replay each symbol day-by-day through a fresh ORB engine; return a list of trade dicts shaped like
     backtest.run() (symbol, side, day, at, pnl, result_r, reason, qty)."""
     trades = []
+    _MID_START = str(cfg.get('orb_no_entry_start', '12:00') or '12:00')
+    _MID_END = str(cfg.get('orb_no_entry_end', '13:00') or '13:00')
     for sym, candles in history.items():
         if len(candles) < 2:
             continue
@@ -140,28 +162,50 @@ def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
                             tot = pos.qty + q2
                             pos.entry = (pos.entry * pos.qty + A * q2) / tot   # blended avg entry
                             pos.qty = tot                                       # init_stop (R basis) unchanged
+                            pos.risk_amt += abs(A - pos.init_stop) * q2         # leg 2 adds its own risk
                         pos.sig['added'] = True
+                # PYRAMIDING (offensive averaging — grow WINNERS, not reduce losers): once price runs to
+                # +pyramid_at_r, ADD a leg at that level and trail the stop to the blended breakeven, so the
+                # whole position is risk-free afterward. A trend then carries a BIGGER position to target;
+                # a reversal scratches at BE. R basis (risk_amt) stays the original 1R.
+                if pos is not None and pyramid and pos.sig and not pos.sig.get('pyr_done'):
+                    P = pos.sig.get('pyr_level')
+                    if P is not None and ((bar.high >= P) if pos.side == 'LONG' else (bar.low <= P)):
+                        q2 = pos.sig.get('pyr_qty') or 0
+                        if q2 >= 1:
+                            tot = pos.qty + q2
+                            pos.entry = (pos.entry * pos.qty + P * q2) / tot    # blended entry
+                            pos.qty = tot
+                            pos.stop = pos.entry                               # combined breakeven: no loss
+                        pos.sig['pyr_done'] = True
                 if pos is not None and structure_exit:   # exit on an OPPOSING CHoCH/BOS after entry
                     opp = 'BEARISH' if pos.side == 'LONG' else 'BULLISH'
                     hit = next((b for b in day_breaks
                                 if b['bias'] == opp and entry_i < b['index'] <= i), None)
                     if hit is not None:
                         pnl = smcbt._close_pnl(pos, bar.close)
-                        risk = abs(pos.entry - pos.init_stop) * pos.qty
+                        risk = pos.risk_amt
                         trades.append({'symbol': sym, 'side': pos.side, 'day': str(d), 'at': bar.at,
                                        'pnl': pnl, 'result_r': (pnl / risk) if risk else None,
-                                       'reason': 'structure', 'qty': pos.qty, 'score': pos.score,
+                                       'reason': 'structure', 't_entry': pos.opened_at, 'entry': pos.entry, 'qty': pos.qty, 'score': pos.score,
                                        **(pos.sig or {})})
                         pos = None
+                if pos is not None and dynamic_target != 'off':   # ORB evolving-target (mirror of SMC)
+                    nt = _orb_dyn_target(pos.side, pos.entry, day_bars[:i + 1], prev_ohlc)
+                    if nt is not None:
+                        if dynamic_target == 'extend':
+                            pos.target = max(pos.target, nt) if pos.side == 'LONG' else min(pos.target, nt)
+                        elif (pos.side == 'LONG' and nt > pos.entry) or (pos.side == 'SHORT' and nt < pos.entry):
+                            pos.target = nt
                 if pos is not None:                      # manage an open position first
                     res = smcbt._manage(pos, bar, cfg, use_exit_engine)
                     if res is not None:
                         ex, reason = res
                         pnl = smcbt._close_pnl(pos, ex)
-                        risk = abs(pos.entry - pos.init_stop) * pos.qty
+                        risk = pos.risk_amt
                         trades.append({'symbol': sym, 'side': pos.side, 'day': str(d), 'at': bar.at,
                                        'pnl': pnl, 'result_r': (pnl / risk) if risk else None,
-                                       'reason': reason, 'qty': pos.qty, 'score': pos.score, **(pos.sig or {})})
+                                       'reason': reason, 't_entry': pos.opened_at, 'entry': pos.entry, 'qty': pos.qty, 'score': pos.score, **(pos.sig or {})})
                         pos = None
                 # Drive the state machine the way the live feed does: the OR/WATCH/READY/breakout-approach
                 # logic runs on TICKS (update_tick); CONFIRMED/RETEST land on the closed bar. Feed a tick
@@ -170,7 +214,9 @@ def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
                 eng.ingest_closed_bar(sym, bar, observed_at=bar.at + delta, provisional=False)
                 # Enter only on the TRANSITION into RETEST_READY (it's a persistent state — otherwise we'd
                 # re-enter the same setup every bar after it closes).
-                enter_now = (pos is None and bar.at.strftime('%H:%M') < NEW_ENTRY_CUTOFF
+                hhmm = bar.at.strftime('%H:%M')
+                in_midday = midday_skip and _MID_START <= hhmm < _MID_END
+                enter_now = (pos is None and hhmm < NEW_ENTRY_CUTOFF and not in_midday
                              and st.state == 'RETEST_READY' and prev_state != 'RETEST_READY'
                              and st.entry and st.stop and st.target and st.side)
                 if enter_now:
@@ -225,16 +271,20 @@ def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
                         else:
                             qty = int(max_risk / risk) if risk else 0
                             if qty >= 1:
+                                if pyramid:   # plan the add level (+pyramid_at_r) + add size now
+                                    P = e + pyramid_at_r * risk if side == 'LONG' else e - pyramid_at_r * risk
+                                    factors.update({'pyr_level': P, 'pyr_done': False,
+                                                    'pyr_qty': int(qty * pyramid_add_frac)})
                                 pos = smcbt.Pos(side, e, s, t, qty, bar.at, st.score or 0, 0, factors)
                                 entry_i = i
                 prev_state = st.state
             if pos is not None:                          # square off at EOD
                 last = day_bars[-1]
                 pnl = smcbt._close_pnl(pos, last.close)
-                risk = abs(pos.entry - pos.init_stop) * pos.qty
+                risk = pos.risk_amt
                 trades.append({'symbol': sym, 'side': pos.side, 'day': str(d), 'at': last.at,
                                'pnl': pnl, 'result_r': (pnl / risk) if risk else None,
-                               'reason': 'square_off', 'qty': pos.qty, 'score': pos.score, **(pos.sig or {})})
+                               'reason': 'square_off', 't_entry': pos.opened_at, 'entry': pos.entry, 'qty': pos.qty, 'score': pos.score, **(pos.sig or {})})
     return trades
 
 

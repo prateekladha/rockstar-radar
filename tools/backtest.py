@@ -25,8 +25,42 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from radar.models import Candle, Tick, Instrument            # noqa: E402
 from radar.smc_engine import SMCEngine                        # noqa: E402
-from radar import confluence, indicators, volume_profile, rvol_cum  # noqa: E402
+from radar import confluence, indicators, volume_profile, rvol_cum, smc_luxalgo  # noqa: E402
 from server import exit_engine                                # noqa: E402
+
+
+def _ema(vals, period):
+    """Simple EMA of the last values; None if too few. Used by the SMC EMA 5/20 trend filter."""
+    if len(vals) < period:
+        return None
+    k = 2.0 / (period + 1)
+    e = vals[0]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def _daily_ohlc_map(candles):
+    """[(date, open, high, low, close)] per session, chronological — for daily-timeframe ADX regime."""
+    by = {}
+    order = []
+    for c in candles:
+        d = c.at.date()
+        if d not in by:
+            by[d] = [c.open, c.high, c.low, c.close]
+            order.append(d)
+        else:
+            o = by[d]
+            o[1] = max(o[1], c.high); o[2] = min(o[2], c.low); o[3] = c.close
+    return [(d, *by[d]) for d in order]
+
+
+def _daily_adx(daily, day, period=14):
+    """Daily ADX from sessions STRICTLY BEFORE `day` (known at the open) — the textbook regime read."""
+    prior = [r for r in daily if r[0] < day]
+    if len(prior) < 2 * period + 1:
+        return None
+    return indicators.adx([r[2] for r in prior], [r[3] for r in prior], [r[4] for r in prior], period)
 
 WARMUP = 101
 MIN_RR = 2.0
@@ -160,7 +194,8 @@ def _manage(p: Pos, bar: Candle, cfg: dict, use_exit_engine: bool):
         elapsed_min = (bar.at - p.opened_at).total_seconds() / 60.0
         if bool(cfg.get('exit_velocity_governor', False)) and exit_engine.velocity_exit(
                 p.side, p.entry, bar.close, p.target, elapsed_min, bar.at,
-                str(cfg.get('exit_mgmt_cutoff', '15:00')), float(cfg.get('exit_velocity_slack', 1.5) or 1.5)):
+                str(cfg.get('exit_mgmt_cutoff', '15:00')), float(cfg.get('exit_velocity_slack', 1.5) or 1.5),
+                rps=abs(p.entry - p.init_stop), min_r=float(cfg.get('velocity_min_r', 0) or 0)):
             return bar.close, 'velocity'
     if p.side == 'LONG':
         if adv_px <= p.stop:
@@ -217,22 +252,53 @@ def _daily_atr_pct(candles, lookback=14):
 
 def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw', conf_min=0,
         target_mode='plan', min_rr=MIN_RR, stop_mode='plan', tight_mult=0.5, regime=False, reg_thr=0.005,
-        adx_min=0.0, adx_period=14, averaging=False, avg_frac=0.5) -> list:
+        adx_min=0.0, adx_period=14, averaging=False, avg_frac=0.5, dynamic_target='off',
+        ema_filter=False, daily_adx_min=0.0, midday_skip=False, structure_exit=False,
+        pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0) -> list:
     trades = []
     max_tps = int(cfg.get('max_trades_per_symbol', 4) or 4)
+    mid_start = str(cfg.get('orb_no_entry_start', '12:00') or '12:00')
+    mid_end = str(cfg.get('orb_no_entry_end', '13:00') or '13:00')
     for sym, candles in history.items():
         days, slots, by_day_vol = _day_slots(candles)
         eng = SMCEngine([Instrument(symbol=sym, daily_atr_pct=_daily_atr_pct(candles))], cfg)
         eng.load_historical_candles(sym, candles[:WARMUP])
         state = eng.states[sym]
-        pos, trades_today = None, defaultdict(int)
+        daily = _daily_ohlc_map(candles) if daily_adx_min > 0 else []
+        # Opposing-structure exit: absolute-index CHoCH/BOS breaks over the series (checked after entry).
+        breaks = list(smc_luxalgo.structure_breaks(candles, 5)) if structure_exit else []
+        pos, trades_today, entry_i = None, defaultdict(int), None
         for i in range(WARMUP, len(candles)):
             bar = candles[i]
             day = days[i]
             if pos is not None:
+                # Structure-exit: close on an OPPOSING CHoCH/BOS after entry (textbook for SMC — the smart-
+                # money read has flipped against us). Checked first, exits at this bar's close.
+                if structure_exit and entry_i is not None:
+                    opp_bias = 'BEARISH' if pos.side == 'LONG' else 'BULLISH'
+                    hit = next((b for b in breaks if b['bias'] == opp_bias and entry_i < b['index'] <= i), None)
+                    if hit is not None:
+                        _pnl = _close_pnl(pos, bar.close)
+                        trades.append({'symbol': sym, 'side': pos.side, 'day': day, 'at': bar.at,
+                                       'pnl': _pnl, 'result_r': (_pnl / pos.risk_amt) if pos.risk_amt else None,
+                                       'reason': 'structure', 'score': pos.score, 'conf': pos.conf,
+                                       'sig': pos.sig, 'qty': pos.qty, 't_entry': pos.opened_at, 'entry': pos.entry})
+                        pos = None
+                # Pyramiding (offensive): add to a WINNER at +pyramid_at_r and trail to the blended breakeven
+                # (risk-free add — a trend carries a bigger position, a reversal scratches at BE).
+                if pos is not None and pyramid and pos.sig and not pos.sig.get('pyr_done'):
+                    P = pos.sig.get('pyr_level')
+                    if P is not None and ((bar.high >= P) if pos.side == 'LONG' else (bar.low <= P)):
+                        q2 = pos.sig.get('pyr_qty') or 0
+                        if q2 >= 1:
+                            tot = pos.qty + q2
+                            pos.entry = (pos.entry * pos.qty + P * q2) / tot
+                            pos.qty = tot
+                            pos.stop = pos.entry   # combined breakeven
+                        pos.sig['pyr_done'] = True
                 # Averaging: fill the pending 2nd leg if price traded to its limit (checked BEFORE the
                 # stop/target on this bar — on a bar that sweeps to the limit then the stop, both fill).
-                if pos.pend_px is not None and (
+                if pos is not None and pos.pend_px is not None and (
                         (pos.side == 'LONG' and bar.low <= pos.pend_px)
                         or (pos.side == 'SHORT' and bar.high >= pos.pend_px)):
                     tot = pos.qty + pos.pend_qty
@@ -240,7 +306,18 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                     pos.risk_amt += abs(pos.pend_px - pos.init_stop) * pos.pend_qty
                     pos.qty = tot
                     pos.pend_px, pos.pend_qty = None, 0
-                res = _manage(pos, bar, cfg, use_exit_engine)
+                # Dynamic target: indicators evolve intraday (VP VAH/VAL/POC, swings, day extremes), so the
+                # nearest opposing confluence level moves. 'extend' only ever pushes the target FARTHER (ride
+                # a strengthening move, never cut it short); 'symmetric' tracks the current nearest level in
+                # profit either way (can pull the exit IN). Recomputed each bar from levels known up to i.
+                if pos is not None and dynamic_target != 'off':
+                    nt = nearest_target(pos.side, pos.entry, state, candles, i - slots[i], i)
+                    if nt is not None:
+                        if dynamic_target == 'extend':
+                            pos.target = max(pos.target, nt) if pos.side == 'LONG' else min(pos.target, nt)
+                        elif (pos.side == 'LONG' and nt > pos.entry) or (pos.side == 'SHORT' and nt < pos.entry):
+                            pos.target = nt   # symmetric
+                res = _manage(pos, bar, cfg, use_exit_engine) if pos is not None else None
                 if res is not None:
                     ex, reason = res
                     _pnl = _close_pnl(pos, ex)
@@ -248,7 +325,7 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                     trades.append({'symbol': sym, 'side': pos.side, 'day': day, 'at': bar.at,
                                    'pnl': _pnl, 'result_r': (_pnl / _risk) if _risk else None,
                                    'reason': reason, 'score': pos.score, 'conf': pos.conf,
-                                   'sig': pos.sig, 'qty': pos.qty})
+                                   'sig': pos.sig, 'qty': pos.qty, 't_entry': pos.opened_at, 'entry': pos.entry})
                     pos = None
             eng.process_candle(sym, bar)
             eng.process_tick(sym, Tick(symbol=sym, price=bar.close, time=bar.at))
@@ -262,10 +339,21 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                                             [c.close for c in candles[lo:i + 1]], adx_period)
                         if ax is None or ax['adx'] < adx_min:
                             continue
+                    if midday_skip and mid_start <= bar.at.strftime('%H:%M') < mid_end:
+                        continue                              # time-of-day dead-zone skip
+                    if daily_adx_min > 0:                     # daily-timeframe trend regime (known at open)
+                        dax = _daily_adx(daily, bar.at.date(), adx_period)
+                        if dax is None or dax['adx'] < daily_adx_min:
+                            continue
                     pl = opp.trade
                     side, e, s, t, rr = (pl.get('side'), pl.get('entry'), pl.get('stop'),
                                          pl.get('target'), pl.get('rr'))
                     if side in ('LONG', 'SHORT') and e and s and t:
+                        if ema_filter:                        # trade only WITH the EMA 5/20 trend
+                            cl = [c.close for c in candles[i - slots[i]:i + 1]]
+                            e5, e20 = _ema(cl, 5), _ema(cl, 20)
+                            if e5 is None or e20 is None or ((e5 <= e20) if side == 'LONG' else (e5 >= e20)):
+                                continue
                         if regime:   # trade only WITH a strong intraday move (trend, not chop)
                             d_open = candles[i - slots[i]].open
                             dret = (bar.close - d_open) / d_open if d_open else 0
@@ -310,16 +398,22 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                                           pend_px=(A if q2 >= 1 else None), pend_qty=(q2 if q2 >= 1 else 0),
                                           risk_amt=rps * q1)
                                 trades_today[day] += 1
+                                entry_i = i
                         else:
                             qty = int(floor(max_risk / rps)) if rps else 0
                             if qty >= 1:
+                                if pyramid:   # plan the +pyramid_at_r add level + add size now
+                                    P = e + pyramid_at_r * rps if side == 'LONG' else e - pyramid_at_r * rps
+                                    sig = {**sig, 'pyr_level': P, 'pyr_done': False,
+                                           'pyr_qty': int(qty * pyramid_add_frac)}
                                 pos = Pos(side, e, s, t, qty, bar.at, opp.score, conf, sig)
                                 trades_today[day] += 1
+                                entry_i = i
         if pos is not None:
             last = candles[-1]
             trades.append({'symbol': sym, 'side': pos.side, 'day': last.at.date().isoformat(),
                            'at': last.at, 'pnl': _close_pnl(pos, last.close), 'reason': 'eod',
-                           'score': pos.score, 'conf': pos.conf, 'sig': pos.sig, 'qty': pos.qty})
+                           'score': pos.score, 'conf': pos.conf, 'sig': pos.sig, 'qty': pos.qty, 't_entry': pos.opened_at, 'entry': pos.entry})
     return trades
 
 

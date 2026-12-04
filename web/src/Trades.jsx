@@ -4,8 +4,11 @@ import { Pager } from './Watchlist.jsx'
 import { Select, SearchInput, label, useNewRowHighlight } from './ui.jsx'
 import { useViewMode } from './viewmode.js'
 import { useStream } from './stream.js'
+import Chart from './Chart.jsx'
 
 const money = (x) => (x == null ? '—' : (x < 0 ? '-₹' : '₹') + Math.abs(Math.round(x)).toLocaleString('en-IN'))
+// Price-vs-your-levels view for a working/open order: entry (or fill), stop, target.
+const orderLevels = (o) => ({ entry: o.fill_price != null ? o.fill_price : o.entry, stop: o.stop, target: o.target })
 
 export default function Trades() {
   const [pnl, setPnl] = useState(null)
@@ -16,6 +19,7 @@ export default function Trades() {
   const [sort, setSort] = useState('time')   // server-side: time (newest) | pnl | rr
   const [page, setPage] = useState(1)
   const [place, setPlace] = useState(false)
+  const [chartFor, setChartFor] = useState(null)
   const prevPosIds = useRef(new Set())   // open-position ids seen last poll — to detect a close
   const loadOrdersRef = useRef()         // always the latest loadOrders (current filters/page)
 
@@ -58,6 +62,16 @@ export default function Trades() {
 
   // Close CTA: exit the position at CMP (the backend uses the live price when no exit_price is sent).
   const close = async (id) => { await api(`/api/orders/${id}/close`, { method: 'POST', body: {} }); refreshLive(); loadOrders() }
+  const [closingAll, setClosingAll] = useState(false)
+  const closeAll = async () => {
+    if (!positions.length || closingAll) return
+    if (!window.confirm(`Close all ${positions.length} open position(s) at market now? This cannot be undone.`)) return
+    setClosingAll(true)
+    for (const p of positions) {
+      try { await api(`/api/orders/${p.id}/close`, { method: 'POST', body: {} }) } catch (e) { console.error('close', p.id, e) }
+    }
+    setClosingAll(false); refreshLive(); loadOrders()
+  }
   const onTargetSaved = () => { refreshLive(); loadOrders() }
   const cancel = async (id) => { await api(`/api/orders/${id}/cancel`, { method: 'POST' }); refreshLive(); loadOrders() }
   const afterPlace = () => { setPlace(false); refreshLive(); loadOrders() }
@@ -66,9 +80,10 @@ export default function Trades() {
 
   return (
     <div>
-      <div className="kpis k4">
+      <div className="kpis k5">
         <div className="kpi"><div className="label">Realised P&L</div><div className="val" style={{ color: pnl.realised >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.realised)}</div><div className="sub">booked · ended sessions</div></div>
-        <div className="kpi live"><div className="label">Running P&L <span className="livedot" /></div><div className="val" style={{ color: pnl.running_pnl >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl)}</div><div className="sub">{pnl.sim ? 'practice' : 'this session'} · {pnl.open} open · live</div></div>
+        <div className="kpi live"><div className="label">Gross P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_gross ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_gross ?? pnl.running_pnl)}</div><div className="sub">{pnl.sim ? 'practice' : 'this session'} · before charges</div></div>
+        <div className="kpi live"><div className="label">Net P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_net ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_net ?? pnl.running_pnl)}</div><div className="sub">{pnl.open} open · after charges</div></div>
         <div className="kpi accent"><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub">{pnl.wins} winners</div></div>
         <div className="kpi"><div className="label">Working</div><div className="val">{pnl.working}</div><div className="sub">orders not yet filled</div></div>
       </div>
@@ -86,11 +101,15 @@ export default function Trades() {
                   <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
                     <td><SourceTag src={o.source} /></td>
                     <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
-                    <td className="num">{o.qty}</td><td className="num">{fmt(o.entry)}</td>
+                    <EditLevelCell o={o} field="qty" onSaved={onTargetSaved} />
+                    <EditLevelCell o={o} field="entry" onSaved={onTargetSaved} />
                     <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
-                    <td className="num">{fmt(o.stop)}</td><td className="num">{fmt(o.target)}</td>
+                    <EditLevelCell o={o} field="stop" onSaved={onTargetSaved} />
+                    <EditLevelCell o={o} field="target" onSaved={onTargetSaved} />
                     <td><span className="chip WATCH">{o.mode === 'live' ? 'Live · working' : 'Paper · working'}</span></td>
-                    <td className="num"><button className="btn" onClick={() => cancel(o.id)}>Cancel</button></td></tr>
+                    <td className="num"><div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                      <button className="btn" onClick={() => setChartFor(o)}>Chart</button>
+                      <button className="btn" onClick={() => cancel(o.id)}>Cancel</button></div></td></tr>
                 ))}
               </tbody>
             </table>
@@ -101,6 +120,8 @@ export default function Trades() {
       <div className="panel" style={{ marginBottom: 16 }}>
         <div className="panel-h"><h2>Open positions</h2>
           <span className="hint">Filled · P&L updates live</span><span className="spring" />
+          {positions.length > 0 && <button className="btn danger" onClick={closeAll} disabled={closingAll}
+            style={{ marginRight: 8 }}>{closingAll ? 'Closing…' : `Close all (${positions.length})`}</button>}
           <button className="btn primary" onClick={() => setPlace(true)}>+ New order</button></div>
         <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
           <table>
@@ -115,7 +136,9 @@ export default function Trades() {
                   <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
                   <EditLevelCell o={o} field="stop" onSaved={onTargetSaved} /><EditLevelCell o={o} field="target" onSaved={onTargetSaved} />
                   <td className={'num ' + (o.unrealized != null ? (o.unrealized >= 0 ? 'up' : 'down') : '')}>{o.unrealized != null ? money(o.unrealized) : '—'}</td>
-                  <td className="num"><button className="btn danger" onClick={() => close(o.id)}>Close</button></td></tr>
+                  <td className="num"><div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                    <button className="btn" onClick={() => setChartFor(o)}>Chart</button>
+                    <button className="btn danger" onClick={() => close(o.id)}>Close</button></div></td></tr>
               )) : <tr><td colSpan="10"><div className="empty">No open positions. Place an order or act on a radar signal.</div></td></tr>}
             </tbody>
           </table>
@@ -140,7 +163,7 @@ export default function Trades() {
         </div>
         <div className="tbl-wrap">
           <table>
-            <thead><tr><th>Placed</th><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th>
+            <thead><tr><th>Placed</th><th>Exit</th><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th>
               <th className="num">Entry → Exit</th><th className="num" title="Stop-loss as originally set">Stop</th>
               <th className="num">Target</th><th>Status</th>
               <th className="num" title="Realised P&L before trading costs">Gross</th>
@@ -150,6 +173,7 @@ export default function Trades() {
             <tbody>
               {orders.items.map(o => (
                 <tr key={o.id} className={hotOrders.has(o.id) ? 'row-new' : undefined}><td className="dim">{fmtDateTime(o.created_at)}</td>
+                  <td className="dim">{o.closed_at ? fmtDateTime(o.closed_at) : '—'}</td>
                   <td className="sym-cell">{bare(o.symbol)}</td>
                   <td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
@@ -170,6 +194,7 @@ export default function Trades() {
       </div>
 
       {place && <PlaceOrder onClose={() => setPlace(false)} onDone={afterPlace} />}
+      {chartFor && <Chart symbol={chartFor.symbol} levels={orderLevels(chartFor)} onClose={() => setChartFor(null)} />}
     </div>
   )
 }
@@ -177,19 +202,22 @@ export default function Trades() {
 // Editable level cell on an open position — a dedicated CTA to CHANGE the stop or the target (separate
 // from Close, which exits at CMP). Saving POSTs the new value; the auto-exit then uses it.
 function EditLevelCell({ o, field, onSaved }) {
+  const isQty = field === 'qty'
   const [editing, setEditing] = useState(false)
   const [val, setVal] = useState(o[field] != null ? String(o[field]) : '')
   const [err, setErr] = useState('')
+  const show = (v) => (v == null ? '—' : (isQty ? v : fmt(v)))
   const save = async () => {
     try {
-      await api(`/api/orders/${o.id}/${field}`, { method: 'POST', body: { [field]: Number(val) } })
+      await api(`/api/orders/${o.id}/${field}`, { method: 'POST',
+        body: { [field]: isQty ? Math.round(Number(val)) : Number(val) } })
       setErr(''); setEditing(false); onSaved && onSaved()
     } catch (e) { setErr(e.message || 'Error') }
   }
   if (!editing) {
     return (
       <td className="num">
-        <span>{o[field] != null ? fmt(o[field]) : '—'}</span>{' '}
+        <span>{show(o[field])}</span>{' '}
         <button className="btn" title={'Change ' + field} style={{ padding: '2px 6px', fontSize: 11 }}
           onClick={() => { setVal(o[field] != null ? String(o[field]) : ''); setEditing(true) }}>✎</button>
       </td>
@@ -198,7 +226,7 @@ function EditLevelCell({ o, field, onSaved }) {
   return (
     <td className="num">
       <div style={{ display: 'flex', gap: 4, alignItems: 'center', justifyContent: 'flex-end' }}>
-        <input value={val} autoFocus onChange={e => setVal(e.target.value.replace(/[^\d.]/g, ''))}
+        <input value={val} autoFocus onChange={e => setVal(e.target.value.replace(isQty ? /[^\d]/g : /[^\d.]/g, ''))}
           style={{ width: 62, textAlign: 'right', padding: '3px 5px' }} />
         <button className="btn primary" style={{ padding: '3px 7px' }} onClick={save}>✓</button>
         <button className="btn" style={{ padding: '3px 7px' }}

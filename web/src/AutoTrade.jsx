@@ -30,9 +30,9 @@ const STRATEGY_KEYS = [
 const STRATEGY_SET = new Set(STRATEGY_KEYS)
 // Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
 const TIME_KEYS = ['open_range_start', 'watch_start', 'new_signals_stop', 'square_off_time', 'new_trade_cutoff']
-const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging']
+const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging', 'orb_capital_reserve', 'retest_reversal_invalidate', 'smc_dynamic_target']
 // Secondary knobs kept out of the grid (still saved with their value; tune via config/API if needed).
-const HIDDEN_KEYS = ['orb_avg_pullback_frac', 'smc_avg_pullback_frac']
+const HIDDEN_KEYS = ['orb_avg_pullback_frac', 'smc_avg_pullback_frac', 'orb_reserve_frac', 'orb_reserve_until']
 const okTime = (t) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(t))
 const human = (k) => k.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/Pct/g, '%').replace(/Inr/g, '₹').replace(/Cr/g, '(cr)').replace(/Atr/g, 'ATR').replace(/Rvol/g, 'RVOL').replace(/Or /g, 'OR ')
 
@@ -124,6 +124,15 @@ function StrategyRisk() {
                       pivots, extreme-bar order blocks with volatility parsing, momentum-filtered
                       FVGs, 50% zone split). Off: the older simplified approximations. Takes effect
                       when the scanner next starts.
+                    </p>
+                  )}
+                  {k === 'orb_capital_reserve' && (
+                    <p className="note" style={{ marginTop: 8 }}>
+                      On (default): hold back a share of capital for <b>ORB</b> early in the session so
+                      SMC entries (tradeable from pre-open) don't use up the budget before the ORB
+                      retests fire (~09:30+). The reserve starts at half the capital at the open and
+                      <b>decays to zero by 11:00</b>, and is released whenever there's no pending ORB
+                      setup — so capital is never left idle on a quiet ORB morning.
                     </p>
                   )}
                 </div>
