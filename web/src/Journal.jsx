@@ -35,6 +35,9 @@ export default function Journal() {
     { resetKey: `${day}|${view}|${sort}|${f.q}|${f.side}` })
 
   if (!data) return <div className="empty">Loading…</div>
+  // A stream hiccup can push a payload without the list envelope (e.g. a transient {error}); render the
+  // loading state rather than crash on data.items.length. The REST fallback refills on the next tick.
+  if (!Array.isArray(data.items)) return <div className="empty">Loading…</div>
 
   const pages = data.pages || Math.max(1, Math.ceil(data.total / data.page_size))
   const dayOpts = (data.days && data.days.length ? data.days : [data.day]).map(d => ({ value: d, label: fmtDay(d) }))

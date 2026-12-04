@@ -38,6 +38,20 @@ class StreamSnapshotTest(unittest.TestCase):
         ts.assert_called_once()
         self.assertEqual(r, {'pnl': {}})
 
+    def test_journal_channel_passes_int_paging(self):
+        # Regression: the journal endpoint declares page/page_size as Query(...) objects; called directly
+        # here (not via FastAPI) every such param MUST be passed as a real int, or the default stays a
+        # Query object and paginate() throws -> the stream pushes {error} -> the FE crashes on .items.
+        with mock.patch.object(stream, 'SessionLocal') as SL, \
+                mock.patch('server.routers.insights.journal', return_value={'items': []}) as jn:
+            db = SL.return_value
+            db.get.return_value = object()
+            r = stream._snapshot('journal', 7, {'page': '2'})
+        kw = jn.call_args.kwargs
+        self.assertIsInstance(kw['page'], int)
+        self.assertIsInstance(kw['page_size'], int)
+        self.assertEqual(r, {'items': []})
+
 
 if __name__ == '__main__':
     unittest.main()
