@@ -450,6 +450,92 @@ def _smc_dyn_target(opp: dict, side: str, ref: float):
     return max(cands) if cands else None
 
 
+def _ist_date(dt):
+    """IST calendar date of a (naive-UTC) timestamp, or None."""
+    return dt.replace(tzinfo=_tz.utc).astimezone(IST).date() if dt else None
+
+
+def _account_decision(*, halted, day_pnl, capital, loss_pct, open_count, max_concurrent,
+                      opened_today, max_trades, recent_pnls, pause_after):
+    """PURE account-level safety decision (unit-tested without a DB). Returns (block, reason, flatten).
+    Every limit is OFF at 0/False. flatten=True ONLY on a daily-loss breach (auto-protect); the others just
+    stop NEW entries. First breach wins."""
+    if halted:
+        return True, 'trading halted (manual kill switch)', False
+    if loss_pct > 0 and capital > 0 and day_pnl <= -(loss_pct / 100.0) * capital:
+        return True, f'daily loss limit hit ({loss_pct:g}% of capital)', True
+    if max_concurrent > 0 and open_count >= max_concurrent:
+        return True, f'max concurrent positions ({max_concurrent})', False
+    if max_trades > 0 and opened_today >= max_trades:
+        return True, f'max trades/day ({max_trades})', False
+    if pause_after > 0 and len(recent_pnls) >= pause_after and all(p <= 0 for p in recent_pnls[-pause_after:]):
+        return True, f'{pause_after} consecutive losers — paused', False
+    return False, '', False
+
+
+def _day_pnl(db: Session, user: User, pm: dict) -> float:
+    """Today's net P&L (realised closed-today + open mark-to-market) for the kill-switch. Paper+live."""
+    from radar.utils import now_ist
+    today = now_ist().date()
+    total = 0.0
+    for o in db.query(Order).filter(Order.user_id == user.id,
+                                    Order.status.in_(('closed', 'open'))).all():
+        if o.status == 'closed':
+            if _ist_date(o.closed_at) == today:
+                total += (o.pnl or 0.0)
+        else:
+            px = pm.get(watchpins.bare(o.symbol))
+            ref = o.fill_price if o.fill_price is not None else o.entry
+            if px and ref:
+                total += (px - ref) * (o.qty or 0) * (1 if o.side == 'LONG' else -1)
+    return total
+
+
+def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: float, pm: dict):
+    """Gather account state from the DB and apply `_account_decision`. Returns (block, reason, flatten)."""
+    from radar.utils import now_ist
+
+    def g(k, d=0):
+        return sdata.get(k, cfg.get(k, d))
+    today = now_ist().date()
+    auto_src = ('auto', 'auto_smc')
+    open_orders = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(auto_src),
+                                         Order.status == 'open').all()
+    opened_today = sum(1 for o in db.query(Order).filter(Order.user_id == user.id,
+                       Order.source.in_(auto_src)).all() if _ist_date(o.created_at) == today)
+    closed_today = sorted((o for o in db.query(Order).filter(Order.user_id == user.id,
+                           Order.source.in_(auto_src), Order.status == 'closed').all()
+                           if _ist_date(o.closed_at) == today and o.pnl is not None),
+                          key=lambda o: o.closed_at)
+    loss_pct = float(g('daily_max_loss_pct', 0) or 0)
+    return _account_decision(
+        halted=bool(g('trading_halted', False)),
+        day_pnl=_day_pnl(db, user, pm) if loss_pct > 0 else 0.0,
+        capital=capital or 0.0, loss_pct=loss_pct,
+        open_count=len(open_orders), max_concurrent=int(g('max_concurrent_positions', 0) or 0),
+        opened_today=opened_today, max_trades=int(g('max_trades_per_day', 0) or 0),
+        recent_pnls=[o.pnl or 0.0 for o in closed_today], pause_after=int(g('consecutive_loss_pause', 0) or 0))
+
+
+def _flatten_user_auto(db: Session, user: User, pm: dict, cfg: dict, reason: str) -> int:
+    """Kill-switch flatten: market-close all open auto PAPER positions for a user + cancel their pending.
+    (Live positions flatten via square_off_live — a Phase-0 piece, not wired here.)"""
+    slip = cfg.get('paper_slippage_bps', 0)
+    n = 0
+    for o in db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
+                                    Order.status.in_(('open', 'pending')), Order.mode == 'paper').all():
+        if o.status == 'pending':
+            o.status, o.closed_at = 'cancelled', datetime.utcnow()
+            o.note = f'Kill-switch: {reason}'
+        else:
+            px = pm.get(watchpins.bare(o.symbol)) or o.target or o.fill_price or o.entry
+            px = _apply_slippage(px, o.side, slip, 'exit')
+            px, _ = _exit_capped_at_stop(o, px)
+            mark_closed(o, px, note=f'Kill-switch flatten: {reason}', reason='killswitch')
+        n += 1
+    return n
+
+
 def _auto_trade(db: Session) -> int:
     """Per-user auto PAPER trading (admin-enabled). For each user with it on, drive trades off their
     live feed with no delay:
@@ -528,6 +614,13 @@ def _auto_trade(db: Session) -> int:
                 if (so.result_r is not None and so.result_r <= -0.9
                         and so.closed_at and so.closed_at.date() == now_ist().date()):
                     stopped_today.add(watchpins.bare(so.symbol))
+        # Account-level safety net (kill-switch + portfolio caps). On a daily-loss breach, flatten first;
+        # then block all NEW entries for this user. All knobs default off.
+        blocked, block_reason, flatten = _account_gate(db, u, sdata, cfg, capital, price_map)
+        if flatten and not u.sim_enabled:
+            changed += _flatten_user_auto(db, u, price_map, cfg, block_reason)
+        if blocked:
+            continue
         for r in rows:
             state = r.get('state')
             if trigger == 'CONFIRMED':
@@ -740,6 +833,14 @@ def _auto_trade_smc(db: Session) -> int:
                 sdata, cfg, capital, now_ist().strftime('%H:%M'), orb_demand))
         else:
             smc_capital = capital
+        # Account-level safety net (same gate as ORB). Flatten on a daily-loss breach, then block new SMC
+        # entries for this user. Idempotent with the ORB pass (flatten covers both sources).
+        _pm = _price_map(db, u)
+        _blk, _reason, _flat = _account_gate(db, u, sdata, cfg, capital, _pm)
+        if _flat and not u.sim_enabled:
+            changed += _flatten_user_auto(db, u, _pm, cfg, _reason)
+        if _blk:
+            continue
         le_on = bool(cfg.get('use_level_engine', False))
         for o in opps:
             try:

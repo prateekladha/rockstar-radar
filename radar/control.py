@@ -86,6 +86,14 @@ EDITABLE_CONFIG = {
     'orb_reserve_until': ('time', None, None),
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0, 10),   # hard ceiling: keep conservative (0.5-1%)
+    # Account-level safety net (all OFF at 0/false). trading_halted = manual kill switch (block new auto
+    # entries). daily_max_loss_pct = halt+FLATTEN when the day's net P&L crosses -X% of capital.
+    # max_concurrent_positions / max_trades_per_day / consecutive_loss_pause = portfolio caps.
+    'trading_halted': ('bool', None, None),
+    'daily_max_loss_pct': ('num', 0, 100),
+    'max_concurrent_positions': ('int', 0, 100),
+    'max_trades_per_day': ('int', 0, 1000),
+    'consecutive_loss_pause': ('int', 0, 50),
     # auto_trade_trigger (RETEST_READY vs CONFIRMED) was removed from the editable settings 2026-12-02:
     # we only enter on RETEST_READY, and under the Level Engine entries fire on confluence. The engine
     # still defaults to RETEST_READY from config.json; it is just no longer a user-facing toggle.
