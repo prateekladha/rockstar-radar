@@ -1,8 +1,9 @@
 """Account-level safety net — the pure kill-switch / portfolio-cap decision (order_engine._account_decision).
 Every limit is OFF at 0/False; flatten fires ONLY on a daily-loss breach."""
 import unittest
+from datetime import date, datetime
 
-from server.order_engine import _account_decision
+from server.order_engine import _account_decision, _ist_date
 
 
 def D(**kw):
@@ -48,6 +49,19 @@ class AccountGateTest(unittest.TestCase):
         blk, reason, flat = D(loss_pct=2, capital=100000, day_pnl=-5000, max_concurrent=1, open_count=5)
         self.assertTrue(flat)
         self.assertIn('loss', reason.lower())
+
+
+class IstDateTest(unittest.TestCase):
+    """Regression: _ist_date used `_tz`/`IST` without importing them in its own scope, so it raised
+    NameError every order-engine tick -> no paper position got its stop/target evaluated and nothing
+    auto-closed (e.g. a SHORT at target stayed open). _day_pnl/_account_gate call it every tick."""
+
+    def test_converts_naive_utc_to_ist_date_no_nameerror(self):
+        # 03:45 UTC on 2026-12-07 == 09:15 IST same day.
+        self.assertEqual(_ist_date(datetime(2026, 12, 7, 3, 45)), date(2026, 12, 7))
+        # 20:00 UTC on 2026-12-06 == 01:30 IST on 2026-12-07 (date rolls forward).
+        self.assertEqual(_ist_date(datetime(2026, 12, 6, 20, 0)), date(2026, 12, 7))
+        self.assertIsNone(_ist_date(None))
 
 
 if __name__ == '__main__':

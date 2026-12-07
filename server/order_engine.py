@@ -452,6 +452,8 @@ def _smc_dyn_target(opp: dict, side: str, ref: float):
 
 def _ist_date(dt):
     """IST calendar date of a (naive-UTC) timestamp, or None."""
+    from datetime import timezone as _tz
+    from radar.utils import IST
     return dt.replace(tzinfo=_tz.utc).astimezone(IST).date() if dt else None
 
 
