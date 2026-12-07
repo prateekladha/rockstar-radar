@@ -98,10 +98,13 @@ stateSnapshot:
 # Durable off-node tick archive: roll the daily tick log (on the PVC) up to OCI Object Storage (gzipped,
 # ~50-90MB/day — fits OCI Always-Free) via a bucket-scoped Pre-Authenticated Request URL (plain HTTPS via
 # `requests` — no oci SDK, which conflicts with fyers-apiv3's aiohttp pin). The PAR URL is
-# `terraform output ticks_par_url`, stored in rockstar-secrets as `tickstore-par-url` (an OPTIONAL
-# secret). Default ON but SAFE: it no-ops until that secret exists, so it auto-activates after
-# `terraform apply` + the secret, with no pod break beforehand. Lets backtests read ticks off-node and
-# survives PVC/node/AZ loss.
+# `terraform output ticks_par_url`, synced to rockstar-secrets as `tickstore-par-url` by External
+# Secrets. The OCI Vault secret `rockstar-radar-tickstore-par-url` was created by `terraform apply`
+# (2026-12-07), so ESO can now resolve the key — safe to enable. Prerequisite (DON'T set true before it):
+# that Vault secret must exist, else ESO fails the sync of the WHOLE rockstar-secrets (same rule as
+# supportBot). Activation: web deploy applies the ESO mapping; the scanner picks up the PAR on its next
+# ROLL (it's pinned, so a web-only deploy won't). Then it archives gzipped ticks (fits OCI Always-Free),
+# survives PVC/node/AZ loss, and lets backtests read ticks off-node.
 tickRollup:
   enabled: true
   everyMinutes: 30

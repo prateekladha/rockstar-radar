@@ -399,6 +399,21 @@ def _in_no_entry_window(sdata: dict, cfg: dict, *, sim: bool) -> bool:
     return start <= now_ist().strftime('%H:%M') < end
 
 
+def _before_session_open(sdata: dict, cfg: dict, *, sim: bool) -> bool:
+    """True when now (IST) is BEFORE the regular-session open (`open_range_start`, default 09:15). NSE
+    runs a pre-open auction 09:00-09:15 with NO continuous trading, so any tick/LTP in that window is an
+    indicative auction print, not a tradeable price. Gate ENTRIES on this so auto-trades never open on
+    pre-open ticks. ORB is already immune (it waits for the opening range to form), but SMC's
+    current-price OB-tap/sweep trigger has no opening-range floor of its own, so without this gate it
+    fires on pre-open ticks (observed: SMC entries at 09:01-09:05 IST). Not applied in sim (accelerated
+    wall clock). Exits/square-off are unaffected — this gates new entries only."""
+    if sim:
+        return False
+    from radar.utils import now_ist
+    open_hhmm = str(cfg.get('open_range_start', '09:15') or '09:15')
+    return now_ist().strftime('%H:%M') < open_hhmm
+
+
 def _hhmm_min(s, default: int) -> int:
     """'HH:MM' -> minutes since midnight; `default` on any parse failure."""
     try:
@@ -628,6 +643,7 @@ def _auto_trade(db: Session) -> int:
                         .filter_by(user_id=u.id, source='auto', status='pending').all()}
         sdata = (u.settings.data if u.settings else {}) or {}
         entries_off = (_entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled))
+                       or _before_session_open(sdata, cfg, sim=bool(u.sim_enabled))
                        or _in_no_entry_window(sdata, cfg, sim=bool(u.sim_enabled)))
         capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
         risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
@@ -818,6 +834,10 @@ def _auto_trade_smc(db: Session) -> int:
         # Session-end entry cutoff (default 14:30): SMC is entry-only here (stop/target/square-off
         # handle exits), so past the cutoff there is nothing to do for this user.
         if _entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled)):
+            continue
+        # Pre-open auction (09:00-09:15): no continuous trading, so no tradeable price yet. Don't open
+        # SMC on indicative auction prints (its current-price trigger has no opening-range floor).
+        if _before_session_open(sdata, cfg, sim=bool(u.sim_enabled)):
             continue
         try:
             st = scanners.radar_state(db, u)
