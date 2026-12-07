@@ -217,3 +217,16 @@ the first attempt and creates the 4 Vault secrets (db-dsn now resolves from the 
 
 **User-only inputs:** FYERS whitelist IP `130.210.89.65`, the prod encryption key, and the `dt-selfcare-adb`
 admin password (one-time, for the schema bootstrap).
+
+### Update 2026-12-07: shared platform changes
+- **dt-selfcare's app was retired** (2026-12-06). The shared pieces Rockstar depends on stay: the
+  `dt-selfcare-oke` cluster, Traefik, cert-manager, External Secrets, the NAT gateway (scanner egress IP
+  `130.210.89.65` is unchanged, so the FYERS whitelist needs no change) and `dt-selfcare-adb`.
+- **`dt-selfcare-adb` now hosts two app schemas:** `ROCKSTAR_APP` and `AIDLC_APP` (aidlc moved off its own
+  `aidlc-adb`). Rockstar's daily activity also keeps the Always-Free ADB from auto-stopping.
+- **Nodes move to Always-Free Ampere A1 (arm64).** A free A1 pool (2 OCPU / 12 GB) joined the cluster;
+  the paid E5 (amd64) node is removed once workloads move. CI now builds the image for **amd64 + arm64**,
+  so it runs on either.
+- **Scanner on the new image:** a routine merge rolls only `web`. The scanner switches to the multi-arch
+  image only through a manual run of *Deploy to OKE* with `deploy_scanner=true`, **outside market hours**,
+  before the scanner is moved to an arm64 node.
