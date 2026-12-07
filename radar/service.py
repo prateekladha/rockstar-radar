@@ -675,17 +675,6 @@ def start_live(config: dict, selection_path: Path, port: int):
             print(f'[tickstore] capture init failed (non-critical): {type(e).__name__}: {e}')
             _tick_log = None
 
-    # v2 P2: optionally snapshot the FULL engine state periodically, so the replay fidelity gate can diff
-    # state-to-state (the SignalLog is lossy — ACTIONABLE-only + sampled). OFF by default
-    # (RADAR_STATE_SNAPSHOT=1). Same tickstore dir; non-critical (never affects the live engine).
-    _snap_on = os.environ.get('RADAR_STATE_SNAPSHOT') == '1'
-    _snap_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(
-        Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
-    _snap_every = int(os.environ.get('RADAR_STATE_SNAPSHOT_SECONDS') or 300)
-    _snap_last = None
-    if _snap_on:
-        print(f'[snapshot] engine-state snapshot ON -> {_snap_dir} every {_snap_every}s')
-
     def on_tick(t):
         engine.update_tick(t)      # intrabar WATCH/READY/BREAKOUT_PENDING early warning
         smc_engine.process_tick(t.symbol, t)  # Update SMC with current price
@@ -736,6 +725,17 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
     # the range opens in the afternoon while history is still fetched from 09:15.
     or_start = market_dt(engine.session, cfg['open_range_start'])
     or_end = or_start + timedelta(minutes=engine.or_minutes)
+    # v2 P2: optional full-engine-state snapshot for the replay fidelity gate. OFF by default
+    # (RADAR_STATE_SNAPSHOT=1). These MUST be defined here, in reconcile_history's own scope: the
+    # scan loop runs in THIS function, not run_live. Referencing run_live's locals raised NameError
+    # on the first iteration and killed the whole reconcile thread before any OR could anchor.
+    _snap_on = os.environ.get('RADAR_STATE_SNAPSHOT') == '1'
+    _snap_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(
+        Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
+    _snap_every = int(os.environ.get('RADAR_STATE_SNAPSHOT_SECONDS') or 300)
+    _snap_last = None
+    if _snap_on:
+        print(f'[snapshot] engine-state snapshot ON -> {_snap_dir} every {_snap_every}s')
     while True:
         now = now_ist()
         if _snap_on and (_snap_last is None or (now - _snap_last).total_seconds() >= _snap_every):
