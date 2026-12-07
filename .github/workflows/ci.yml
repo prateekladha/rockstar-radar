@@ -46,6 +46,14 @@ jobs:
         run: |
           python -m compileall -q server radar launch.py
           python -c "import server.main; import radar.engine; import server.alerting; print('backend imports OK')"
+      - name: Lint — undefined names (F821/F823)
+        # Catches the exact class that caused two prod outages on 2026-12-07: a name used but never
+        # defined in its scope (e.g. a telemetry var or a local import missing from a function the
+        # unit tests don't drive), which only NameErrors at runtime inside a background loop. compileall
+        # above does NOT catch this — it's a scope check, not a syntax check.
+        run: |
+          pip install ruff==0.8.4
+          ruff check --select F821,F823 server radar launch.py tools
       - name: Backend tests
         env:
           SESSION_SECRET: ci-dummy-not-a-real-secret

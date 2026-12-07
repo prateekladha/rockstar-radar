@@ -44,7 +44,7 @@ def replay_to_engine(engine, smc_engine, ticks_by_symbol: dict[str, list[Tick]],
 
 
 def replay_stream(engine, smc_engine, root, day: str, interval: int,
-                  until: Optional[datetime] = None, store=None) -> dict:
+                  until: Optional[datetime] = None, store=None, on_step=None) -> dict:
     """MEMORY-BOUNDED, FAITHFUL replay (the boot + fidelity path). Streams the tick log ONCE and drives the
     engine the SAME way the live feed did — BOTH paths, interleaved in per-symbol time order:
       • every tick → `update_tick` (drives WATCH/READY/BREAKOUT_PENDING, the tick-path states);
@@ -100,7 +100,21 @@ def replay_stream(engine, smc_engine, root, day: str, interval: int,
             accs[t.symbol] = [sl, t.price, t.price, t.price, t.price, t.daily_volume, t.daily_volume, a[5]]
         engine.update_tick(Tick(symbol=t.symbol, price=t.price, time=t.time,
                                 daily_volume=t.daily_volume), received_at=t.time)
+        # SMC opportunity is current-price-driven (OB-tap / sweep uses the latest tick), so it MUST see
+        # every tick — exactly as live's on_tick does. Feeding SMC only process_candle (bar close) left
+        # replay with the same close-only blind spot the OHLC backtest had: intrabar taps missed. Faithful
+        # now for both engines; also makes the P2 fidelity gate SMC-accurate.
+        if smc_engine is not None:
+            try:
+                smc_engine.process_tick(t.symbol, t)
+            except Exception:
+                pass
         _track(t.symbol)
+        # Generic per-tick hook (default None keeps the fidelity/boot callers unchanged). The replay
+        # backtest uses it to capture entries + manage stop/target exits at the real tick price, so the
+        # engine state it reads is exactly what live saw at this instant.
+        if on_step is not None:
+            on_step(t.symbol, t.price, t.time)
     for sym, a in list(accs.items()):
         _close_bar(sym, a)
     return {'bars': nbars, 'best_state': best}

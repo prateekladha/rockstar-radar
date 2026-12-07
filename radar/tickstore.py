@@ -79,6 +79,59 @@ class LocalObjectStore(ObjectStore):
         return sorted(str(q.relative_to(self.root)) for q in base.rglob('*') if q.is_file())
 
 
+class ParObjectStore(ObjectStore):
+    """Durable OCI Object Storage via a Pre-Authenticated Request (PAR) URL + plain `requests`.
+
+    We do NOT use the `oci` SDK: it conflicts with fyers-apiv3's aiohttp pin (see requirements.txt), and
+    it's heavy for the free-tier A1 image. A bucket-scoped PAR (AnyObjectReadWrite + object listing) is a
+    single bearer URL — grants object put/get/list on the ticks bucket ONLY, nothing else — injected as
+    the env secret RADAR_TICKSTORE_PAR. Same put/get/list contract as Local, so roll_up / read_ticks /
+    replay_stream use it unchanged. (The PAR URL is a bearer credential: store it as a k8s Secret and
+    rotate per its terraform expiry.)"""
+    def __init__(self, par_url: str):
+        import requests
+        self._requests = requests
+        # PAR for a bucket ends at the objects root `.../b/<bucket>/o/`; objects are PUT/GET at <base><key>.
+        self.base = par_url if par_url.endswith('/o/') else par_url.rstrip('/') + '/o/'
+
+    def put(self, key: str, data: bytes) -> None:
+        r = self._requests.put(self.base + key, data=data, timeout=180)
+        r.raise_for_status()
+
+    def get(self, key: str) -> Optional[bytes]:
+        r = self._requests.get(self.base + key, timeout=180)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.content
+
+    def list(self, prefix: str) -> list[str]:
+        # Best-effort: a bucket PAR exposes the listing endpoint at the `/o` root. roll_up/boot-restore
+        # don't need list (they address a known key); the backtest can enumerate days it wants instead.
+        import json as _json
+        root = self.base[:-1] if self.base.endswith('/') else self.base   # '.../o'
+        try:
+            r = self._requests.get(root, params={'prefix': prefix}, timeout=60)
+            if r.status_code >= 400:
+                return []
+            return sorted(o.get('name', '') for o in _json.loads(r.content).get('objects', []) if o.get('name'))
+        except Exception:
+            return []
+
+
+def make_object_store(tickstore_dir: str | Path | None = None):
+    """The durable archive store: OCI Object Storage via a PAR when RADAR_TICKSTORE_PAR is configured
+    (prod), else a local-FS store beside the tickstore (dev / tests). No new dependency — PAR uses the
+    `requests` lib already in requirements, so the oci-SDK/aiohttp conflict is avoided entirely."""
+    import os
+    par = os.environ.get('RADAR_TICKSTORE_PAR')
+    if par:
+        return ParObjectStore(par)
+    root = Path(tickstore_dir or os.environ.get('RADAR_TICKSTORE_DIR')
+                or (Path(__file__).resolve().parent.parent / 'data' / 'tickstore'))
+    return LocalObjectStore(root / 'archive')
+
+
 # --------------------------------------------------------------------------- tick log
 def _day_str(d: date | datetime) -> str:
     return (d.date() if isinstance(d, datetime) else d).isoformat()
@@ -159,14 +212,17 @@ class TickLog:
         self._handles.clear()
 
     def roll_up(self, day: str, store: ObjectStore) -> int:
-        """Ship a day's tick log to the object store (idempotent overwrite). Returns bytes shipped."""
+        """Ship a day's tick log to the object store, GZIPPED (idempotent overwrite). Returns compressed
+        bytes shipped. ndjson ticks compress ~5-10x, so a full ~460MB day becomes ~50-90MB — keeping the
+        archive well within OCI Always-Free Object Storage. `read_ticks(store=)` transparently gunzips."""
+        import gzip
         self.flush()
         p = self.path_for(day)
         if not p.exists():
             return 0
-        data = p.read_bytes()
-        store.put(f'ticks/{day}.ndjson', data)
-        return len(data)
+        gz = gzip.compress(p.read_bytes())
+        store.put(f'ticks/{day}.ndjson.gz', gz)
+        return len(gz)
 
 
 def read_ticks(root: str | Path, day: str, symbol: Optional[str] = None,
@@ -186,9 +242,14 @@ def read_ticks(root: str | Path, day: str, symbol: Optional[str] = None,
             with p.open(encoding='utf-8') as fh:
                 yield from fh                       # streamed; the file is never read whole
         elif store is not None:
-            blob = store.get(f'ticks/{day}.ndjson')
+            blob = store.get(f'ticks/{day}.ndjson.gz')   # archive is gzipped (OCI free-tier footprint)
             if blob:
-                yield from blob.decode('utf-8').splitlines()
+                import gzip
+                yield from gzip.decompress(blob).decode('utf-8').splitlines()
+            else:
+                blob = store.get(f'ticks/{day}.ndjson')   # back-compat: uncompressed archive
+                if blob:
+                    yield from blob.decode('utf-8').splitlines()
 
     needle = f'"s":"{symbol}"' if symbol else None
     for ln in _lines():

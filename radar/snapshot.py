@@ -41,8 +41,11 @@ def snapshot_engine(engine, at: datetime) -> dict:
             'states': {sym: serialize_state(st) for sym, st in engine.states.items()}}
 
 
-def snapshot_dir(root, day: str) -> Path:
-    return Path(root) / 'snapshots' / day
+def snapshot_dir(root, day) -> Path:
+    # `day` may be a date (the live tap passes journal.day) or an ISO string (the gate passes a CLI
+    # arg). str() normalises both to 'YYYY-MM-DD' — without it, Path / date raised TypeError every
+    # snapshot, silently (caught by the tap), so NO snapshot was ever written and the P2 gate had no data.
+    return Path(root) / 'snapshots' / str(day)
 
 
 def write_snapshot(root, day: str, at: datetime, snap: dict) -> Path:

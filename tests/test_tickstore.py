@@ -57,8 +57,8 @@ class TickLogTest(unittest.TestCase):
             store = LocalObjectStore(o)
             n = log.roll_up(DAY, store)
             self.assertGreater(n, 0)
-            self.assertIn(f'ticks/{DAY}.ndjson', store.list('ticks'))
-            # read back purely from the object store (no local file)
+            self.assertIn(f'ticks/{DAY}.ndjson.gz', store.list('ticks'))   # archive is gzipped
+            # read back purely from the object store (no local file) — read_ticks gunzips transparently
             with tempfile.TemporaryDirectory() as empty:
                 got = list(read_ticks(empty, DAY, store=store))
             self.assertEqual(len(got), 10)
@@ -131,3 +131,61 @@ class HistoryCacheTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ObjectStoreFactoryTest(unittest.TestCase):
+    """Phase 1 (durable capture): the store factory + roll_up round-trip on the LOCAL backend. The OCI
+    backend implements the same put/get/list contract (live smoke, not unit-tested here)."""
+
+    def test_factory_defaults_to_local_without_bucket_env(self):
+        import os
+        from radar.tickstore import make_object_store
+        os.environ.pop('RADAR_TICKSTORE_PAR', None)   # no OCI config -> local, never imports oci SDK
+        self.assertIsInstance(make_object_store(tempfile.mkdtemp()), LocalObjectStore)
+
+    def test_rollup_ships_day_and_reads_back(self):
+        import os
+        from datetime import date
+        from radar.tickstore import make_object_store
+        from radar.utils import market_dt
+        os.environ.pop('RADAR_TICKSTORE_PAR', None)
+        root = tempfile.mkdtemp()
+        tl = TickLog(root)
+        with open(tl.path_for(DAY), 'w', encoding='utf-8') as f:            # write directly (deterministic)
+            for i, p in enumerate((100.0, 101.0, 102.0)):
+                f.write(tick_to_json(Tick(symbol='NSE:X-EQ', price=p,
+                        time=market_dt(date(2026, 11, 30), '09:%02d' % (15 + i)),
+                        daily_volume=1000 * (i + 1))) + '\n')
+        store = make_object_store(root)
+        shipped = tl.roll_up(DAY, store)
+        tl.close()
+        self.assertGreater(shipped, 0)
+        import gzip
+        blob = store.get(f'ticks/{DAY}.ndjson.gz')                          # archive is gzipped
+        self.assertIsNotNone(blob)
+        self.assertEqual(gzip.decompress(blob).decode().strip().count('\n'), 2)   # 3 lines
+        self.assertIn(f'ticks/{DAY}.ndjson.gz', store.list('ticks/'))
+
+
+class ReadTicksOffNodeTest(unittest.TestCase):
+    """The off-node read path: with no local tick file, read_ticks falls back to the archive store —
+    this is what lets a backtest pull a day's ticks from OCI instead of kubectl-exec'ing the pod."""
+
+    def test_read_ticks_reads_from_store_when_local_absent(self):
+        import tempfile
+        from radar.tickstore import make_object_store
+        from radar.utils import market_dt
+        from datetime import date
+        src = tempfile.mkdtemp()
+        tl = TickLog(src)
+        with open(tl.path_for(DAY), 'w', encoding='utf-8') as f:
+            for i, p in enumerate((50.0, 51.0, 52.0)):
+                f.write(tick_to_json(Tick(symbol='NSE:Y-EQ', price=p,
+                        time=market_dt(date(2026, 11, 30), '09:%02d' % (20 + i)),
+                        daily_volume=500)) + '\n')
+        store = make_object_store(src)          # LocalObjectStore under src/archive
+        tl.roll_up(DAY, store)
+        tl.close()
+        empty = tempfile.mkdtemp()               # a machine with NO local tick files
+        ticks = list(read_ticks(empty, DAY, store=store))
+        self.assertEqual([t.price for t in ticks], [50.0, 51.0, 52.0])   # served from the archive

@@ -67,6 +67,19 @@ spec:
             - { name: RADAR_STATE_SNAPSHOT, value: "1" }
             - { name: RADAR_STATE_SNAPSHOT_SECONDS, value: {{ .Values.stateSnapshot.everySeconds | default 300 | quote }} }
             {{- end }}
+            {{- if .Values.tickRollup.enabled }}
+            # Durable off-node archive: roll the daily tick log up to OCI via a bucket-scoped PAR URL
+            # (plain HTTPS; no oci SDK). PAR is a bearer secret in rockstar-secrets. Default OFF.
+            - { name: RADAR_TICK_ROLLUP, value: "1" }
+            # optional: a missing key leaves RADAR_TICKSTORE_PAR unset (the rollup daemon then no-ops)
+            # instead of failing the pod — so this can default ON and auto-activate when the PAR secret
+            # (terraform output ticks_par_url) is created.
+            - name: RADAR_TICKSTORE_PAR
+              valueFrom: { secretKeyRef: { name: rockstar-secrets, key: tickstore-par-url, optional: true } }
+            {{- if .Values.tickRollup.everyMinutes }}
+            - { name: RADAR_TICK_ROLLUP_MINUTES, value: {{ .Values.tickRollup.everyMinutes | quote }} }
+            {{- end }}
+            {{- end }}
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }
           ports: [{ name: http, containerPort: 8080 }]

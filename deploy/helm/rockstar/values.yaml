@@ -95,6 +95,17 @@ stateSnapshot:
   enabled: true
   everySeconds: 300
 
+# Durable off-node tick archive: roll the daily tick log (on the PVC) up to OCI Object Storage (gzipped,
+# ~50-90MB/day — fits OCI Always-Free) via a bucket-scoped Pre-Authenticated Request URL (plain HTTPS via
+# `requests` — no oci SDK, which conflicts with fyers-apiv3's aiohttp pin). The PAR URL is
+# `terraform output ticks_par_url`, stored in rockstar-secrets as `tickstore-par-url` (an OPTIONAL
+# secret). Default ON but SAFE: it no-ops until that secret exists, so it auto-activates after
+# `terraform apply` + the secret, with no pod break beforehand. Lets backtests read ticks off-node and
+# survives PVC/node/AZ loss.
+tickRollup:
+  enabled: true
+  everyMinutes: 30
+
 # P5 (Scanner Architecture v2): per-owner scan Jobs managed by the scanner-service controller (replaces
 # the in-pod subprocess model). OFF by default. Enabling provisions the RBAC the controller needs; the
 # controller + KubeJobManager are rolled out and verified on the cluster, not blind. See

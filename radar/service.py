@@ -666,14 +666,54 @@ def start_live(config: dict, selection_path: Path, port: int):
     _tick_log = None
     if os.environ.get('RADAR_TICK_CAPTURE') == '1':
         try:
-            from .tickstore import TickLog
+            from .tickstore import TickLog, make_object_store
             _ts_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(
                 Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
+            # Boot-restore (only when a durable archive is configured): the PVC normally persists the log
+            # across restarts, but a node/AZ loss can take the RWO volume with it. If the local file is
+            # gone but the archive has today's, recover it BEFORE the writer opens it so capture resumes
+            # by appending. No-op when RADAR_TICKSTORE_PAR is unset (local/dev).
+            if os.environ.get('RADAR_TICKSTORE_PAR'):
+                try:
+                    _p = Path(_ts_dir) / 'ticks' / f'{today}.ndjson'
+                    if not _p.exists() or _p.stat().st_size == 0:
+                        _blob = make_object_store(_ts_dir).get(f'ticks/{today}.ndjson')
+                        if _blob:
+                            _p.parent.mkdir(parents=True, exist_ok=True)
+                            _p.write_bytes(_blob)
+                            print(f'[tickstore] boot-restore {today}: {len(_blob)} bytes from archive')
+                except Exception as e:
+                    print(f'[tickstore] boot-restore skipped (non-critical): {type(e).__name__}: {e}')
             _tick_log = TickLog(_ts_dir)
             print(f'[tickstore] tick capture ON -> {_ts_dir}')
         except Exception as e:
             print(f'[tickstore] capture init failed (non-critical): {type(e).__name__}: {e}')
             _tick_log = None
+
+    def rollup_loop():
+        # Durable OFF-NODE archive: ship the day's tick log to the object store periodically + once after
+        # close, so backtests read it off-node (no kubectl-exec truncation) and it survives PVC/node loss.
+        # Full-file idempotent overwrite; coarse interval since the file grows all day. Gated OFF by
+        # default — only runs when RADAR_TICK_ROLLUP=1 or an OCI bucket is configured.
+        from .tickstore import make_object_store
+        try:
+            store = make_object_store(_ts_dir)
+        except Exception as e:
+            print(f'[tickstore] archive store init failed (non-critical): {type(e).__name__}: {e}')
+            return
+        day = str(engine.session)
+        every = max(60, int(os.environ.get('RADAR_TICK_ROLLUP_MINUTES') or 30) * 60)
+        close_t = market_dt(engine.session, config.get('new_signals_stop', '15:00')) + timedelta(minutes=30)
+        done = False
+        while now_ist().date() == engine.session and not done:
+            time.sleep(every)
+            try:
+                n = _tick_log.roll_up(day, store)
+                print(f'[tickstore] archived {day}: {n} bytes')
+                if now_ist() > close_t:
+                    done = True
+            except Exception as e:
+                print(f'[tickstore] roll_up failed (non-critical): {type(e).__name__}: {e}')
 
     def on_tick(t):
         engine.update_tick(t)      # intrabar WATCH/READY/BREAKOUT_PENDING early warning
@@ -705,6 +745,11 @@ def start_live(config: dict, selection_path: Path, port: int):
     threading.Thread(target=flush_loop, daemon=True, name='live-candle-flush').start()
     threading.Thread(target=reconcile_history, args=(adapter, engine, journal, _scanner_id),
                      daemon=True, name='history-candle-reconciliation').start()
+    # Start the OCI archive daemon only when BOTH the switch is on AND a PAR is actually configured, so
+    # the default-ON switch safely no-ops (no local-archive churn) until the terraform PAR secret lands.
+    if (_tick_log is not None and os.environ.get('RADAR_TICK_ROLLUP') == '1'
+            and os.environ.get('RADAR_TICKSTORE_PAR')):
+        threading.Thread(target=rollup_loop, daemon=True, name='tick-rollup').start()
     from .dashboard import serve
     serve(engine, port=port, smc_engine=smc_engine)
 

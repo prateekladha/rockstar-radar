@@ -22,6 +22,8 @@
   "orb_capital_reserve": true,
   "orb_reserve_frac": 0.5,
   "orb_reserve_until": "11:00",
+  "capital_split_enabled": false,
+  "orb_capital_frac": 0.4,
   "near_boundary_pct": 0.35,
   "ready_boundary_pct": 0.18,
   "reconcile_signals_only": true,

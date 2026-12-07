@@ -328,9 +328,24 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                                    'sig': pos.sig, 'qty': pos.qty, 't_entry': pos.opened_at, 'entry': pos.entry})
                     pos = None
             eng.process_candle(sym, bar)
-            eng.process_tick(sym, Tick(symbol=sym, price=bar.close, time=bar.at))
+            # Intrabar tick simulation (fidelity): live runs the SMC opportunity on EVERY tick, so it
+            # catches OB-taps / liquidity sweeps that happen mid-bar and revert by the close. The old
+            # close-only sampling only saw a tap when the CLOSE itself landed in the OB, so it missed
+            # ~90% of entries (30 SMC trades/20d in backtest vs ~16/day live). A bar's [low, high] range
+            # contains every intrabar price, so feed the extremes along a plausible path (up-bar: low
+            # then high; down-bar: high then low) and take the FIRST tick that makes the setup tradeable
+            # — the live-equivalent tap. (Not true tick replay — that's the P2 tickstore path — but far
+            # closer, and it no longer under-models capital contention.)
+            _opp = None
+            for _px in ([bar.low, bar.high, bar.close] if bar.close >= bar.open
+                        else [bar.high, bar.low, bar.close]):
+                eng.process_tick(sym, Tick(symbol=sym, price=_px, time=bar.at))
+                _o = state.opportunity
+                if _o and _o.trade and (_o.score or 0) >= min_score:
+                    _opp = _o
+                    break
             if pos is None and bar.at.strftime('%H:%M') < '15:00' and trades_today[day] < max_tps:
-                opp = state.opportunity
+                opp = _opp
                 if opp and (opp.score or 0) >= min_score and opp.trade:
                     if adx_min > 0:   # regime filter: only enter when a real trend is present (not chop)
                         lo = max(0, i - 2 * adx_period - 2)

@@ -84,6 +84,11 @@ EDITABLE_CONFIG = {
     'orb_capital_reserve': ('bool', None, None),
     'orb_reserve_frac': ('num', 0, 1),
     'orb_reserve_until': ('time', None, None),
+    # Per-strategy capital split (default OFF, supersedes the reserve when on): ORB + SMC each get a
+    # fixed, non-expiring, demand-aware share so neither starves the other. orb_capital_frac = ORB's
+    # share (SMC gets the rest). Backtest-gated before enabling; see docs/BACKTEST_FINDINGS.md.
+    'capital_split_enabled': ('bool', None, None),
+    'orb_capital_frac': ('num', 0, 1),
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0, 10),   # hard ceiling: keep conservative (0.5-1%)
     # Account-level safety net (all OFF at 0/false). trading_halted = manual kill switch (block new auto

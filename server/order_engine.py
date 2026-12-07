@@ -436,6 +436,52 @@ def _orb_reserve_for_smc(sdata: dict, cfg: dict, capital: float, now_hhmm: str,
     return _reserve_amount(capital, frac, open_min, until_min, _hhmm_min(now_hhmm, 0), orb_demand_present)
 
 
+def _split_on(sdata: dict, cfg: dict) -> bool:
+    """Per-strategy capital split active? Supersedes the wall-clock orb_capital_reserve when on."""
+    return bool(sdata.get('capital_split_enabled', cfg.get('capital_split_enabled', False)))
+
+
+def _strategy_budget(sdata: dict, cfg: dict, capital: float, source: str) -> float:
+    """PURE (unit-tested): the buying-power budget (₹) for ONE strategy under the capital split. A fixed
+    share of capital that NEVER expires — so neither strategy can starve the other of margin (the failure
+    the wall-clock reserve couldn't prevent once ORB was delayed past orb_reserve_until). ORB = source
+    'auto' gets orb_capital_frac; SMC = 'auto_smc' gets the rest. Split off -> full capital (legacy)."""
+    if not _split_on(sdata, cfg):
+        return capital
+    frac = float(sdata.get('orb_capital_frac', cfg.get('orb_capital_frac', 0.5)) or 0.0)
+    frac = min(max(frac, 0.0), 1.0)
+    return capital * (frac if source == 'auto' else (1.0 - frac))
+
+
+def _committed_for(db: Session, user: User, source: str) -> float:
+    """₹ margin reserved by this user's open/pending paper positions of ONE strategy (source 'auto' =
+    ORB, 'auto_smc' = SMC) — the per-strategy committed the split funds against, so SMC's open book
+    doesn't count against ORB's budget and vice-versa."""
+    return sum((o.margin_used or 0.0) for o in db.query(Order).filter(
+        Order.user_id == user.id, Order.source == source,
+        Order.status.in_(('open', 'pending'))).all())
+
+
+def _split_budgets(sdata: dict, cfg: dict, capital: float, orb_committed: float,
+                   smc_committed: float, orb_demand: bool, smc_demand: bool = True):
+    """PURE (unit-tested): SYMMETRIC DEMAND-AWARE per-strategy budgets -> (orb_budget, smc_budget).
+
+    Each strategy gets its FLOOR (ORB = orb_capital_frac × capital, SMC = the rest) while the OTHER has
+    live demand; when the other side is quiet, it may use the other's idle share on top — so no capital
+    sits idle in EITHER direction (no-ORB day: SMC uses it all; no-SMC day: ORB uses it all). Every
+    budget is capped by what the other side leaves free (`capital − other_committed`), so a borrowed
+    idle share can never force an over-commit of total buying power; a floor is restored as the other
+    strategy's positions close. Residual risk: a LATE setup finding the other already in the idle share
+    — both strategies' demand is front-loaded, so that window is small."""
+    frac = float(sdata.get('orb_capital_frac', cfg.get('orb_capital_frac', 0.5)) or 0.0)
+    frac = min(max(frac, 0.0), 1.0)
+    orb_free = capital - smc_committed          # ORB can never commit past what SMC leaves free
+    smc_free = capital - orb_committed
+    orb_budget = max(0.0, min(capital * frac, orb_free) if smc_demand else orb_free)
+    smc_budget = max(0.0, min(capital * (1.0 - frac), smc_free) if orb_demand else smc_free)
+    return orb_budget, smc_budget
+
+
 def _smc_dyn_target(opp: dict, side: str, ref: float):
     """Current nearest OPPOSING liquidity target for a held SMC position — the symbol's live trade-plan
     target when one exists, else the nearest strong/weak liquidity level in the trade direction. Used by
@@ -623,6 +669,20 @@ def _auto_trade(db: Session) -> int:
             changed += _flatten_user_auto(db, u, price_map, cfg, block_reason)
         if blocked:
             continue
+        # Per-strategy capital split: ORB funds against its OWN share of capital + its OWN committed
+        # margin, so a capital-hungry SMC book can't starve ORB (the exact failure we hit — SMC at 100%
+        # of buying power, ORB locked out). `committed` from _parity_ctx is the shared total; reseed it
+        # to ORB-only when the split is on. Per-trade risk sizing stays on TOTAL capital (unchanged).
+        cap_eff = capital
+        if gate_on and _split_on(sdata, cfg):
+            committed = _committed_for(db, u, 'auto')
+            try:   # symmetric release: if SMC has no live setups, ORB may use SMC's idle share too
+                smc_demand = bool((scanners.smc_state(db, u) or {}).get('opportunities'))
+            except Exception:
+                smc_demand = True   # unknown -> assume SMC active (ORB keeps only its floor; never over-commit)
+            cap_eff, _ = _split_budgets(sdata, cfg, capital, committed,
+                                        _committed_for(db, u, 'auto_smc'),
+                                        orb_demand=True, smc_demand=smc_demand)
         for r in rows:
             state = r.get('state')
             if trigger == 'CONFIRMED':
@@ -689,7 +749,7 @@ def _auto_trade(db: Session) -> int:
                 for ltype, lpx, lrps in legs:
                     if not lrps:
                         continue
-                    lq = _cap_qty(int(floor((max_risk / 2) / lrps)), lpx, capital, cfg)
+                    lq = _cap_qty(int(floor((max_risk / 2) / lrps)), lpx, cap_eff, cfg)
                     if lq < 1:
                         continue
                     mu = None
@@ -697,7 +757,7 @@ def _auto_trade(db: Session) -> int:
                         mu = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                          fy_symbol=_fy_symbol(r.get('symbol')), qty=lq, entry=lpx,
                                          turnover_cr=r.get('turnover_cr'), committed=committed,
-                                         paper_capital=capital)
+                                         paper_capital=cap_eff)
                         if mu is None:
                             continue
                         committed += mu
@@ -712,7 +772,7 @@ def _auto_trade(db: Session) -> int:
                     changed += 1
                 continue
             qty = int(floor(max_risk / rps)) if (max_risk and rps) else 0
-            qty = _cap_qty(qty, entry, capital, cfg)   # don't let one tight-stop trade eat the budget
+            qty = _cap_qty(qty, entry, cap_eff, cfg)   # don't let one tight-stop trade eat the budget
             if qty < 1:
                 continue
             margin_used = None
@@ -720,7 +780,7 @@ def _auto_trade(db: Session) -> int:
                 margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                           fy_symbol=_fy_symbol(r.get('symbol')), qty=qty, entry=entry,
                                           turnover_cr=r.get('turnover_cr'), committed=committed,
-                                          paper_capital=capital)
+                                          paper_capital=cap_eff)
                 if margin_used is None:
                     continue   # not fundable / no intraday leverage / too illiquid -> skip
                 committed += margin_used
@@ -824,11 +884,17 @@ def _auto_trade_smc(db: Session) -> int:
                 continue
             app_id, token, committed, blocked_manual = ctx
             gate_on = True
-        # ORB-priority capital reservation: hold back a decaying share of capital for ORB so these SMC
-        # entries (tradeable from pre-open) can't starve the later ORB retests (~09:30+). Pure fundability
-        # constraint on real-money paper (sim has no gate). ORB demand = any ORB signal close to entering
-        # in the radar feed `st` already fetched above — no extra scanner call.
-        if gate_on:
+        # Capital allocation between SMC and ORB. Preferred: the per-strategy SPLIT — SMC funds against
+        # its OWN fixed share + its OWN committed margin, so it can neither starve ORB nor be starved by
+        # it (fixes the SMC-at-100%-of-buying-power lockout). Legacy fallback (split off): the wall-clock
+        # ORB reservation, which only holds back a decaying share for ORB until orb_reserve_until.
+        if gate_on and _split_on(sdata, cfg):
+            committed = _committed_for(db, u, 'auto_smc')
+            orb_demand = any(r.get('state') in ('READY', 'CONFIRMED', 'RETEST_READY')
+                             for r in (st.get('all') or []))
+            _, smc_capital = _split_budgets(sdata, cfg, capital, _committed_for(db, u, 'auto'),
+                                            committed, orb_demand, smc_demand=bool(opps))
+        elif gate_on:
             orb_demand = any(r.get('state') in ('READY', 'CONFIRMED', 'RETEST_READY')
                              for r in (st.get('all') or []))
             smc_capital = max(0.0, capital - _orb_reserve_for_smc(
@@ -889,7 +955,7 @@ def _auto_trade_smc(db: Session) -> int:
                 for ltype, lpx, lrps in [('market', entry, rps), ('limit', A, abs(A - stop))]:
                     if not lrps:
                         continue
-                    lq = _cap_qty(int(floor((max_risk / 2) / lrps)), lpx, capital, cfg)
+                    lq = _cap_qty(int(floor((max_risk / 2) / lrps)), lpx, smc_capital, cfg)
                     if lq < 1:
                         continue
                     mu = None
@@ -912,7 +978,7 @@ def _auto_trade_smc(db: Session) -> int:
                     changed += 1
                 continue
             qty = int(floor(max_risk / rps)) if rps else 0
-            qty = _cap_qty(qty, entry, capital, cfg)   # don't let one tight-stop trade eat the budget
+            qty = _cap_qty(qty, entry, smc_capital, cfg)   # don't let one tight-stop trade eat the budget
             if qty < 1:
                 continue
             margin_used = None

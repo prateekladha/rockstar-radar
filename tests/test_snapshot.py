@@ -1,9 +1,11 @@
 """Engine-state snapshot serialize + state-to-state diff (radar/snapshot.py) — the exact-replay gate."""
+import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 
-from radar.snapshot import DIFF_FIELDS, diff_snapshot, serialize_state
+from radar.snapshot import (DIFF_FIELDS, diff_snapshot, list_snapshots, read_snapshot,
+                            serialize_state, write_snapshot)
 
 
 def _state(**kw):
@@ -45,6 +47,19 @@ class SnapshotTest(unittest.TestCase):
 
     def test_state_is_a_diff_field(self):
         self.assertIn('state', DIFF_FIELDS)
+
+    def test_write_accepts_a_date_day_and_round_trips(self):
+        # Regression: the live tap passes journal.day (a date). snapshot_dir did `Path / day` which
+        # raised TypeError on a date, silently (caught by the tap), so NO snapshot was ever written.
+        snap = {'at': '2026-12-07T10:00:00', 'session': '2026-12-07', 'states': {}}
+        with tempfile.TemporaryDirectory() as root:
+            p = write_snapshot(root, date(2026, 12, 7), datetime(2026, 12, 7, 10, 0, 0), snap)
+            self.assertTrue(p.exists())
+            self.assertIn('2026-12-07', str(p))                 # date normalised to the ISO dir name
+            # the gate reads by ISO STRING day -> must resolve to the same dir the date wrote to
+            found = list_snapshots(root, '2026-12-07')
+            self.assertEqual([x.name for x in found], ['100000.json'])
+            self.assertEqual(read_snapshot(found[0]), snap)
 
 
 if __name__ == '__main__':

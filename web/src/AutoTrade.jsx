@@ -30,7 +30,7 @@ const STRATEGY_KEYS = [
 const STRATEGY_SET = new Set(STRATEGY_KEYS)
 // Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
 const TIME_KEYS = ['open_range_start', 'watch_start', 'new_signals_stop', 'square_off_time', 'new_trade_cutoff']
-const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging', 'orb_capital_reserve', 'retest_reversal_invalidate', 'smc_dynamic_target', 'trading_halted']
+const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging', 'orb_capital_reserve', 'capital_split_enabled', 'retest_reversal_invalidate', 'smc_dynamic_target', 'trading_halted']
 // Secondary knobs kept out of the grid (still saved with their value; tune via config/API if needed).
 const HIDDEN_KEYS = ['orb_avg_pullback_frac', 'smc_avg_pullback_frac', 'orb_reserve_frac', 'orb_reserve_until']
 const okTime = (t) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(t))
@@ -141,6 +141,19 @@ function StrategyRisk() {
                       retests fire (~09:30+). The reserve starts at half the capital at the open and
                       <b>decays to zero by 11:00</b>, and is released whenever there's no pending ORB
                       setup — so capital is never left idle on a quiet ORB morning.
+                    </p>
+                  )}
+                  {k === 'capital_split_enabled' && (
+                    <p className="note" style={{ marginTop: 8 }}>
+                      <b>Per-strategy capital split (OFF by default).</b> On = guarantee ORB and SMC each
+                      a fixed share of buying power that never expires, so a heavy-SMC day can't lock ORB
+                      out of its retests (as happened 2026-12-07). ORB's share is the <b>Orb Capital
+                      Frac</b> field below (0–1; default <b>0.4</b> = 40% to ORB, 60% to SMC); keep it
+                      high enough to fund at least one ORB position's margin or ORB still won't enter
+                      under full contention. <b>Demand-aware:</b> when one strategy has no live setups,
+                      the other may use its idle share, so capital is never wasted. <b>Supersedes the ORB
+                      reserve above</b> when on. Backtest note: on average this costs a little total
+                      P&amp;L versus the shared pool — treat it as lockout insurance, not an edge.
                     </p>
                   )}
                 </div>

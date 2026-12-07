@@ -90,6 +90,80 @@ def allocate(cands, capital, reserve_frac, open_min, until_min, rank='fcfs'):
     return funded, total, fpnl
 
 
+def allocate_split(cands, orb_budget, smc_budget, rank='fcfs'):
+    """Per-strategy capital SPLIT (the replacement for the wall-clock reserve): ORB funds only against
+    `orb_budget` and its own committed margin, SMC only against `smc_budget` and its own — two
+    independent pools, no time decay. Neither can starve the other. Same event stream + ranking as
+    `allocate`; returns funded/total counts + P&L per strategy."""
+    if rank == 'rvol':
+        order = sorted(cands, key=lambda c: (c['day'], _minutes(c['t_entry']) // RANK_BUCKET_MIN,
+                                             -c['rvol'], c['t_entry']))
+    else:
+        order = sorted(cands, key=lambda c: c['t_entry'])
+    budget = {'ORB': orb_budget, 'SMC': smc_budget}
+    committed = {'ORB': 0.0, 'SMC': 0.0}
+    frees = {'ORB': [], 'SMC': []}
+    funded = {'ORB': 0, 'SMC': 0}
+    total = {'ORB': 0, 'SMC': 0}
+    fpnl = {'ORB': 0.0, 'SMC': 0.0}
+    for ev in order:
+        s = ev['strat']
+        total[s] += 1
+        while frees[s] and frees[s][0][0] <= ev['t_entry']:
+            committed[s] -= heapq.heappop(frees[s])[1]
+        if 0 < ev['margin'] <= budget[s] - committed[s]:
+            committed[s] += ev['margin']
+            heapq.heappush(frees[s], (ev['t_exit'], ev['margin']))
+            funded[s] += 1
+            fpnl[s] += ev['pnl']
+    return funded, total, fpnl
+
+
+def allocate_split_da(cands, capital, frac, rank='fcfs'):
+    """DEMAND-AWARE per-strategy split (mirrors order_engine._split_budgets): ORB's floor (frac×capital)
+    is held only while ORB still has demand that day; when ORB is quiet its idle share releases to SMC,
+    so no capital sits idle. ORB's floor is capped by what SMC leaves free (no over-commit)."""
+    times = {'ORB': {}, 'SMC': {}}
+    for c in cands:
+        times[c['strat']].setdefault(c['day'], []).append(_minutes(c['t_entry']))
+    for k in times:
+        for d in times[k]:
+            times[k][d].sort()
+
+    def demand(strat, day, nowmin):   # any same-strat entry still to come today => demand present
+        ts = times[strat].get(day, [])
+        return bisect.bisect_left(ts, nowmin) < len(ts)
+
+    if rank == 'rvol':
+        order = sorted(cands, key=lambda c: (c['day'], _minutes(c['t_entry']) // RANK_BUCKET_MIN,
+                                             -c['rvol'], c['t_entry']))
+    else:
+        order = sorted(cands, key=lambda c: c['t_entry'])
+    committed = {'ORB': 0.0, 'SMC': 0.0}
+    frees = {'ORB': [], 'SMC': []}
+    funded = {'ORB': 0, 'SMC': 0}
+    total = {'ORB': 0, 'SMC': 0}
+    fpnl = {'ORB': 0.0, 'SMC': 0.0}
+    for ev in order:
+        s = ev['strat']
+        total[s] += 1
+        for k in ('ORB', 'SMC'):
+            while frees[k] and frees[k][0][0] <= ev['t_entry']:
+                committed[k] -= heapq.heappop(frees[k])[1]
+        nm = _minutes(ev['t_entry'])
+        orb_dem, smc_dem = demand('ORB', ev['day'], nm), demand('SMC', ev['day'], nm)
+        orb_free, smc_free = capital - committed['SMC'], capital - committed['ORB']
+        orb_budget = max(0.0, min(capital * frac, orb_free) if smc_dem else orb_free)
+        smc_budget = max(0.0, min(capital * (1.0 - frac), smc_free) if orb_dem else smc_free)
+        budget = orb_budget if s == 'ORB' else smc_budget
+        if 0 < ev['margin'] <= budget - committed[s]:
+            committed[s] += ev['margin']
+            heapq.heappush(frees[s], (ev['t_exit'], ev['margin']))
+            funded[s] += 1
+            fpnl[s] += ev['pnl']
+    return funded, total, fpnl
+
+
 def main():
     path = sys.argv[1]
 
@@ -110,19 +184,32 @@ def main():
           f'reserve {frac:.0%} decaying {cfg.get("open_range_start")}→{cfg.get("orb_reserve_until")}\n')
 
     orb = _candidates(obt.run_orb(hist, cfg, mr, min_rr=2.0), 'ORB', leverage)
-    smc = _candidates(smcbt.run(hist, cfg, min_score=50, max_risk=mr, target_mode='nearest', min_rr=2.0),
+    # min_score=0: with the Level Engine ON (prod default) the OB-tap + R:R IS the SMC gate — the old
+    # heuristic score is dead, so a score floor would silently drop valid setups (methodology fix).
+    smc = _candidates(smcbt.run(hist, cfg, min_score=0, max_risk=mr, target_mode='nearest', min_rr=2.0),
                       'SMC', leverage)
     cands = orb + smc
 
-    for label, rf, rk in [('reserve OFF, first-come', 0.0, 'fcfs'),
-                          (f'reserve ON ({frac:.0%}), first-come', frac, 'fcfs'),
-                          (f'reserve ON ({frac:.0%}), RVOL-first', frac, 'rvol')]:
-        f, t, fp = allocate(cands, capital, rf, open_min, until_min, rank=rk)
+    def show(label, f, t, fp):
         orb_rate = (f['ORB'] / t['ORB'] * 100) if t['ORB'] else 0
         smc_rate = (f['SMC'] / t['SMC'] * 100) if t['SMC'] else 0
-        print(f'{label:>28} | ORB {f["ORB"]:3d}/{t["ORB"]:3d} ({orb_rate:3.0f}%)  '
+        print(f'{label:>34} | ORB {f["ORB"]:3d}/{t["ORB"]:3d} ({orb_rate:3.0f}%)  '
               f'SMC {f["SMC"]:3d}/{t["SMC"]:3d} ({smc_rate:3.0f}%)  '
               f'P&L ORB {fp["ORB"]:+10.0f}  SMC {fp["SMC"]:+8.0f}  total {fp["ORB"]+fp["SMC"]:+11.0f}')
+
+    # Legacy: shared pool, no reserve / with the wall-clock reserve.
+    for label, rf, rk in [('shared pool, no reserve', 0.0, 'fcfs'),
+                          (f'wall-clock reserve {frac:.0%}', frac, 'fcfs')]:
+        f, t, fp = allocate(cands, capital, rf, open_min, until_min, rank=rk)
+        show(label, f, t, fp)
+    # NEW: per-strategy capital split across a few ORB shares — HARD (fixed pools, idle on a quiet-ORB
+    # day) vs DEMAND-AWARE (ORB's idle share releases to SMC when ORB is quiet).
+    for sp in (0.3, 0.4, 0.5):
+        f, t, fp = allocate_split(cands, capital * sp, capital * (1 - sp))
+        show(f'HARD split ORB {sp:.0%}', f, t, fp)
+    for sp in (0.3, 0.4, 0.5):
+        f, t, fp = allocate_split_da(cands, capital, sp)
+        show(f'DEMAND-AWARE split ORB {sp:.0%}', f, t, fp)
 
 
 if __name__ == '__main__':

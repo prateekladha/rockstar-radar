@@ -617,6 +617,20 @@ def internal_replay(user_id: int, symbol: str, request: Request, db: Session = D
     return scanners._replay_state_local(db, u, symbol, day)
 
 
+@app.get('/internal/chart-candles')
+def internal_chart_candles(user_id: int, symbol: str, request: Request,
+                           db: Session = Depends(get_db), day: str = '', tf: str = '5m'):
+    """The scanner pod serves real per-day chart candles for the web pod (the journal CSVs live
+    only here). Not public."""
+    from . import scanners
+    if not _internal_authorized(request):
+        return JSONResponse({'error': 'forbidden'}, status_code=403)
+    u = db.query(User).filter(User.id == user_id).first()
+    if not u:
+        return {'symbol': symbol, 'tf': tf, 'candles': [], 'reason': 'unknown user'}
+    return scanners._chart_candles_local(db, u, symbol, day, tf)
+
+
 @app.get('/internal/smc-state')
 def internal_smc_state(user_id: int, request: Request, db: Session = Depends(get_db)):
     """The scanner pod serves the local SMC state for the web pod. Not public."""

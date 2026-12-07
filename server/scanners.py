@@ -670,6 +670,97 @@ def _replay_state_local(db: Session, user: User, symbol: str, day: str = '') -> 
     return data
 
 
+_TF_MIN = {'1m': 1, '5m': 5, '15m': 15}
+
+
+def chart_candles(db: Session, user: User, symbol: str, day: str = '', tf: str = '5m') -> dict:
+    """REAL intraday candles for the in-app Chart (replaces the old synthetic series). On the `web`
+    pod proxies to the `scanner` pod — the per-day journal CSVs live only there — otherwise reads
+    locally."""
+    if SCANNER_HOST:
+        import urllib.parse
+        extra = ('&symbol=' + urllib.parse.quote(symbol, safe='')
+                 + (('&day=' + urllib.parse.quote(day, safe='')) if day else '')
+                 + '&tf=' + urllib.parse.quote(tf, safe=''))
+        return _proxy_internal('chart-candles', user.id, extra)
+    return _chart_candles_local(db, user, symbol, day, tf)
+
+
+def _chart_candles_local(db: Session, user: User, symbol: str, day: str = '', tf: str = '5m') -> dict:
+    """Read real candles for `symbol` on `day` from this pod's per-day journal CSV and aggregate to
+    `tf`. Candle data is identical across broker-owners (same NSE feed) and is public market data, so
+    any day-file serves; we prefer the requesting user's own. Returns {'candles': [...], 'or_high',
+    'or_low', 'day'} — an empty candle list (with a reason) when nothing was recorded."""
+    import csv
+    import glob
+    from datetime import date as _date, datetime
+    from radar.utils import ROOT, now_ist, load_config
+    if not day:
+        day = now_ist().date().isoformat()
+    try:
+        _date.fromisoformat(day)                 # validate -> `day` can't path-traverse the glob
+    except ValueError:
+        return {'symbol': symbol, 'tf': tf, 'candles': [], 'reason': 'Bad day.'}
+    # Prefer this user's own file; fall back to any owner's (same market candles).
+    files = sorted(glob.glob(str(ROOT / 'output' / f'fy_history_candles_{day}_*.csv')),
+                   key=lambda p: (f'_u{user.id}.csv' not in p, p))
+    rows = []
+    for path in files:
+        try:
+            with open(path, newline='', encoding='utf-8') as f:
+                for r in csv.DictReader(f):
+                    if r.get('symbol') != symbol:
+                        continue
+                    try:
+                        at = datetime.fromisoformat(r['bar_start_ist'])
+                        rows.append((at, float(r['open']), float(r['high']),
+                                     float(r['low']), float(r['close']), int(r['volume'])))
+                    except (ValueError, KeyError):
+                        continue
+        except OSError:
+            continue
+        if rows:
+            break
+    if not rows:
+        return {'symbol': symbol, 'tf': tf, 'candles': [],
+                'reason': f'No candles were recorded for this stock on {day}.'}
+    rows.sort(key=lambda x: x[0])
+    cfg = load_config()
+    native = 1 if cfg.get('use_one_minute_candles') else 5
+    return _chart_payload(rows, symbol, day, tf, native,
+                          str(cfg.get('open_range_start', '09:15')), int(cfg.get('open_range_minutes', 5)))
+
+
+def _chart_payload(rows, symbol, day, tf, native_min, or_start_hhmm, or_minutes):
+    """PURE (unit-tested): aggregate native OHLCV rows up to `tf` and compute the opening-range
+    high/low. `rows` is a time-sorted list of (ist_aware_dt, o, h, l, c, v). `time` is the bar's UTC
+    epoch — the frontend shifts it to IST for display, exactly as the Replay chart does."""
+    tf_min = _TF_MIN.get(tf, native_min)
+    step = max(tf_min, native_min)               # can't synthesise finer than the native resolution
+    buckets, order = {}, []
+    for (at, o, h, l, c, v) in rows:
+        key = int(at.timestamp()) // (step * 60)
+        if key not in buckets:
+            buckets[key] = [int(at.timestamp()), o, h, l, c, v]
+            order.append(key)
+        else:
+            b = buckets[key]
+            b[2] = max(b[2], h)
+            b[3] = min(b[3], l)
+            b[4] = c
+            b[5] += v
+    candles = [{'time': b[0], 'open': b[1], 'high': b[2], 'low': b[3], 'close': b[4], 'volume': b[5]}
+               for b in (buckets[k] for k in order)]
+    hh, mm = (int(x) for x in or_start_hhmm.split(':'))
+    lo_m, hi_m = hh * 60 + mm, hh * 60 + mm + or_minutes
+    or_hi = or_lo = None
+    for (at, o, h, l, c, v) in rows:
+        if lo_m <= at.hour * 60 + at.minute < hi_m:
+            or_hi = h if or_hi is None else max(or_hi, h)
+            or_lo = l if or_lo is None else min(or_lo, l)
+    return {'symbol': symbol, 'tf': tf, 'day': day, 'candles': candles, 'or_high': or_hi, 'or_low': or_lo}
+
+
 def radar_state(db: Session, user: User) -> dict:
     """The user's radar feed. On the `web` pod proxies to the `scanner` pod; otherwise runs locally."""
     if SCANNER_HOST:

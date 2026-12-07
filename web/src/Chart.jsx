@@ -2,10 +2,13 @@ import React, { useEffect, useRef, useState } from 'react'
 import { createChart } from 'lightweight-charts'
 import { api, bare } from './api.js'
 
-const TFS = ['1m', '5m', '15m', '1d']
-const TV_INT = { '1m': '1', '5m': '5', '15m': '15', '1d': 'D' }
+const TFS = ['1m', '5m', '15m']
+const TV_INT = { '1m': '1', '5m': '5', '15m': '15' }
+// lightweight-charts renders axis labels in UTC; shift the series into IST so 09:15 reads 09:15
+// (and the day doesn't appear to "end at 09:55" — that was 15:25 IST shown as 09:55 UTC).
+const IST = 5.5 * 3600
 
-export default function Chart({ symbol, levels, onClose }) {
+export default function Chart({ symbol, levels, day, onClose }) {
   const box = useRef(null)
   const [tf, setTf] = useState('5m')
   const [err, setErr] = useState('')
@@ -14,8 +17,12 @@ export default function Chart({ symbol, levels, onClose }) {
     let chart, disposed = false
     ;(async () => {
       const qs = '?tf=' + tf + (levels?.entry ? '&base=' + levels.entry : '')
+        + (day ? '&day=' + encodeURIComponent(day) : '')
       const d = await api('/api/chart/' + encodeURIComponent(symbol) + qs).catch(() => null)
       if (!d || !box.current || disposed) { if (!d) setErr('Could not load chart.'); return }
+      if (!d.candles || !d.candles.length) {
+        setErr(d.reason || 'No candles were recorded for this stock on this day.'); return
+      }
       chart = createChart(box.current, {
         width: box.current.clientWidth, height: 400,
         layout: { background: { color: 'transparent' }, textColor: '#97a4ba' },
@@ -27,7 +34,7 @@ export default function Chart({ symbol, levels, onClose }) {
       })
       const s = chart.addCandlestickSeries({ upColor: '#22c55e', downColor: '#f43f5e',
         wickUpColor: '#22c55e', wickDownColor: '#f43f5e', borderVisible: false })
-      s.setData(d.candles)
+      s.setData(d.candles.map(c => ({ ...c, time: c.time + IST })))
       const line = (price, color, title) => price && s.createPriceLine({
         price: Number(price), color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title })
       line(d.or_high, '#8bbaff', 'OR H'); line(d.or_low, '#8bbaff', 'OR L')
@@ -38,7 +45,7 @@ export default function Chart({ symbol, levels, onClose }) {
       chart._cleanup = () => window.removeEventListener('resize', onResize)
     })()
     return () => { disposed = true; if (chart) { chart._cleanup?.(); chart.remove() } }
-  }, [symbol, tf])
+  }, [symbol, tf, day])
 
   const tvUrl = 'https://www.tradingview.com/chart/?symbol=' + encodeURIComponent(symbol) + '&interval=' + TV_INT[tf]
   return (

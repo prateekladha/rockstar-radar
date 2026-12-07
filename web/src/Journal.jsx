@@ -126,7 +126,7 @@ export default function Journal() {
       </div>
       {replayFor && <Replay symbol={replayFor.symbol} day={data.day}
         onClose={() => setReplayFor(null)} />}
-      {chartFor && <Chart symbol={chartFor.symbol}
+      {chartFor && <Chart symbol={chartFor.symbol} day={chartFor.day || day}
         levels={{ entry: chartFor.entry, stop: chartFor.stop, target: chartFor.target }}
         onClose={() => setChartFor(null)} />}
     </div>

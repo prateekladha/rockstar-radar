@@ -47,6 +47,10 @@ resource "oci_identity_policy" "workloads" {
   statements = [
     "Allow dynamic-group ${var.shared_node_dynamic_group} to read repos in ${local.cpt}",
     "Allow dynamic-group ${var.shared_node_dynamic_group} to read secret-family in ${local.cpt}",
+    # NOTE: the durable tick archive needs NO IAM here — the scanner writes it via a bucket-scoped
+    # Pre-Authenticated Request (PAR) URL (see tickstore.tf), not instance-principal, because the oci
+    # SDK conflicts with fyers-apiv3's aiohttp pin. The PAR is the only credential and it covers the
+    # ticks bucket alone.
     # CI: push/manage images, read secrets for smoke config
     "Allow group ${oci_identity_group.ci.name} to manage repos in ${local.cpt}",
     "Allow group ${oci_identity_group.ci.name} to read secret-family in ${local.cpt}",

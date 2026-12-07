@@ -1,8 +1,26 @@
 # Strategy Solution — the 7 Issues
 
-**Last updated: 2026-12-01**
+**Last updated: 2026-12-07**
 Companion to `docs/SCANNER_ARCHITECTURE_V2.md` (the infra/backbone) and `docs/V2_BUILD_STATUS.md`.
 This doc is the **strategy-logic** half: how each of the 7 issues is solved.
+
+> **Update 2026-12-07** — the ground has shifted since this was written; read the per-issue states
+> below against these facts:
+> - **The Level Engine (the shared foundation, §0) is BUILT and default-ON in prod** (`use_level_engine`,
+>   confluence pricing + the faithful LuxAlgo SMC port). So the §2/§3/§4/§6/§7 items are no longer
+>   blocked on "the Level Engine doesn't exist" — they're now *weight-derivation + validation* work.
+> - **Backtest↔live SMC fidelity is SOLVED.** The OHLC harness under-generated SMC ~10× (close-only
+>   sampling missed intrabar OB-taps); the fix is the **tick-replay backtest** (`tools/backtest_replay.py`
+>   on `radar.replay.replay_stream`, now SMC-tick-faithful) which reproduces realistic density. Combined
+>   capital is modeled by `tools/backtest_combined.py`'s `allocate`/`allocate_split_da`.
+> - **Durable, off-node tick data is wired** (OCI PAR archive; `read_ticks(store=)`), so the weight
+>   derivation can finally run on clean MULTI-DAY data instead of a truncating `kubectl exec`.
+> - **Capital allocation (§4, the ORB-vs-SMC budget half) is built** — a demand-aware per-strategy
+>   split (`capital_split_enabled`, default OFF). The §4 *correlation / combined-risk* rules remain open.
+>
+> So the honest remaining strategy work is: **derive the confluence weights [#2,#3,#6,#7] from the
+> now-faithful multi-day tick-replay, specify the §4 cross-strategy risk rules, and validate — all
+> gated by a backtest + sign-off.** The pipeline to do it now exists; the analysis + decisions don't.
 
 > Honest status legend — only three states, no inflation:
 > - ✅ **SHIPPED** — code merged on prod. (This is almost nothing — see below.)
