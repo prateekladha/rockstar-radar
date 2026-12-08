@@ -123,6 +123,10 @@ EDITABLE_CONFIG = {
     # nearest liquidity, it won't pull it in past this reward:risk (vs the structural stop). 1.0 = never
     # aim to make less than you risk; 0 disables the floor (old behavior, can create sub-1 RR positions).
     'smc_dynamic_target_min_rr': ('num', 0, 100),
+    # Paper realism: effective trading capital = configured capital + today's realised auto P&L, so
+    # sizing/budgets track booked gains/losses like a real broker's margin. ON by default. Does NOT move
+    # the kill-switch loss-% baseline (that stays on the configured capital). Set false for a flat figure.
+    'paper_capital_includes_realized': ('bool', None, None),
     # SMC averaging (default OFF): two half-risk legs sharing stop/target, ONLY on an OB-tap entry (never
     # a sweep — a 2nd dip after a reclaim may be a failing grab). Leg 2 is a limit smc_avg_pullback_frac
     # of the way into the order block. Backtest-gated before enabling.

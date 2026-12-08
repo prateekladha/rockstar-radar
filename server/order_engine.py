@@ -569,6 +569,28 @@ def _day_pnl(db: Session, user: User, pm: dict) -> float:
     return total
 
 
+def _realized_today(db: Session, user: User) -> float:
+    """Today's REALISED auto P&L (closed-today auto/auto_smc orders only — no open mark-to-market).
+    Paper-capital realism input for `_effective_capital`."""
+    from radar.utils import now_ist
+    today = now_ist().date()
+    return sum((o.pnl or 0.0) for o in db.query(Order).filter(
+        Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')), Order.status == 'closed').all()
+        if _ist_date(o.closed_at) == today)
+
+
+def _effective_capital(db: Session, user: User, base: float, sdata: dict, cfg: dict) -> float:
+    """PAPER realism: effective trading capital = configured capital + today's realised auto P&L, so
+    per-trade risk sizing and the per-strategy split track booked gains/losses the way a real broker's
+    margin does (lose → size down, win → size up) instead of always using a flat figure. Gated by
+    `paper_capital_includes_realized` (default ON). NOT used for the kill-switch loss-% baseline — that
+    stays on the configured capital, or the day-P&L threshold would double-count. Floored at 0."""
+    if not bool(sdata.get('paper_capital_includes_realized',
+                          cfg.get('paper_capital_includes_realized', True))):
+        return base
+    return max(0.0, base + _realized_today(db, user))
+
+
 def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: float, pm: dict):
     """Gather account state from the DB and apply `_account_decision`. Returns (block, reason, flatten)."""
     from radar.utils import now_ist
@@ -662,7 +684,8 @@ def _auto_trade(db: Session) -> int:
                        or _in_no_entry_window(sdata, cfg, sim=bool(u.sim_enabled)))
         capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
         risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
-        max_risk = capital * risk_pct / 100 if (capital and risk_pct) else 0
+        capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # paper: + today's realised P&L
+        max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
         # Which signal status this user wants to auto-enter on. RETEST_READY (default) = the safer
         # double-confirmation; CONFIRMED = the aggressive, earlier trigger (fires on the breakout
         # itself, so stocks that never retest still trade).
@@ -704,14 +727,14 @@ def _auto_trade(db: Session) -> int:
         # margin, so a capital-hungry SMC book can't starve ORB (the exact failure we hit — SMC at 100%
         # of buying power, ORB locked out). `committed` from _parity_ctx is the shared total; reseed it
         # to ORB-only when the split is on. Per-trade risk sizing stays on TOTAL capital (unchanged).
-        cap_eff = capital
+        cap_eff = capital_eff
         if gate_on and _split_on(sdata, cfg):
             committed = _committed_for(db, u, 'auto')
             try:   # symmetric release: if SMC has no live setups, ORB may use SMC's idle share too
                 smc_demand = bool((scanners.smc_state(db, u) or {}).get('opportunities'))
             except Exception:
                 smc_demand = True   # unknown -> assume SMC active (ORB keeps only its floor; never over-commit)
-            cap_eff, _ = _split_budgets(sdata, cfg, capital, committed,
+            cap_eff, _ = _split_budgets(sdata, cfg, capital_eff, committed,
                                         _committed_for(db, u, 'auto_smc'),
                                         orb_demand=True, smc_demand=smc_demand)
         for r in rows:
@@ -869,7 +892,8 @@ def _auto_trade_smc(db: Session) -> int:
             min_score = 80
         capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
         risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
-        max_risk = capital * risk_pct / 100 if (capital and risk_pct) else 0
+        capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # paper: + today's realised P&L
+        max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
         if not max_risk:
             continue
         try:
@@ -934,15 +958,15 @@ def _auto_trade_smc(db: Session) -> int:
             committed = _committed_for(db, u, 'auto_smc')
             orb_demand = any(r.get('state') in ('READY', 'CONFIRMED', 'RETEST_READY')
                              for r in (st.get('all') or []))
-            _, smc_capital = _split_budgets(sdata, cfg, capital, _committed_for(db, u, 'auto'),
+            _, smc_capital = _split_budgets(sdata, cfg, capital_eff, _committed_for(db, u, 'auto'),
                                             committed, orb_demand, smc_demand=bool(opps))
         elif gate_on:
             orb_demand = any(r.get('state') in ('READY', 'CONFIRMED', 'RETEST_READY')
                              for r in (st.get('all') or []))
-            smc_capital = max(0.0, capital - _orb_reserve_for_smc(
-                sdata, cfg, capital, now_ist().strftime('%H:%M'), orb_demand))
+            smc_capital = max(0.0, capital_eff - _orb_reserve_for_smc(
+                sdata, cfg, capital_eff, now_ist().strftime('%H:%M'), orb_demand))
         else:
-            smc_capital = capital
+            smc_capital = capital_eff
         # Account-level safety net (same gate as ORB). Flatten on a daily-loss breach, then block new SMC
         # entries for this user. Idempotent with the ORB pass (flatten covers both sources).
         _pm = _price_map(db, u)

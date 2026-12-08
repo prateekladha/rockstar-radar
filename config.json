@@ -54,6 +54,7 @@
   "capital_inr": 100000,
   "max_position_notional_mult": 1.0,
   "risk_pct": 1.0,
+  "paper_capital_includes_realized": true,
   "trading_halted": false,
   "daily_max_loss_pct": 3,
   "max_concurrent_positions": 12,
