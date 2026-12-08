@@ -34,6 +34,9 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 - name: SUPPORT_TELEGRAM_CHAT_ID
   valueFrom: { secretKeyRef: { name: rockstar-secrets, key: support-telegram-chat-id } }
 {{- end }}
+{{- if .Values.valkey.enabled }}
+- { name: VALKEY_URL, value: {{ .Values.valkey.url | default (printf "redis://valkey:%v/0" .Values.valkey.port) | quote }} }
+{{- end }}
 {{- end -}}
 
 {{- define "rockstar.podSecurity" -}}

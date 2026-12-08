@@ -25,6 +25,9 @@ psycopg[binary]>=3.1,<4
 oracledb>=2.2,<3
 # Used for the FYERS refresh-token REST call.
 requests>=2.31,<3
+# Shared cross-pod cache / rate-limit counter (Valkey; redis-py speaks the Valkey protocol). Optional at
+# runtime — broker_orders falls back to an in-process limiter when VALKEY_URL is unset or unreachable.
+redis>=5,<6
 # Load local .env for development (prod injects env via docker).
 python-dotenv>=1,<2
 # NOTE: the OCI SDK is NOT here — it conflicts with fyers-apiv3's aiohttp pin. The secrets-init

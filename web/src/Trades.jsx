@@ -20,6 +20,7 @@ export default function Trades() {
   const [page, setPage] = useState(1)
   const [place, setPlace] = useState(false)
   const [chartFor, setChartFor] = useState(null)
+  const [brokerHealth, setBrokerHealth] = useState(null)   // #12: FYERS circuit state for the banner
   const prevPosIds = useRef(new Set())   // open-position ids seen last poll — to detect a close
   const loadOrdersRef = useRef()         // always the latest loadOrders (current filters/page)
 
@@ -51,6 +52,19 @@ export default function Trades() {
     setOrders(await api('/api/orders?' + p.toString()))
   }
   loadOrdersRef.current = loadOrders
+  const [awaiting, setAwaiting] = useState([])
+  const [awaitMsg, setAwaitMsg] = useState('')   // stale-ticket / funds / cap errors from confirm
+  const loadAwaiting = async () => {
+    try {
+      const r = await api('/api/orders?' + new URLSearchParams({ status: 'awaiting_confirm', mode, page_size: 50 }))
+      setAwaiting((r && r.items) || [])
+    } catch { setAwaiting([]) }
+  }
+  useEffect(() => { loadAwaiting() }, [mode])
+  useEffect(() => {   // #12: poll the broker circuit state so the user sees a FYERS outage/throttle
+    const load = () => api('/api/broker/health').then(setBrokerHealth).catch(() => {})
+    load(); const t = setInterval(load, 15000); return () => clearInterval(t)
+  }, [])
   useEffect(() => { refreshLive() }, [mode])                        // instant first paint
   useStream('trades', mode, applySnap, { fallback: refreshLive })   // then live server push (SSE)
   useEffect(() => { const t = setTimeout(loadOrders, 250); return () => clearTimeout(t) }, [f, sort, page, mode])
@@ -74,12 +88,39 @@ export default function Trades() {
   }
   const onTargetSaved = () => { refreshLive(); loadOrders() }
   const cancel = async (id) => { await api(`/api/orders/${id}/cancel`, { method: 'POST' }); refreshLive(); loadOrders() }
+  // Semi mode: the engine prepared these (awaiting_confirm); the user fires or drops them.
+  const confirmOrder = async (id) => {
+    try { setAwaitMsg(''); await api(`/api/orders/${id}/confirm`, { method: 'POST' }); loadAwaiting(); refreshLive(); loadOrders() }
+    catch (e) { setAwaitMsg(e.message || 'Could not confirm'); loadAwaiting() }
+  }
+  const skipOrder = async (id) => {
+    try { setAwaitMsg(''); await api(`/api/orders/${id}/skip`, { method: 'POST' }); loadAwaiting(); loadOrders() }
+    catch (e) { setAwaitMsg(e.message || 'Could not skip') }
+  }
   const afterPlace = () => { setPlace(false); refreshLive(); loadOrders() }
   if (!pnl || !orders) return <div className="empty">Loading…</div>
   const pages = Math.max(1, Math.ceil(orders.total / orders.page_size))
 
   return (
     <div>
+      {brokerHealth && brokerHealth.state === 'open' && (
+        <div className="banner err" style={{ marginBottom: 12 }}>
+          ⚠️ Broker connection paused ({brokerHealth.reason || 'repeated errors'}) — new auto entries are
+          held{brokerHealth.retry_in ? ` for ~${brokerHealth.retry_in}s` : ''}. Open positions stay protected
+          (stop at the broker + session square-off). This clears automatically when FYERS recovers.
+        </div>
+      )}
+      {brokerHealth && brokerHealth.state === 'degraded' && (
+        <div className="banner toast" style={{ marginBottom: 12 }}>
+          FYERS responding slowly/erroring — retrying. Trading continues; watch for the paused banner.
+        </div>
+      )}
+      {pnl.broker_pnl && (
+        <div className="banner ok" style={{ marginBottom: 12 }}>
+          <b>Broker (FYERS) P&L</b> — realised {money(pnl.broker_pnl.realized)} · unrealised {money(pnl.broker_pnl.unrealized)} ·
+          total <b>{money(pnl.broker_pnl.total)}</b> <span className="dim">(straight from your broker positions)</span>
+        </div>
+      )}
       <div className="kpis k5">
         <div className="kpi"><div className="label">Realised P&L</div><div className="val" style={{ color: pnl.realised >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.realised)}</div><div className="sub">booked · ended sessions</div></div>
         <div className="kpi live"><div className="label">Gross P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_gross ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_gross ?? pnl.running_pnl)}</div><div className="sub">{pnl.sim ? 'practice' : 'this session'} · before charges</div></div>
@@ -88,6 +129,29 @@ export default function Trades() {
         <div className="kpi"><div className="label">Working</div><div className="val">{pnl.working}</div><div className="sub">orders not yet filled</div></div>
       </div>
 
+      {awaiting.length > 0 && (
+        <div className="panel" style={{ marginBottom: 16 }}>
+          <div className="panel-h"><h2>Awaiting your confirmation</h2>
+            <span className="hint">Semi mode — the engine prepared these. Confirm to fire, Skip to drop.</span></div>
+          {awaitMsg && <div className="banner err" style={{ margin: '0 0 12px' }}>{awaitMsg}</div>}
+          <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
+            <table>
+              <thead><tr><th>Symbol</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
+                <th className="num">Stop</th><th className="num">Target</th><th></th></tr></thead>
+              <tbody>
+                {awaiting.map(o => <tr key={o.id}>
+                  <td>{o.symbol}</td><td><span className={'chip ' + (o.side === 'LONG' ? 'CONFIRMED' : 'SHORT')}>{o.side}</span></td>
+                  <td className="num">{o.qty}</td><td className="num">{o.entry}</td>
+                  <td className="num">{o.stop}</td><td className="num">{o.target ?? '—'}</td>
+                  <td><div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                    <button className="btn primary" onClick={() => confirmOrder(o.id)}>Confirm</button>
+                    <button className="btn" onClick={() => skipOrder(o.id)}>Skip</button></div></td>
+                </tr>)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
       {working.length > 0 && (
         <div className="panel" style={{ marginBottom: 16 }}>
           <div className="panel-h"><h2>Working orders</h2>

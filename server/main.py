@@ -257,6 +257,12 @@ def api_get_settings(user: User = Depends(require_user)):
     # set (or that was saved empty by an earlier UI bug, e.g. square_off_time / new_trade_cutoff) shows
     # blank and fails validation. Fall back to the default for those.
     base.update({k: v for k, v in overrides.items() if k in USER_EDITABLE and v not in (None, '')})
+    # exec modes have no config default — surface the EFFECTIVE value (the user's explicit setting, else the
+    # legacy auto_paper_trade fallback) so the UI matches what the engine actually does and a Save can't
+    # silently flip auto off for a user who never opened these dropdowns.
+    from .order_engine import _exec_mode
+    base['orb_exec_mode'] = _exec_mode(user, overrides, load_config(), 'orb')
+    base['smc_exec_mode'] = _exec_mode(user, overrides, load_config(), 'smc')
     return base
 
 

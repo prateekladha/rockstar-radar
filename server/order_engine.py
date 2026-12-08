@@ -212,7 +212,7 @@ def _cap_qty(qty: int, entry: float, capital: float, cfg: dict) -> int:
 
 
 def _gate_entry(cfg: dict, *, app_id, token, side, fy_symbol, qty, entry, turnover_cr,
-                committed: float, paper_capital: float | None = None):
+                committed: float, paper_capital: float | None = None, margin_cap: float | None = None):
     """All pre-placement parity gates for ONE candidate. Returns the ₹ margin to reserve for it
     (0.0 when the margin gate is off), or None to SKIP the entry.
     Gates: liquidity sanity (notional vs daily turnover), margin fundability, and the intraday-leverage
@@ -238,6 +238,8 @@ def _gate_entry(cfg: dict, *, app_id, token, side, fy_symbol, qty, entry, turnov
     if lev is not None and lev < float(cfg.get('intraday_leverage_floor', 1.0) or 1.0):
         return None
     avail = float(paper_capital) if paper_capital is not None else mg['margin_avail']
+    if margin_cap is not None:   # point 3: cap CUMULATIVE margin blocked at pct% of broker funds (live)
+        avail = min(avail, float(margin_cap))
     if not _fundable(mg['margin_total'], avail, committed):
         return None
     return mg['margin_total']
@@ -591,6 +593,85 @@ def _effective_capital(db: Session, user: User, base: float, sdata: dict, cfg: d
     return max(0.0, base + _realized_today(db, user))
 
 
+def _live_margin_cap(u: User, sdata: dict, cfg: dict, app_id, token) -> float | None:
+    """Point-3 cap (MARGIN-BLOCKED semantics, per the user): for a LIVE user, the TOTAL broker margin
+    blocked across their live auto positions must stay within `max_broker_capital_pct`% of the broker's
+    ACTUAL available funds. Returns that ₹ ceiling, or None (no cap) for paper / 100% / unreadable funds
+    (the per-order margin gate still bounds exposure). Threaded into _gate_entry, which refuses an entry
+    once `committed + its margin` would exceed this — so it caps cumulative margin, not risk sizing."""
+    if getattr(u, 'trading_mode', 'paper') != 'live' or not (app_id and token):
+        return None
+    pct = float(sdata.get('max_broker_capital_pct', cfg.get('max_broker_capital_pct', 100)) or 100)
+    if pct >= 100:
+        return None
+    try:
+        from . import broker_orders
+        return max(0.0, float(broker_orders.fetch_funds(app_id, token)) * pct / 100.0)
+    except Exception:
+        return None
+
+
+def _exec_mode(u: User, sdata: dict, cfg: dict, strat: str) -> str:
+    """Per-strategy execution mode: 'manual' (engine doesn't auto-trade it — you place it), 'semi' (engine
+    prepares the order as awaiting_confirm; you tap Confirm), or 'auto' (engine fires). The user's EXPLICIT
+    per-strategy setting wins; when unset it falls back to the user's LEGACY auto flag (auto_paper_trade,
+    AND auto_trade_smc for SMC) so existing users keep their exact behaviour now that auto_paper_trade is
+    no longer the master gate. (There is no config default for the modes, so this fallback governs.)"""
+    key = 'orb_exec_mode' if strat == 'orb' else 'smc_exec_mode'
+    m = sdata.get(key, cfg.get(key))
+    if m in ('manual', 'semi', 'auto'):
+        return m
+    auto = bool(getattr(u, 'auto_paper_trade', 0))
+    if strat == 'smc':
+        auto = auto and bool(sdata.get('auto_trade_smc', cfg.get('auto_trade_smc', True)))
+    return 'auto' if auto else 'manual'
+
+
+def _place_auto_order(db: Session, u: User, *, symbol, side, qty, entry, stop, target, order_type,
+                      source, margin_used, note, sdata, cfg, app_id=None, token=None, exec_mode='auto'):
+    """The ONE bridge from an auto signal to an order. By exec_mode:
+      * 'auto' — fire now: a REAL FYERS order when the user opted into live auto AND has a live broker with
+        a fresh token; else a PAPER (simulated) order. Paper behaviour is byte-for-byte unchanged.
+      * 'semi' — create the order as `awaiting_confirm` and DO NOT hit the broker (or the paper fill) until
+        the user taps Confirm (see /api/orders/<id>/confirm). The live/paper nature is still decided here.
+    SAFETY (real money): B1 — a LIVE order (fired now, or on later confirm) REQUIRES a protective stop; a
+    no-stop live order is refused. The row is added+flushed before the broker call so the broker id is
+    recorded on it (the reconciliation anchor). Returns the Order; a live rejection marks status='rejected'.
+    LIVE vs paper is decided solely by the user's own `trading_mode` (the existing paper|live switch) —
+    there is no separate opt-in flag."""
+    live = (getattr(u, 'trading_mode', 'paper') == 'live'
+            and bool(app_id) and bool(token) and not u.sim_enabled)
+    if live and not stop:
+        return None   # B1: never place a live order without a protective stop
+    semi = (exec_mode == 'semi')
+    o = Order(user_id=u.id, symbol=symbol, side=side, qty=qty, entry=entry, stop=stop, target=target,
+              status=('awaiting_confirm' if semi else 'pending'), order_type=order_type,
+              mode=('live' if live else 'paper'), sim=1 if u.sim_enabled else 0, source=source,
+              margin_used=margin_used, note=note)
+    db.add(o)
+    if live and not semi:   # semi waits for the user's Confirm before the broker call
+        from .broker_orders import place_live_order, OrderError
+        db.flush()
+        try:
+            o.broker_order_id = place_live_order(app_id, token, symbol=_fy_symbol(symbol), side=side,
+                                                 qty=qty, entry=entry, stop=stop, target=target,
+                                                 order_type=order_type, bracket=False,  # B1: app-managed legs on fill
+                                                 order_tag=f'rr{o.id}')                  # B4: orphan-reconcile key
+            o.note = (note + f' [LIVE {o.broker_order_id}]')[:255]
+        except OrderError as e:
+            o.status = 'rejected'
+            o.note = (note + f' [LIVE REJECTED: {str(e)[:80]}]')[:255]
+    elif semi:   # #1: ping the user on Telegram that a signal is waiting for their Confirm (best-effort)
+        try:
+            from . import notifications
+            notifications.notify_awaiting_confirm(
+                db, u, symbol=watchpins.bare(symbol), side=side, qty=qty, entry=entry, stop=stop,
+                target=target, strategy=('SMC' if source == 'auto_smc' else 'ORB'))
+        except Exception:
+            pass
+    return o
+
+
 def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: float, pm: dict):
     """Gather account state from the DB and apply `_account_decision`. Returns (block, reason, flatten)."""
     from radar.utils import now_ist
@@ -617,9 +698,52 @@ def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: floa
         recent_pnls=[o.pnl or 0.0 for o in closed_today], pause_after=int(g('consecutive_loss_pause', 0) or 0))
 
 
+def _flatten_user_live(db: Session, user: User, reason: str) -> int:
+    """B3: close all open LIVE auto positions + cancel working LIVE orders for a user AT THE BROKER on a
+    kill-switch breach (daily loss). Best-effort per order: a broker failure is noted and the kill-switch
+    still blocks new entries. Realised P&L is reconciled from the broker by _sync_live."""
+    from .broker_orders import square_off_live, cancel_live_order, OrderError
+    from .crypto import decrypt
+    rows = (db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
+                                   Order.status.in_(('open', 'pending')), Order.mode == 'live').all())
+    if not rows:
+        return 0
+    try:
+        own = scanners._own_broker(db, user)
+        app_id = own.app_id if own else None
+        token = (decrypt(own.token_enc) if (own and own.token_enc
+                 and scanners._token_is_fresh_today(own)) else None)
+    except Exception:
+        app_id = token = None
+    n = 0
+    for o in rows:
+        try:
+            if not (app_id and token):
+                raise OrderError('no fresh broker token for live flatten')
+            if o.status == 'pending':
+                if o.broker_order_id:
+                    cancel_live_order(app_id, token, o.broker_order_id)
+                o.status = 'cancelled'
+            else:
+                square_off_live(app_id, token, symbol=_fy_symbol(o.symbol), side=o.side, qty=o.qty)
+                for bid in (o.stop_order_id, o.target_order_id):   # cancel orphaned B1 legs
+                    if bid:
+                        try:
+                            cancel_live_order(app_id, token, bid)
+                        except OrderError:
+                            pass
+                o.status = 'closed'
+            o.closed_at = datetime.utcnow()
+            o.note = (f'Kill-switch flatten (LIVE): {reason}')[:255]
+            n += 1
+        except OrderError as e:
+            o.note = ((o.note or '') + f' [KILL-SWITCH LIVE FLATTEN FAILED: {str(e)[:50]}]')[:255]
+    return n
+
+
 def _flatten_user_auto(db: Session, user: User, pm: dict, cfg: dict, reason: str) -> int:
-    """Kill-switch flatten: market-close all open auto PAPER positions for a user + cancel their pending.
-    (Live positions flatten via square_off_live — a Phase-0 piece, not wired here.)"""
+    """Kill-switch flatten: market-close all open auto positions for a user + cancel their pending — PAPER
+    simulated here, LIVE closed at the broker via _flatten_user_live (B3)."""
     slip = cfg.get('paper_slippage_bps', 0)
     n = 0
     for o in db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
@@ -633,6 +757,7 @@ def _flatten_user_auto(db: Session, user: User, pm: dict, cfg: dict, reason: str
             px, _ = _exit_capped_at_stop(o, px)
             mark_closed(o, px, note=f'Kill-switch flatten: {reason}', reason='killswitch')
         n += 1
+    n += _flatten_user_live(db, user, reason)   # B3: close LIVE positions at the broker too
     return n
 
 
@@ -648,7 +773,7 @@ def _auto_trade(db: Session) -> int:
     Race-safe: a position closed here is marked 'closed' and skipped by the stop/target pass. Paper
     only — no real money. Returns the number of entries + exits made."""
     from radar.utils import load_config, now_ist
-    users = db.query(User).filter(User.auto_paper_trade == 1).all()
+    users = db.query(User).all()   # auto is gated per-strategy by exec_mode (manual=skip) + trading_mode
     if not users:
         return 0
     cfg = load_config()
@@ -677,8 +802,12 @@ def _auto_trade(db: Session) -> int:
         open_auto = {watchpins.bare(o.symbol): o for o in db.query(Order)
                      .filter_by(user_id=u.id, source='auto', status='open').all()}
         pending_auto = {watchpins.bare(o.symbol) for o in db.query(Order)
-                        .filter_by(user_id=u.id, source='auto', status='pending').all()}
+                        .filter(Order.user_id == u.id, Order.source == 'auto',
+                                Order.status.in_(('pending', 'awaiting_confirm'))).all()}
         sdata = (u.settings.data if u.settings else {}) or {}
+        orb_mode = _exec_mode(u, sdata, cfg, 'orb')
+        if orb_mode == 'manual':
+            continue   # user trades ORB manually — the engine doesn't generate ORB orders
         entries_off = (_entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled))
                        or _before_session_open(sdata, cfg, sim=bool(u.sim_enabled))
                        or _in_no_entry_window(sdata, cfg, sim=bool(u.sim_enabled)))
@@ -704,6 +833,7 @@ def _auto_trade(db: Session) -> int:
                 continue   # margin gate on but can't read broker -> skip this user's real auto entries
             app_id, token, committed, blocked_manual = ctx
             gate_on = True
+        margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
         # Don't re-enter a symbol that already took a STOP (~ -1R) today — the GROWW case: ORB entered,
         # stopped out, then re-entered the SAME setup (identical 225.6->226.17) and stopped again, two
         # -1.25R losers. Mirrors the SMC block (smc_block_reentry_after_stop). Config-gated (default on).
@@ -811,16 +941,17 @@ def _auto_trade(db: Session) -> int:
                         mu = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                          fy_symbol=_fy_symbol(r.get('symbol')), qty=lq, entry=lpx,
                                          turnover_cr=r.get('turnover_cr'), committed=committed,
-                                         paper_capital=cap_eff)
+                                         paper_capital=cap_eff, margin_cap=margin_cap)
                         if mu is None:
                             continue
                         committed += mu
                     leg = 'leg 2/2 (avg-in)' if ltype == 'limit' else 'leg 1/2'
-                    db.add(Order(user_id=u.id, symbol=sym, side=side, qty=lq, entry=lpx, stop=stop,
-                                 target=target, status='pending', order_type=ltype, mode='paper',
-                                 sim=1 if u.sim_enabled else 0, source='auto', margin_used=mu,
-                                 note=f'Auto paper trade — algo {state} {leg} ({today}).'))
-                    placed += 1
+                    lo = _place_auto_order(db, u, symbol=sym, side=side, qty=lq, entry=lpx, stop=stop,
+                                           target=target, order_type=ltype, source='auto', margin_used=mu,
+                                           note=f'Auto trade — algo {state} {leg} ({today}).',
+                                           sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=orb_mode)
+                    if lo is not None and lo.status != 'rejected':
+                        placed += 1
                 if placed:
                     pending_auto.add(sym)
                     changed += 1
@@ -834,16 +965,17 @@ def _auto_trade(db: Session) -> int:
                 margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                           fy_symbol=_fy_symbol(r.get('symbol')), qty=qty, entry=entry,
                                           turnover_cr=r.get('turnover_cr'), committed=committed,
-                                          paper_capital=cap_eff)
+                                          paper_capital=cap_eff, margin_cap=margin_cap)
                 if margin_used is None:
                     continue   # not fundable / no intraday leverage / too illiquid -> skip
                 committed += margin_used
-            db.add(Order(user_id=u.id, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
-                         target=target, status='pending', order_type='market', mode='paper',
-                         sim=1 if u.sim_enabled else 0, source='auto', margin_used=margin_used,
-                         note=f'Auto paper trade — algo {state} ({today}).'))
-            pending_auto.add(sym)
-            changed += 1
+            o = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
+                                  target=target, order_type='market', source='auto',
+                                  margin_used=margin_used, note=f'Auto trade — algo {state} ({today}).',
+                                  sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=orb_mode)
+            if o is not None and o.status != 'rejected':
+                pending_auto.add(sym)
+                changed += 1
     if changed:
         db.commit()
     return changed
@@ -854,11 +986,12 @@ def _auto_trade_smc(db: Session) -> int:
     For each user who has auto-trade ON (admin master switch) AND opted into SMC
     (settings.auto_trade_smc), enter a fresh high-conviction setup: LONG in a discount zone / SHORT
     in a premium zone, ONLY when price is inside a fresh order block and the net R:R clears the 2:1
-    gate. Sized by the user's risk; one entry per symbol/day shared with the ORB strategy. Paper
-    only — live never auto-fires. Stop/target exits and the session square-off run through the same
-    machinery as every other paper order. Returns the number of entries made."""
+    gate. Sized by the user's risk; one entry per symbol/day shared with the ORB strategy. Execution per
+    smc_exec_mode (manual/semi/auto); real vs paper per the user's trading_mode. Stop/target exits and the
+    session square-off run through the same machinery (paper via process_paper, live via _sync_live /
+    _square_off_live). Returns the number of entries made."""
     from radar.utils import load_config, now_ist
-    users = db.query(User).filter(User.auto_paper_trade == 1).all()
+    users = db.query(User).all()   # auto is gated per-strategy by exec_mode (manual=skip) + trading_mode
     if not users:
         return 0
     cfg = load_config()
@@ -867,8 +1000,9 @@ def _auto_trade_smc(db: Session) -> int:
     changed = 0
     for u in users:
         sdata = (u.settings.data if u.settings else {}) or {}
-        if not bool(sdata.get('auto_trade_smc', cfg.get('auto_trade_smc', False))):
-            continue
+        smc_mode = _exec_mode(u, sdata, cfg, 'smc')
+        if smc_mode == 'manual':
+            continue   # user trades SMC manually — the engine doesn't generate SMC orders
         # Session-end entry cutoff (default 14:30): SMC is entry-only here (stop/target/square-off
         # handle exits), so past the cutoff there is nothing to do for this user.
         if _entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled)):
@@ -912,6 +1046,7 @@ def _auto_trade_smc(db: Session) -> int:
                                          cfg.get('smc_dynamic_target_min_rr', 1.0)) or 0)
             opp_by = {watchpins.bare(o.get('symbol') or ''): o for o in opps}
             tgt_changed = False
+            live_mods: list[Order] = []   # LIVE positions whose broker target leg must be re-aimed
             for p in (db.query(Order).filter(Order.user_id == u.id, Order.source == 'auto_smc',
                                               Order.status == 'open').all()):
                 o = opp_by.get(watchpins.bare(p.symbol))
@@ -923,12 +1058,18 @@ def _auto_trade_smc(db: Session) -> int:
                         (p.side == 'LONG' and nt > ref) or (p.side == 'SHORT' and nt < ref)):
                     p.target = nt
                     tgt_changed = True
+                    if p.mode == 'live' and p.target_order_id and not u.sim_enabled:
+                        live_mods.append(p)
             if tgt_changed:
                 db.commit()
+            # A DB-only target change leaves a LIVE position with its OLD target leg still working at the
+            # broker — so the dynamic target would do nothing for real money. Move the real leg too (#6).
+            if live_mods:
+                _modify_live_targets(db, u, live_mods)
         # Symbols already held by EITHER auto strategy — never stack the same stock.
         held = {watchpins.bare(o.symbol) for o in db.query(Order)
                 .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
-                        Order.status.in_(('pending', 'open'))).all()}
+                        Order.status.in_(('pending', 'open', 'awaiting_confirm'))).all()}
         # Don't re-enter a symbol that already took a STOP (~ -1R) today: the 2026-11-23 run showed
         # repeated same-symbol stop-outs (KALYANKJIL ×4 ≈ -₹7.8k, SOLARINDS ×3, …) were the bulk of the
         # losing bucket. Blocking re-entry after a stop cuts that churn. Config-gated (default on).
@@ -950,6 +1091,7 @@ def _auto_trade_smc(db: Session) -> int:
                 continue
             app_id, token, committed, blocked_manual = ctx
             gate_on = True
+        margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
         # Capital allocation between SMC and ORB. Preferred: the per-strategy SPLIT — SMC funds against
         # its OWN fixed share + its OWN committed margin, so it can neither starve ORB nor be starved by
         # it (fixes the SMC-at-100%-of-buying-power lockout). Legacy fallback (split off): the wall-clock
@@ -1029,16 +1171,18 @@ def _auto_trade_smc(db: Session) -> int:
                         mu = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                          fy_symbol=_fy_symbol(o.get('symbol')), qty=lq, entry=lpx,
                                          turnover_cr=o.get('turnover_cr'), committed=committed,
-                                         paper_capital=smc_capital)
+                                         paper_capital=smc_capital, margin_cap=margin_cap)
                         if mu is None:
                             continue
                         committed += mu
                     leg = 'leg 2/2 (avg-in)' if ltype == 'limit' else 'leg 1/2'
-                    db.add(Order(user_id=u.id, symbol=sym, side=side, qty=lq, entry=lpx, stop=stop,
-                                 target=target, status='pending', order_type=ltype, mode='paper',
-                                 sim=1 if u.sim_enabled else 0, source='auto_smc', margin_used=mu,
-                                 note=f'Auto SMC trade — {side} score {score} {leg} ({today}).'))
-                    placed += 1
+                    lo = _place_auto_order(db, u, symbol=sym, side=side, qty=lq, entry=lpx, stop=stop,
+                                           target=target, order_type=ltype, source='auto_smc',
+                                           margin_used=mu,
+                                           note=f'Auto SMC trade — {side} score {score} {leg} ({today}).',
+                                           sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=smc_mode)
+                    if lo is not None and lo.status != 'rejected':
+                        placed += 1
                 if placed:
                     held.add(sym)
                     changed += 1
@@ -1052,7 +1196,7 @@ def _auto_trade_smc(db: Session) -> int:
                 margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                           fy_symbol=_fy_symbol(o.get('symbol')), qty=qty, entry=entry,
                                           turnover_cr=o.get('turnover_cr'), committed=committed,
-                                          paper_capital=smc_capital)
+                                          paper_capital=smc_capital, margin_cap=margin_cap)
                 if margin_used is None:
                     continue
                 committed += margin_used
@@ -1061,10 +1205,13 @@ def _auto_trade_smc(db: Session) -> int:
                         else 'ATR stop')
             order_target = None if runner else target
             exit_note = 'let-run (stop/square-off)' if runner else f'target {target}'
-            smc_order = Order(user_id=u.id, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
-                              target=order_target, status='pending', order_type='market', mode='paper',
-                              sim=1 if u.sim_enabled else 0, source='auto_smc', margin_used=margin_used,
-                              note=f'Auto SMC trade — {side} score {score}, R:R {rr}, {stop_src}, {exit_note} ({today}).')
+            smc_order = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
+                                          target=order_target, order_type='market', source='auto_smc',
+                                          margin_used=margin_used,
+                                          note=f'Auto SMC trade — {side} score {score}, R:R {rr}, {stop_src}, {exit_note} ({today}).',
+                                          sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=smc_mode)
+            if smc_order is None or smc_order.status == 'rejected':
+                continue   # live refused (no stop) or broker-rejected — don't mark held
             try:   # log the confluence snapshot at entry (training data for the auto-trade path)
                 from . import trade_features
                 if o.get('confluence'):
@@ -1072,7 +1219,6 @@ def _auto_trade_smc(db: Session) -> int:
                                                                'side': side, 'score': score})
             except Exception:
                 pass
-            db.add(smc_order)
             held.add(sym)
             changed += 1
     if changed:
@@ -1132,6 +1278,73 @@ def _square_off_paper(db: Session) -> int:
     return changed
 
 
+def _square_off_live(db: Session) -> int:
+    """B2: actively force-flat every open LIVE auto position + cancel every working LIVE auto order at the
+    per-user square-off cutoff (or on feed close) — the app exits AT THE BROKER (square_off_live /
+    cancel_live_order), never relying on FYERS MIS auto-square alone (which can't honour our cutoff).
+    Mirrors _square_off_paper. Idempotent: re-runs each tick, a closed row is skipped, and a broker
+    failure is noted and retried next tick. Realised P&L is reconciled from the broker by _sync_live."""
+    from radar.utils import now_ist, load_config
+    from .broker_orders import square_off_live, cancel_live_order, OrderError
+    from .crypto import decrypt
+    cfg = load_config()
+    orders = (db.query(Order).filter_by(mode='live', sim=0)
+              .filter(Order.source.in_(('auto', 'auto_smc')), Order.status.in_(('open', 'pending'))).all())
+    if not orders:
+        return 0
+    now_hhmm = now_ist().strftime('%H:%M')
+    by_user: dict[int, list[Order]] = {}
+    for o in orders:
+        by_user.setdefault(o.user_id, []).append(o)
+    changed = 0
+    for uid, uorders in by_user.items():
+        user = db.get(User, uid)
+        if user is None:
+            continue
+        sdata = (user.settings.data or {}) if user.settings else {}
+        cutoff = str(sdata.get('square_off_time', cfg.get('square_off_time', '15:15')) or '15:15')
+        try:
+            st = scanners.radar_state(db, user)
+        except Exception:
+            st = {}
+        feed_closed = bool(st.get('session_closed')) or 'complete' in (st.get('feed_health') or '').lower()
+        if not (now_hhmm >= cutoff or feed_closed):
+            continue
+        try:
+            own = scanners._own_broker(db, user)
+            app_id = own.app_id if own else None
+            token = (decrypt(own.token_enc) if (own and own.token_enc
+                     and scanners._token_is_fresh_today(own)) else None)
+        except Exception:
+            app_id = token = None
+        if not (app_id and token):
+            continue   # can't reach broker this tick — retry next tick; FYERS MIS auto-square is the backstop
+        for o in uorders:
+            try:
+                if o.status == 'pending':
+                    if o.broker_order_id:
+                        cancel_live_order(app_id, token, o.broker_order_id)
+                    o.status = 'cancelled'
+                    o.note = ((o.note or '') + ' [LIVE cancelled @ square-off]')[:255]
+                else:
+                    square_off_live(app_id, token, symbol=_fy_symbol(o.symbol), side=o.side, qty=o.qty)
+                    for bid in (o.stop_order_id, o.target_order_id):   # cancel orphaned B1 legs
+                        if bid:
+                            try:
+                                cancel_live_order(app_id, token, bid)
+                            except OrderError:
+                                pass
+                    o.status = 'closed'
+                    o.note = ((o.note or '') + ' [LIVE squared off @ cutoff]')[:255]
+                o.closed_at = datetime.utcnow()
+                changed += 1
+            except OrderError as e:
+                o.note = ((o.note or '') + f' [LIVE square-off FAILED: {str(e)[:50]}]')[:255]
+    if changed:
+        db.commit()
+    return changed
+
+
 def _square_off_sim(db: Session) -> int:
     """Flat-by-close for the simulation: when a user's one-pass sim session has ENDED (the sim feed
     reports session_closed, i.e. sim-time passed sim_end), force-close any still-open SIM positions at
@@ -1186,7 +1399,7 @@ def tick(db: Session, live_sync: bool = True) -> int:
               .filter(Order.status.in_(('pending', 'open')))
               .all())
     if not active:
-        return created + _square_off_paper(db) + _square_off_sim(db)
+        return created + _square_off_paper(db) + _square_off_live(db) + _square_off_sim(db)
     by_user: dict[int, list[Order]] = {}
     for o in active:
         by_user.setdefault(o.user_id, []).append(o)
@@ -1211,7 +1424,7 @@ def tick(db: Session, live_sync: bool = True) -> int:
                 print(f'live order sync skipped (user {user_id}): {e}')
     if changed:
         db.commit()
-    return created + changed + _square_off_paper(db) + _square_off_sim(db)
+    return created + changed + _square_off_paper(db) + _square_off_live(db) + _square_off_sim(db)
 
 
 async def run_order_engine() -> None:
@@ -1234,6 +1447,12 @@ async def run_order_engine() -> None:
                     passes += 1
                     # Tight cadence for precise auto entry/exit; live broker sync throttled (~20s).
                     await asyncio.to_thread(tick, db, passes % 4 == 0)
+                    if market and passes % 12 == 1:   # ~every 60s: keep live Order WebSockets connected
+                        try:
+                            from .order_ws import sync_order_sockets
+                            await asyncio.to_thread(sync_order_sockets, db)
+                        except Exception as e:
+                            print(f'[order-engine] order-ws sync error: {e}')
             finally:
                 db.close()
         except Exception as e:
@@ -1241,9 +1460,59 @@ async def run_order_engine() -> None:
         await asyncio.sleep(5)
 
 
+def _place_protective_legs(app_id, token, o: Order) -> bool:
+    """B1: after a LIVE entry fills, place the real protective STOP (SL-market) + TARGET (limit) orders at
+    the broker so the position always has a guaranteed stop — independent of any FYERS bracket. Idempotent:
+    skips if the stop leg already exists. On a stop-leg failure the position is left UNPROTECTED and this
+    retries next sync (the kill-switch / square-off are the backstop); the failure is noted."""
+    from .broker_orders import place_exit_leg, OrderError
+    if o.stop_order_id or not o.stop:
+        return bool(o.stop_order_id)
+    sym = _fy_symbol(o.symbol)
+    try:
+        o.stop_order_id = place_exit_leg(app_id, token, symbol=sym, pos_side=o.side, qty=o.qty,
+                                         kind='stop', price=o.stop)
+    except OrderError as e:
+        o.note = ((o.note or '') + f' [STOP LEG FAILED: {str(e)[:50]}]')[:255]
+        return False
+    if o.target and not o.target_order_id:
+        try:
+            o.target_order_id = place_exit_leg(app_id, token, symbol=sym, pos_side=o.side, qty=o.qty,
+                                               kind='target', price=o.target)
+        except OrderError as e:
+            o.note = ((o.note or '') + f' [TARGET LEG FAILED: {str(e)[:40]}]')[:255]
+    return True
+
+
+def _modify_live_targets(db: Session, user: User, positions: list[Order]) -> None:
+    """#6: re-aim the real broker TARGET leg for each LIVE position whose target just changed (dynamic
+    target, or a manual edit). The target leg is a type-1 limit; move its limitPrice to the new target.
+    A broker rejection is noted on the row and retried next pass — the structural stop leg is unchanged,
+    so the position stays protected meanwhile."""
+    from .broker_orders import modify_live_order, OrderError
+    from .crypto import decrypt
+    try:
+        own = scanners._own_broker(db, user)
+        app_id = own.app_id if own else None
+        token = (decrypt(own.token_enc) if (own and own.token_enc
+                 and scanners._token_is_fresh_today(own)) else None)
+    except Exception:
+        app_id = token = None
+    if not (app_id and token):
+        return   # can't reach broker this pass — retry next; the stop leg still protects the position
+    for p in positions:
+        try:
+            modify_live_order(app_id, token, p.target_order_id, order_type=1, limit_price=float(p.target))
+        except OrderError as e:
+            p.note = ((p.note or '') + f' [TARGET MODIFY FAILED: {str(e)[:40]}]')[:255]
+    db.commit()
+
+
 def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
-    """Read-only reconcile of the user's LIVE orders against their broker. Never places an order."""
-    from .broker_orders import fetch_orderbook, fetch_positions, OrderError
+    """Reconcile the user's LIVE orders against their broker: detect entry fills, place B1 protective legs
+    on fill, and resolve the OCO (whichever of stop/target fills closes the position; the other is cancelled)."""
+    from .broker_orders import (fetch_orderbook, fetch_positions, cancel_live_order,
+                                 invalidate_funds, OrderError)
     own = scanners._own_broker(db, user)
     if own is None or not own.token_enc or not scanners._token_is_fresh_today(own):
         return 0
@@ -1255,6 +1524,35 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
         return 0
     changed = 0
     net_by_symbol = None
+
+    # B4: adopt orphans — a live row whose place call failed/timed out but whose order IS at the broker
+    # (matched by our orderTag rr<id>) gets its broker_order_id recovered, so it's synced + protected
+    # instead of leaving a real position unmanaged. We must also look at TODAY'S REJECTED live rows (a
+    # timed-out place marks the row 'rejected', and those are NOT in the pending/open set passed in).
+    tag_to_oid = {v['tag']: bid for bid, v in book.items() if v.get('tag')}
+    candidates = list(orders)
+    if tag_to_oid:
+        from radar.utils import now_ist
+        today = now_ist().date()
+        candidates += [o for o in db.query(Order).filter(
+            Order.user_id == user.id, Order.mode == 'live', Order.broker_order_id.is_(None),
+            Order.status == 'rejected').all() if o.created_at and _ist_date(o.created_at) == today]
+    for o in candidates:
+        if o.broker_order_id is None and o.mode == 'live' and o.status in ('pending', 'rejected'):
+            bid = tag_to_oid.get(f'rr{o.id}')
+            if bid:
+                o.broker_order_id = bid
+                o.status = 'pending'          # next sync picks up the fill + attaches protective legs
+                o.note = ((o.note or '') + f' [ORPHAN ADOPTED {bid}]')[:255]
+                changed += 1
+
+    def _cancel(bid):
+        if bid:
+            try:
+                cancel_live_order(own.app_id, token, bid)
+            except OrderError:
+                pass
+
     for o in orders:
         info = book.get(o.broker_order_id) if o.broker_order_id else None
         if o.status == 'pending' and info:
@@ -1263,21 +1561,42 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
                 o.status = 'open'
                 o.fill_price = info.get('traded_price') or o.entry
                 o.filled_at = datetime.utcnow()
+                _place_protective_legs(own.app_id, token, o)   # B1: guaranteed stop the moment we're in
                 changed += 1
             elif st == 'cancelled':
                 o.status = 'cancelled'; changed += 1
             elif st == 'rejected':
                 o.status = 'rejected'; changed += 1
         elif o.status == 'open':
-            # The broker's bracket may have squared this off. Detect via net position == 0.
-            if net_by_symbol is None:
-                try:
-                    net_by_symbol = fetch_positions(own.app_id, token)
-                except OrderError:
-                    net_by_symbol = {}
-            net = net_by_symbol.get(watchpins.bare(o.symbol))
-            if net is not None and net.get('net_qty') == 0:
-                exit_px = net.get('last_price') or o.target or o.fill_price or o.entry
-                mark_closed(o, exit_px, note='Closed on broker (bracket stop/target).')
-                changed += 1
+            # B1 was placed but a leg may still be missing (earlier failure) — retry.
+            if not o.stop_order_id:
+                _place_protective_legs(own.app_id, token, o)
+            # OCO: if the stop or target leg filled, the position is closed; cancel the sibling.
+            stop_i = book.get(o.stop_order_id) if o.stop_order_id else None
+            tgt_i = book.get(o.target_order_id) if o.target_order_id else None
+            if stop_i and stop_i.get('status') == 'filled':
+                mark_closed(o, stop_i.get('traded_price') or o.stop, note='Stopped out (protective stop leg).',
+                            reason='stop'); _cancel(o.target_order_id); changed += 1
+            elif tgt_i and tgt_i.get('status') == 'filled':
+                mark_closed(o, tgt_i.get('traded_price') or o.target, note='Target hit (protective target leg).',
+                            reason='target'); _cancel(o.stop_order_id); changed += 1
+            else:
+                # Fallback: broker shows the position flat (manual/MIS square-off) -> close + cancel legs.
+                if net_by_symbol is None:
+                    try:
+                        net_by_symbol = fetch_positions(own.app_id, token)
+                    except OrderError:
+                        net_by_symbol = {}
+                net = net_by_symbol.get(watchpins.bare(o.symbol))
+                if net is not None and net.get('net_qty') == 0:
+                    mark_closed(o, net.get('last_price') or o.fill_price or o.entry,
+                                note='Closed at broker (position flat).')
+                    _cancel(o.stop_order_id); _cancel(o.target_order_id); changed += 1
+    if changed:
+        invalidate_funds(own.app_id)   # a fill/exit moved buying power — next sizing reads it fresh
+    try:   # warm the cross-pod broker-P&L cache (TTL-gated — ~one positions call per 45s, web reads cache)
+        from .broker_orders import broker_pnl_snapshot
+        broker_pnl_snapshot(own.app_id, token)
+    except OrderError:
+        pass
     return changed

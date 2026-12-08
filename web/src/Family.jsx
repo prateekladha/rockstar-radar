@@ -35,7 +35,7 @@ export default function Family() {
         {msg && <div className="banner ok">{msg}</div>}
         <div className="tbl-wrap" style={{ maxHeight: 'none', marginBottom: 18 }}>
           <table>
-            <thead><tr><th>Member</th><th>Role</th><th>Trading</th><th>Auto-trade</th><th>Status</th><th></th></tr></thead>
+            <thead><tr><th>Member</th><th>Role</th><th>Trading</th><th>Status</th><th></th></tr></thead>
             <tbody>
               {data.members.map(m => (
                 <tr key={m.id}>
@@ -52,9 +52,6 @@ export default function Family() {
                         <button type="button" className={'seg' + (m.trading_mode === 'live' ? ' on' : '')} style={{ flex: 'none', padding: '5px 10px' }} onClick={() => setMember(m.id, { trading_mode: 'live' })}>Live</button>
                       </div>
                     : <span className={'chip ' + (m.trading_mode === 'live' ? 'SHORT' : '')}>{m.trading_mode === 'live' ? 'Live' : 'Paper'}</span>}</td>
-                  <td>{data.can_manage
-                    ? <label className="toggle"><input type="checkbox" checked={!!m.auto_paper_trade} onChange={e => setMember(m.id, { auto_paper_trade: e.target.checked })} /><span></span></label>
-                    : <span className="chip">{m.auto_paper_trade ? 'on' : 'off'}</span>}</td>
                   <td>{m.pending ? <span className="chip WATCH">pending invite</span>
                     : <span className="chip CONFIRMED">active</span>}</td>
                   <td className="num">{data.can_manage && !m.is_me && !m.is_owner

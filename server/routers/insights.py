@@ -95,6 +95,8 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
         'total_r': round(sum(rs), 2),
         'realised': pnl['realised'], 'running_pnl': pnl['running_pnl'],
         'running_pnl_gross': pnl.get('running_pnl_gross'), 'running_pnl_net': pnl.get('running_pnl_net'),
+        'broker_pnl': pnl.get('broker_pnl'),   # live truth from FYERS (realized/unrealized/net), cache-only
+
         'sim': pnl['sim'],
         'open': pnl['open'],
         'long': by_side('LONG'), 'short': by_side('SHORT'),

@@ -24,6 +24,19 @@ publicBaseUrl: ""       # https://<domain>
 supportBot:
   enabled: true   # vault secrets rockstar-radar-support-telegram-{bot-token,chat-id} created 2026-11-30
 
+# Shared Valkey (Redis-compatible) for the cross-pod FYERS rate governor + funds cache (broker_orders).
+# When enabled, commonEnv injects VALKEY_URL into every pod; when disabled (or Valkey unreachable), the
+# broker layer falls back to a per-pod in-process limiter, so trading is never blocked on this cache.
+valkey:
+  enabled: true
+  image: valkey/valkey:8-alpine
+  port: 6379
+  maxmemory: 64mb
+  # url: redis://valkey:6379/0   # default derived from the service name + port; override only if needed
+  resources:
+    requests: { cpu: 25m, memory: 32Mi }
+    limits:   { memory: 96Mi }
+
 # Namespace fence for the SHARED cluster (co-tenant with dt-telekom prod). Headroom for web+scanner
 # while capping a runaway. Disable only on a dedicated cluster.
 resourceQuota:

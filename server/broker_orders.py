@@ -3,10 +3,25 @@
 Safeguards live in the caller (server/routers/trading.py): own-broker required, risk-limit enforced,
 user opt-in to live mode, and per-order confirmation. This module just translates a confirmed ticket
 into a FYERS order and reports the result.
+
+RESILIENCE (free/Standard plan: Transaction+UserInfo = 10/sec, 200/min, 1,00,000/day; exceeding the
+per-minute cap >3x in a day BLOCKS the account for the rest of the day). Every broker call routes
+through `_call`, which, PER broker app (FYERS quota is per app_id):
+  * a rate GOVERNOR paces calls under the free-plan caps (prevention — so a 429 essentially never fires),
+  * a hard thread-based TIMEOUT caps each call (the SDK has no per-call timeout),
+  * a CIRCUIT BREAKER trips on repeated timeouts / 5xx / 429 and fast-fails new calls during a cooldown
+    (never the square-off / kill-switch — those have their own retry-next-tick path),
+  * 429 / -429 / -360 responses back off (honouring X-Retry-After-Ms on the REST calls we own).
+`fetch_funds` is additionally CACHED (short TTL) so the per-tick capital cap doesn't burn the quota.
 """
 from __future__ import annotations
 
+import os
 import tempfile
+import time
+import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FTimeout
 
 # The FYERS SDK writes fyersApi.log into log_path (falling back to the process CWD when empty). In the
 # web pod the CWD is /app, which the non-root container user cannot write, so an empty log_path raises
@@ -14,43 +29,244 @@ import tempfile
 # dir, which is always writable.
 _FYERS_LOG_DIR = tempfile.gettempdir()
 
+# Hard ceiling on any single broker call (seconds). The fyers SDK offers no per-call timeout, so we run
+# each call in a worker thread and abandon it past this ceiling (the thread finishes in the background).
+_CALL_TIMEOUT = float(os.getenv('FYERS_CALL_TIMEOUT', '8'))
+_MAX_BACKOFF = float(os.getenv('FYERS_MAX_BACKOFF', '3'))
+_FUNDS_TTL = float(os.getenv('FYERS_FUNDS_TTL', '20'))   # cache the balance this long (quota hygiene)
+_EXEC = ThreadPoolExecutor(max_workers=8, thread_name_prefix='fyers')
+
 
 class OrderError(RuntimeError):
     pass
 
 
-def place_live_order(app_id: str, access_token: str, *, symbol: str, side: str, qty: int,
-                     entry: float, stop: float | None, target: float | None,
-                     order_type: str = 'limit') -> str:
-    """Place an INTRADAY order on FYERS with bracket SL/target offsets. Returns the broker order id.
-    Raises OrderError on rejection."""
-    from fyers_apiv3 import fyersModel
-    fy = fyersModel.FyersModel(client_id=app_id, token=f'{app_id}:{access_token}',
-                               is_async=False, log_path=_FYERS_LOG_DIR)
-    data = {
-        'symbol': symbol,
-        'qty': int(qty),
-        'type': 1 if order_type == 'limit' else 2,   # 1 = limit, 2 = market
-        'side': 1 if side == 'LONG' else -1,          # 1 buy, -1 sell
-        'productType': 'INTRADAY',
-        'limitPrice': float(entry) if order_type == 'limit' else 0,
-        'stopPrice': 0,
-        'validity': 'DAY',
-        'disclosedQty': 0,
-        'offlineOrder': False,
-    }
-    # FYERS takes SL/target as OFFSETS from entry (bracket legs).
-    if stop:
-        data['stopLoss'] = round(abs(float(entry) - float(stop)), 2)
-    if target:
-        data['takeProfit'] = round(abs(float(target) - float(entry)), 2)
-    try:
-        resp = fy.place_order(data)
-    except Exception as e:
-        raise OrderError(f'{type(e).__name__}: {e}'[:160]) from e
-    if not isinstance(resp, dict) or resp.get('s') != 'ok' or not resp.get('id'):
-        raise OrderError(str((resp or {}).get('message', 'Broker rejected the order'))[:160])
-    return str(resp['id'])
+class RateLimited(OrderError):
+    """FYERS returned 429 / -429 / -360 (rate limit). Subclasses OrderError so existing handlers catch it."""
+
+
+class BrokerUnavailable(OrderError):
+    """The broker call timed out, or the circuit is open after repeated failures. Subclasses OrderError."""
+
+
+# ---------------------------------------------------------------------------
+# Per-app rate governor + circuit breaker. FYERS quota is per broker app (app_id), so both are keyed by
+# app_id — one user's burst never throttles or trips another user.
+# ---------------------------------------------------------------------------
+class _Governor:
+    """Token-less sliding-window pacer. Free-plan Transaction+UserInfo = 10/sec, 200/min; we hold a
+    headroom margin below that so a transient burst can't tip us over (and over the per-minute cap only
+    3x/day before a full-day block). Blocks the caller briefly only when it would otherwise breach."""
+    PER_SEC = int(os.getenv('FYERS_GOV_PER_SEC', '8'))
+    PER_MIN = int(os.getenv('FYERS_GOV_PER_MIN', '170'))
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: deque[float] = deque()
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._hits and now - self._hits[0] > 60:
+                    self._hits.popleft()
+                in_min = len(self._hits)
+                in_sec = sum(1 for t in self._hits if now - t < 1.0)
+                if in_sec < self.PER_SEC and in_min < self.PER_MIN:
+                    self._hits.append(now)
+                    return
+                if in_sec >= self.PER_SEC:
+                    oldest_in_sec = next(t for t in self._hits if now - t < 1.0)
+                    wait = 1.0 - (now - oldest_in_sec)
+                else:
+                    wait = 60.0 - (now - self._hits[0])
+            time.sleep(max(0.01, min(wait, 1.0)))
+
+
+# Shared cross-pod rate limiter (Valkey/Redis). The order-engine, web and scanner run as SEPARATE pods
+# but share ONE FYERS quota per app_id, so an in-process governor under-counts when two pods call at once.
+# When VALKEY_URL (or REDIS_URL) is set and reachable we pace against a shared counter; otherwise we fall
+# back to the in-process _Governor. A Valkey outage NEVER blocks trading — it degrades to in-process.
+# The Lua atomically increments the per-second + per-minute windows and, if either would exceed the cap,
+# UNDOES the increment and returns the ms to wait (so we never over-count toward the daily-block trap).
+_RL_LUA = """
+local s = redis.call('INCR', KEYS[1])
+if tonumber(s) == 1 then redis.call('PEXPIRE', KEYS[1], 1000) end
+local m = redis.call('INCR', KEYS[2])
+if tonumber(m) == 1 then redis.call('PEXPIRE', KEYS[2], 60000) end
+if tonumber(s) > tonumber(ARGV[1]) or tonumber(m) > tonumber(ARGV[2]) then
+  redis.call('DECR', KEYS[1]); redis.call('DECR', KEYS[2])
+  if tonumber(s) > tonumber(ARGV[1]) then return redis.call('PTTL', KEYS[1]) end
+  return redis.call('PTTL', KEYS[2])
+end
+return 0
+"""
+
+_VALKEY_SENTINEL = object()
+_valkey = _VALKEY_SENTINEL   # lazily resolved: a client, or None when unavailable
+
+
+def _valkey_client():
+    """Lazily build the shared Valkey/Redis client from VALKEY_URL / REDIS_URL. Returns None (cached) when
+    the env is unset or the `redis` lib isn't installed — callers then use the in-process fallback."""
+    global _valkey
+    if _valkey is _VALKEY_SENTINEL:
+        url = os.getenv('VALKEY_URL') or os.getenv('REDIS_URL')
+        if not url:
+            _valkey = None
+        else:
+            try:
+                import redis   # redis-py speaks the Valkey protocol
+                _valkey = redis.from_url(url, socket_timeout=1.0, socket_connect_timeout=1.0,
+                                         decode_responses=True)
+            except Exception:
+                _valkey = None
+    return _valkey
+
+
+class _ValkeyGovernor:
+    """Cross-pod pacer backed by a shared Valkey counter, keyed per app_id. Falls back to an in-process
+    governor on any Valkey error so a cache outage can never stall or block trading."""
+    def __init__(self, client, app_id: str) -> None:
+        self._c = client
+        self._ks = 'rl:{%s}:s' % app_id   # hash-tag keeps the pair on one slot if Valkey is clustered
+        self._km = 'rl:{%s}:m' % app_id
+        self._fallback = _Governor()
+
+    def acquire(self) -> None:
+        for _ in range(300):   # bounded wait
+            try:
+                wait_ms = self._c.eval(_RL_LUA, 2, self._ks, self._km,
+                                       _Governor.PER_SEC, _Governor.PER_MIN)
+            except Exception:
+                return self._fallback.acquire()   # Valkey down -> never block trading
+            if not wait_ms or int(wait_ms) <= 0:
+                return
+            time.sleep(min(int(wait_ms) / 1000.0, 1.0))
+
+
+class _Breaker:
+    """Per-app circuit breaker. Opens after FAIL_THRESHOLD consecutive failures (timeout/5xx/429) and
+    fast-fails for COOLDOWN seconds, then half-opens (one probe). A success closes it."""
+    FAIL_THRESHOLD = int(os.getenv('FYERS_BREAKER_FAILS', '4'))
+    COOLDOWN = float(os.getenv('FYERS_BREAKER_COOLDOWN', '20'))
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._fails = 0
+        self._open_until = 0.0
+        self._reason = ''
+
+    def before(self) -> None:
+        with self._lock:
+            if self._open_until and time.monotonic() < self._open_until:
+                raise BrokerUnavailable(
+                    f'broker circuit open ({self._reason}); retry in '
+                    f'{round(self._open_until - time.monotonic())}s')
+
+    def ok(self) -> None:
+        with self._lock:
+            self._fails = 0
+            self._open_until = 0.0
+            self._reason = ''
+
+    def fail(self, reason: str) -> None:
+        with self._lock:
+            self._fails += 1
+            self._reason = reason
+            if self._fails >= self.FAIL_THRESHOLD:
+                self._open_until = time.monotonic() + self.COOLDOWN
+
+    def state(self) -> dict:
+        with self._lock:
+            now = time.monotonic()
+            if self._open_until and now < self._open_until:
+                return {'state': 'open', 'reason': self._reason,
+                        'retry_in': round(self._open_until - now)}
+            return {'state': 'closed' if self._fails == 0 else 'degraded', 'fails': self._fails}
+
+
+_GOVS: dict[str, _Governor] = {}
+_BREAKERS: dict[str, _Breaker] = {}
+_REG_LOCK = threading.Lock()
+
+
+def _gov(app_id: str):
+    with _REG_LOCK:
+        g = _GOVS.get(app_id)
+        if g is None:
+            client = _valkey_client()
+            g = _GOVS[app_id] = _ValkeyGovernor(client, app_id) if client is not None else _Governor()
+        return g
+
+
+def _breaker(app_id: str) -> _Breaker:
+    with _REG_LOCK:
+        b = _BREAKERS.get(app_id)
+        if b is None:
+            b = _BREAKERS[app_id] = _Breaker()
+        return b
+
+
+def broker_health(app_id: str) -> dict:
+    """Circuit state for a broker app, for the UI (#12): closed / degraded / open (+retry_in)."""
+    return _breaker(app_id).state()
+
+
+def _backoff(attempt: int) -> float:
+    return min(_MAX_BACKOFF, 0.5 * (2 ** (attempt - 1)))
+
+
+def _rate_limited(resp) -> bool:
+    """True when a parsed SDK response signals a rate limit (we can't see headers through the SDK)."""
+    if not isinstance(resp, dict):
+        return False
+    if resp.get('code') in (-429, -360, 429):
+        return False if resp.get('s') == 'ok' else True
+    msg = str(resp.get('message') or '').lower()
+    return resp.get('s') != 'ok' and ('too many request' in msg or 'rate limit' in msg or '429' in msg)
+
+
+def _call(label: str, app_id: str, fn, *, retries: int = 2):
+    """Route one broker SDK call through the per-app governor + timeout + breaker + 429 backoff.
+    Returns the parsed response (the caller still checks `s == 'ok'`). Raises BrokerUnavailable on
+    timeout / open circuit, RateLimited on exhausted 429, OrderError on any other failure."""
+    br = _breaker(app_id)
+    br.before()
+    attempt = 0
+    while True:
+        _gov(app_id).acquire()
+        try:
+            resp = _EXEC.submit(fn).result(timeout=_CALL_TIMEOUT)
+        except _FTimeout:
+            br.fail('timeout')
+            if attempt < retries:
+                attempt += 1
+                time.sleep(_backoff(attempt))
+                continue
+            raise BrokerUnavailable(f'{label}: timed out after {_CALL_TIMEOUT:g}s')
+        except Exception as e:   # network / SDK error
+            # The SDK may RAISE on a 429 rather than return a dict — detect it so we back off + type it
+            # as RateLimited (not a generic failure), same as the returned-dict path.
+            m = str(e).lower()
+            if '429' in m or 'too many request' in m or 'rate limit' in m:
+                br.fail('429')
+                if attempt < retries:
+                    attempt += 1
+                    time.sleep(_backoff(attempt))
+                    continue
+                raise RateLimited(f'{label}: rate-limited by broker (429)') from e
+            br.fail(type(e).__name__)
+            raise OrderError(f'{label}: {type(e).__name__}: {e}'[:160]) from e
+        if _rate_limited(resp):
+            br.fail('429')
+            if attempt < retries:
+                attempt += 1
+                time.sleep(_backoff(attempt))
+                continue
+            raise RateLimited(f'{label}: rate-limited by broker (429)')
+        br.ok()
+        return resp
 
 
 def _model(app_id: str, access_token: str):
@@ -59,16 +275,100 @@ def _model(app_id: str, access_token: str):
                                  is_async=False, log_path=_FYERS_LOG_DIR)
 
 
-# FYERS order status codes.
-_FY_STATUS = {1: 'cancelled', 2: 'filled', 4: 'pending', 5: 'rejected', 6: 'pending'}
+# FYERS order status codes (orderbook + order websocket): 1 cancelled, 2 filled, 4/6 pending,
+# 5 rejected, 7 expired.
+_FY_STATUS = {1: 'cancelled', 2: 'filled', 4: 'pending', 5: 'rejected', 6: 'pending', 7: 'cancelled'}
+
+
+def _tick(p: float) -> float:
+    """Round a price to the NSE equity tick (₹0.05). FYERS rejects prices that aren't a tick multiple
+    (docs: every price input must be a multiple of the symbol tick size). 0.05 is a valid multiple for
+    both 0.05- and 0.01-tick symbols, so this is safe across NSE equities."""
+    return round(round(float(p) / 0.05) * 0.05, 2)
+
+
+def place_live_order(app_id: str, access_token: str, *, symbol: str, side: str, qty: int,
+                     entry: float, stop: float | None, target: float | None,
+                     order_type: str = 'limit', bracket: bool = True, order_tag: str | None = None) -> str:
+    """Place an INTRADAY entry order on FYERS. With bracket=True it also sends FYERS SL/target OFFSETS
+    (legacy, unverified on v3). With bracket=False it places a PLAIN entry and the caller manages the
+    protective stop/target as separate real orders (B1 — the reliable path). Returns the broker order id."""
+    data = {
+        'symbol': symbol,
+        'qty': int(qty),
+        'type': 1 if order_type == 'limit' else 2,   # 1 = limit, 2 = market
+        'side': 1 if side == 'LONG' else -1,          # 1 buy, -1 sell
+        'productType': 'INTRADAY',
+        'limitPrice': _tick(entry) if order_type == 'limit' else 0,   # tick-aligned (FYERS rejects otherwise)
+        'stopPrice': 0,
+        'validity': 'DAY',
+        'disclosedQty': 0,
+        'offlineOrder': False,
+    }
+    # FYERS takes SL/target as OFFSETS from entry (bracket legs). Only sent when bracket=True; the auto
+    # path uses bracket=False and places app-managed protective legs after the fill (see place_exit_leg).
+    if bracket and stop:
+        data['stopLoss'] = _tick(abs(float(entry) - float(stop)))
+    if bracket and target:
+        data['takeProfit'] = _tick(abs(float(target) - float(entry)))
+    if order_tag:
+        data['orderTag'] = order_tag          # B4: reconcile orphans back to the local row
+    fy = _model(app_id, access_token)
+    resp = _call('place_order', app_id, lambda: fy.place_order(data))
+    if not isinstance(resp, dict) or resp.get('s') != 'ok' or not resp.get('id'):
+        raise OrderError(str((resp or {}).get('message', 'Broker rejected the order'))[:160])
+    return str(resp['id'])
+
+
+def place_exit_leg(app_id: str, access_token: str, *, symbol: str, pos_side: str, qty: int,
+                   kind: str, price: float) -> str:
+    """B1: place a real PROTECTIVE EXIT leg for an open position — the opposite side of `pos_side`.
+    kind='stop'  -> SL-Market (FYERS type 3 with stopPrice): triggers a market exit when price hits the
+    stop (a guaranteed stop at the broker, independent of any bracket). kind='target' -> LIMIT exit.
+    Returns the broker order id; raises OrderError on rejection."""
+    fy = _model(app_id, access_token)
+    exit_side = -1 if pos_side == 'LONG' else 1          # SELL to exit a long, BUY to exit a short
+    if kind == 'stop':
+        # FYERS v3: type 3 = Stop / SL-Market (trigger at stopPrice, fills at market); type 4 is SL-Limit.
+        # A guaranteed stop needs type 3. (Docs: fyers.in/api-docs/v3 order-placement.)
+        data = {'symbol': symbol, 'qty': int(qty), 'type': 3, 'side': exit_side,
+                'productType': 'INTRADAY', 'limitPrice': 0, 'stopPrice': _tick(price),
+                'validity': 'DAY', 'disclosedQty': 0, 'offlineOrder': False}
+    else:                                                 # target: plain limit exit
+        data = {'symbol': symbol, 'qty': int(qty), 'type': 1, 'side': exit_side,
+                'productType': 'INTRADAY', 'limitPrice': _tick(price), 'stopPrice': 0,
+                'validity': 'DAY', 'disclosedQty': 0, 'offlineOrder': False}
+    resp = _call(f'place_{kind}_leg', app_id, lambda: fy.place_order(data))
+    if not isinstance(resp, dict) or resp.get('s') != 'ok' or not resp.get('id'):
+        raise OrderError(str((resp or {}).get('message', f'Broker rejected {kind} leg'))[:160])
+    return str(resp['id'])
+
+
+def modify_live_order(app_id: str, access_token: str, broker_order_id: str, *, order_type: int,
+                      limit_price: float | None = None, stop_price: float | None = None,
+                      qty: int | None = None) -> None:
+    """Modify a WORKING order at the broker (FYERS `modify_order`). Used to move a protective leg when the
+    dynamic target re-aims, or when the user edits a stop/target. FYERS requires `id` + `type`; only
+    price/trigger/qty are modifiable (prices tick-aligned). A target leg is type 1 (limitPrice); a stop
+    leg is type 3 (stopPrice). Raises OrderError on rejection. User- or engine-initiated only."""
+    data: dict = {'id': str(broker_order_id), 'type': int(order_type)}
+    if limit_price is not None:
+        data['limitPrice'] = _tick(limit_price)
+    if stop_price is not None:
+        data['stopPrice'] = _tick(stop_price)
+    if qty is not None:
+        data['qty'] = int(qty)
+    fy = _model(app_id, access_token)
+    resp = _call('modify_order', app_id, lambda: fy.modify_order(data=data))   # docs: modify_order(data=data)
+    if not isinstance(resp, dict) or resp.get('s') != 'ok':
+        raise OrderError(str((resp or {}).get('message', 'Broker rejected the modify'))[:160])
 
 
 def fetch_orderbook(app_id: str, access_token: str) -> dict:
-    """{broker_order_id -> {status, traded_price}} for the day. Read-only."""
-    try:
-        resp = _model(app_id, access_token).orderbook()
-    except Exception as e:
-        raise OrderError(f'{type(e).__name__}: {e}'[:160]) from e
+    """{broker_order_id -> {status, traded_price, tag}} for the day. `tag` is our client orderTag — used
+    to reconcile orphan orders (placed but not recorded) back to their local row. Read-only."""
+    fy = _model(app_id, access_token)
+    resp = _call('orderbook', app_id, fy.orderbook)
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'orderbook failed'))[:160])
     out = {}
@@ -76,34 +376,88 @@ def fetch_orderbook(app_id: str, access_token: str) -> dict:
         oid = str(o.get('id') or '')
         if not oid:
             continue
+        # FYERS prefixes the returned orderTag ('1:' for user tags, '2:' for internal) — strip it so it
+        # matches the tag we sent (docs: order-book get-orders).
         out[oid] = {'status': _FY_STATUS.get(o.get('status'), 'pending'),
-                    'traded_price': o.get('tradedPrice') or o.get('tradePrice') or None}
+                    'traded_price': o.get('tradedPrice') or o.get('tradePrice') or None,
+                    'tag': (o.get('orderTag') or '').split(':', 1)[-1]}
     return out
 
 
 def fetch_positions(app_id: str, access_token: str) -> dict:
-    """{bare symbol -> {net_qty, last_price}} from net positions. Read-only."""
-    try:
-        resp = _model(app_id, access_token).positions()
-    except Exception as e:
-        raise OrderError(f'{type(e).__name__}: {e}'[:160]) from e
+    """{bare symbol -> {net_qty, last_price, realized, unrealized}} from net positions. Read-only.
+    `realized`/`unrealized` are the broker's own P&L for the position (₹), used to reconcile live P&L
+    against FYERS instead of recomputing it ourselves."""
+    fy = _model(app_id, access_token)
+    resp = _call('positions', app_id, fy.positions)
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'positions failed'))[:160])
     out = {}
     for p in (resp.get('netPositions') or []):
         sym = (p.get('symbol') or '').replace('NSE:', '').replace('-EQ', '')
         if sym:
-            out[sym] = {'net_qty': p.get('netQty', p.get('qty', 0)), 'last_price': p.get('ltp')}
+            # Docs: netPositions[].realized_profit / unrealized_profit / pl (total) / netQty / ltp.
+            out[sym] = {'net_qty': p.get('netQty', p.get('qty', 0)), 'last_price': p.get('ltp'),
+                        'realized': p.get('realized_profit'), 'unrealized': p.get('unrealized_profit')}
     return out
 
 
-def fetch_funds(app_id: str, access_token: str) -> float:
-    """Available trading balance (₹) from the broker, for live position sizing + eligibility.
-    Returns the usable cash; raises OrderError if the broker call fails."""
-    try:
-        resp = _model(app_id, access_token).funds()
-    except Exception as e:
-        raise OrderError(f'{type(e).__name__}: {e}'[:160]) from e
+# Short-TTL balance cache (per app_id): the live capital cap reads funds every tick/user/pass; without a
+# cache that alone can breach the free-plan per-minute limit. Shared via Valkey across the order-engine /
+# web / scanner pods when VALKEY_URL is set, with an in-process fallback when it isn't (or Valkey is down).
+_FUNDS_CACHE: dict[str, tuple[float, float]] = {}
+_FUNDS_LOCK = threading.Lock()
+
+
+def _funds_cache_get(app_id: str, ttl: float) -> float | None:
+    c = _valkey_client()
+    if c is not None:
+        try:
+            v = c.get(f'funds:{app_id}')   # Valkey enforces the TTL itself (SETEX)
+            return float(v) if v is not None else None
+        except Exception:
+            pass   # Valkey down -> fall through to in-process
+    with _FUNDS_LOCK:
+        hit = _FUNDS_CACHE.get(app_id)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+    return None
+
+
+def _funds_cache_set(app_id: str, val: float, ttl: float) -> None:
+    c = _valkey_client()
+    if c is not None:
+        try:
+            c.setex(f'funds:{app_id}', int(max(1, ttl)), val)
+            return
+        except Exception:
+            pass
+    with _FUNDS_LOCK:
+        _FUNDS_CACHE[app_id] = (time.monotonic(), val)
+
+
+def invalidate_funds(app_id: str) -> None:
+    """Drop the cached balance (call right after a fill/exit so the next sizing sees fresh buying power)."""
+    c = _valkey_client()
+    if c is not None:
+        try:
+            c.delete(f'funds:{app_id}')
+        except Exception:
+            pass
+    with _FUNDS_LOCK:
+        _FUNDS_CACHE.pop(app_id, None)
+
+
+def fetch_funds(app_id: str, access_token: str, *, max_age: float | None = None) -> float:
+    """Available trading balance (₹) from the broker, for live position sizing + eligibility. CACHED for
+    `max_age` seconds (default FYERS_FUNDS_TTL), shared across pods via Valkey, to protect the free-plan
+    quota. Raises OrderError if the broker call fails and nothing is cached."""
+    ttl = _FUNDS_TTL if max_age is None else max_age
+    cached = _funds_cache_get(app_id, ttl)
+    if cached is not None:
+        return cached
+    fy = _model(app_id, access_token)
+    resp = _call('funds', app_id, fy.funds)
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'funds lookup failed'))[:160])
     rows = resp.get('fund_limit') or []
@@ -120,7 +474,71 @@ def fetch_funds(app_id: str, access_token: str) -> float:
     val = avail if avail is not None else clear
     if val is None:
         raise OrderError('Could not read available balance from the broker.')
-    return round(float(val), 2)
+    val = round(float(val), 2)
+    _funds_cache_set(app_id, val, ttl)
+    return val
+
+
+# Broker-sourced P&L (#9/#10): realized + unrealized + net straight from FYERS, so live insights are the
+# broker's truth, not our recomputation. Quota-bounded: the ENGINE warms this (one positions call per TTL
+# window via broker_pnl_snapshot); the WEB reads broker_pnl_cached, which makes NO broker call.
+_PNL_TTL = float(os.getenv('FYERS_PNL_TTL', '45'))
+_PNL_CACHE: dict[str, tuple[float, dict]] = {}
+_PNL_LOCK = threading.Lock()
+
+
+def _pnl_cache_get(app_id: str, ttl: float) -> dict | None:
+    import json
+    c = _valkey_client()
+    if c is not None:
+        try:
+            v = c.get(f'brokerpnl:{app_id}')
+            return json.loads(v) if v else None
+        except Exception:
+            pass
+    with _PNL_LOCK:
+        hit = _PNL_CACHE.get(app_id)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+    return None
+
+
+def _pnl_cache_set(app_id: str, snap: dict, ttl: float) -> None:
+    import json
+    c = _valkey_client()
+    if c is not None:
+        try:
+            c.setex(f'brokerpnl:{app_id}', int(max(1, ttl)), json.dumps(snap))
+            return
+        except Exception:
+            pass
+    with _PNL_LOCK:
+        _PNL_CACHE[app_id] = (time.monotonic(), snap)
+
+
+def broker_pnl_snapshot(app_id: str, access_token: str, *, max_age: float | None = None) -> dict:
+    """Portfolio P&L from FYERS: {realized, unrealized, total, ts, per_symbol}. Reads net positions ONCE
+    (governed) and caches the result (Valkey, shared across pods) for `max_age` seconds. Called by the
+    ENGINE to warm the cache. Raises OrderError if the broker read fails and nothing is cached."""
+    ttl = _PNL_TTL if max_age is None else max_age
+    snap = _pnl_cache_get(app_id, ttl)
+    if snap is not None:
+        return snap
+    pos = fetch_positions(app_id, access_token)
+    realized = round(sum(float(v.get('realized') or 0.0) for v in pos.values()), 2)
+    unreal = round(sum(float(v.get('unrealized') or 0.0) for v in pos.values()), 2)
+    snap = {'realized': realized, 'unrealized': unreal, 'total': round(realized + unreal, 2),
+            'ts': time.time(),
+            'per_symbol': {k: {'realized': v.get('realized'), 'unrealized': v.get('unrealized')}
+                           for k, v in pos.items()}}
+    _pnl_cache_set(app_id, snap, ttl)
+    return snap
+
+
+def broker_pnl_cached(app_id: str) -> dict | None:
+    """Read-only: the last broker P&L snapshot the engine wrote, or None if cold/stale. Makes NO broker
+    call, so the web pod can show live broker P&L without ever spending quota."""
+    return _pnl_cache_get(app_id, _PNL_TTL)
 
 
 def fetch_order_margin(app_id: str, access_token: str, *, symbol: str, qty: int, side: str,
@@ -129,7 +547,8 @@ def fetch_order_margin(app_id: str, access_token: str, *, symbol: str, qty: int,
 
     This is the *actual* per-stock INTRADAY margin (so leverage/eligibility come from FYERS, not a
     made-up multiplier). The calculator is NOT wrapped in the Python SDK, so we call the v3 REST
-    endpoint directly with the same ``{app_id}:{access_token}`` auth the SDK uses.
+    endpoint directly with the same ``{app_id}:{access_token}`` auth the SDK uses. This is the one REST
+    call we own, so it honours the documented 429 headers (X-Retry-After-Ms / Retry-After) precisely.
     Returns {'margin_total': ₹ this order needs, 'margin_avail': ₹ available balance}.
     Raises OrderError on any failure — the caller skips the trade (we never trade on an unknown pool).
 
@@ -142,42 +561,77 @@ def fetch_order_margin(app_id: str, access_token: str, *, symbol: str, qty: int,
         'symbol': symbol, 'qty': int(qty), 'side': 1 if side == 'LONG' else -1, 'type': 2,
         'productType': product, 'limitPrice': 0.0, 'stopPrice': 0.0, 'stopLoss': 0.0, 'takeProfit': 0.0,
     }]}
+    headers = {'Authorization': f'{app_id}:{access_token}', 'Content-Type': 'application/json'}
+    br = _breaker(app_id)
+    attempt = 0
+    while True:
+        br.before()
+        _gov(app_id).acquire()
+        try:
+            resp = requests.post(url, json=body, timeout=_CALL_TIMEOUT, headers=headers)
+        except Exception as e:
+            br.fail(type(e).__name__)
+            raise OrderError(f'margin: {type(e).__name__}: {e}'[:160]) from e
+        if resp.status_code == 429:
+            br.fail('429')
+            wait = _retry_after_seconds(resp.headers)
+            if attempt < 2:
+                attempt += 1
+                time.sleep(min(wait if wait is not None else _backoff(attempt), _MAX_BACKOFF))
+                continue
+            raise RateLimited('margin: rate-limited by broker (429)')
+        if resp.status_code >= 500:
+            br.fail(f'{resp.status_code}')
+            if attempt < 2:
+                attempt += 1
+                time.sleep(_backoff(attempt))
+                continue
+            raise BrokerUnavailable(f'margin: broker {resp.status_code}')
+        try:
+            j = resp.json()
+        except Exception as e:
+            br.fail('parse')
+            raise OrderError(f'margin: bad response: {e}'[:160]) from e
+        if not isinstance(j, dict) or j.get('s') != 'ok':
+            raise OrderError(str((j or {}).get('message', 'margin lookup failed'))[:160])
+        d = j.get('data') or {}
+        mt, ma = d.get('margin_total'), d.get('margin_avail')
+        if mt is None or ma is None:
+            raise OrderError('margin response missing margin_total/margin_avail')
+        br.ok()
+        return {'margin_total': round(float(mt), 2), 'margin_avail': round(float(ma), 2)}
+
+
+def _retry_after_seconds(headers) -> float | None:
+    """Prefer the documented X-Retry-After-Ms (milliseconds), fall back to Retry-After (seconds)."""
     try:
-        resp = requests.post(url, json=body, timeout=8, headers={
-            'Authorization': f'{app_id}:{access_token}', 'Content-Type': 'application/json'})
-        j = resp.json()
-    except Exception as e:
-        raise OrderError(f'{type(e).__name__}: {e}'[:160]) from e
-    if not isinstance(j, dict) or j.get('s') != 'ok':
-        raise OrderError(str((j or {}).get('message', 'margin lookup failed'))[:160])
-    d = j.get('data') or {}
-    mt, ma = d.get('margin_total'), d.get('margin_avail')
-    if mt is None or ma is None:
-        raise OrderError('margin response missing margin_total/margin_avail')
-    return {'margin_total': round(float(mt), 2), 'margin_avail': round(float(ma), 2)}
+        ms = headers.get('X-Retry-After-Ms') or headers.get('x-retry-after-ms')
+        if ms is not None:
+            return max(0.0, float(ms) / 1000.0)
+        sec = headers.get('Retry-After') or headers.get('retry-after')
+        if sec is not None:
+            return max(0.0, float(sec))
+    except (TypeError, ValueError):
+        return None
+    return None
 
 
 def cancel_live_order(app_id: str, access_token: str, broker_order_id: str) -> None:
-    """Cancel a working order at the broker. User-initiated only."""
-    try:
-        resp = _model(app_id, access_token).cancel_order({'id': broker_order_id})
-    except Exception as e:
-        raise OrderError(f'{type(e).__name__}: {e}'[:160]) from e
+    """Cancel a working order at the broker. User-initiated or engine square-off."""
+    fy = _model(app_id, access_token)
+    resp = _call('cancel_order', app_id, lambda: fy.cancel_order({'id': broker_order_id}))
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'Broker rejected the cancel'))[:160])
 
 
 def square_off_live(app_id: str, access_token: str, *, symbol: str, side: str, qty: int) -> str:
-    """Exit a live position with an opposite MARKET order. User-initiated only (manual Close)."""
+    """Exit a live position with an opposite MARKET order. Engine square-off / kill-switch / manual Close."""
     fy = _model(app_id, access_token)
     data = {'symbol': symbol, 'qty': int(qty), 'type': 2,            # market
             'side': -1 if side == 'LONG' else 1,                     # opposite of the entry
             'productType': 'INTRADAY', 'limitPrice': 0, 'stopPrice': 0,
             'validity': 'DAY', 'disclosedQty': 0, 'offlineOrder': False}
-    try:
-        resp = fy.place_order(data)
-    except Exception as e:
-        raise OrderError(f'{type(e).__name__}: {e}'[:160]) from e
+    resp = _call('square_off', app_id, lambda: fy.place_order(data))
     if not isinstance(resp, dict) or resp.get('s') != 'ok' or not resp.get('id'):
         raise OrderError(str((resp or {}).get('message', 'Broker rejected the square-off'))[:160])
     return str(resp['id'])

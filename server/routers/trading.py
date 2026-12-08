@@ -7,7 +7,6 @@ from math import floor
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..auth import require_user
@@ -252,6 +251,153 @@ async def close_order(oid: int, request: Request, user: User = Depends(require_u
     return o.public()
 
 
+def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, token: str):
+    """A SEMI ticket may be confirmed long after it was prepared, so re-check it against NOW before firing
+    real money: (a) the stop/target must still be on the right side of the current price — otherwise the
+    signal is stale (the broker stop would be instantly in-the-money or rejected); (b) the order must still
+    fit the broker's live margin AND the user's max_broker_capital_pct cap. Returns an error JSONResponse
+    to block the fire (the user can Skip), or None to proceed."""
+    from ..order_engine import _fy_symbol, _price_map
+    from ..broker_orders import OrderError, fetch_funds, fetch_order_margin
+    cmp_ = _price_map(db, user).get(_bare(o.symbol))
+    if cmp_:   # only when we have a live price; otherwise let the broker's own checks be the guard
+        stale = ((o.side == 'LONG' and o.stop is not None and o.stop >= cmp_) or
+                 (o.side == 'SHORT' and o.stop is not None and o.stop <= cmp_))
+        if stale:
+            return JSONResponse({'error': 'Stale signal — price has moved to/through the stop. Skip it and '
+                                 'wait for a fresh setup.'}, status_code=409)
+        past_target = (o.target and ((o.side == 'LONG' and o.target <= cmp_) or
+                                     (o.side == 'SHORT' and o.target >= cmp_)))
+        if past_target:
+            return JSONResponse({'error': 'Stale signal — price is already past the target. Skip it.'},
+                                status_code=409)
+    try:
+        funds = fetch_funds(app_id, token)
+        m = fetch_order_margin(app_id, token, symbol=_fy_symbol(o.symbol), qty=o.qty, side=o.side)
+    except OrderError as e:
+        return JSONResponse({'error': f'Could not verify funds/margin with the broker: {e}'}, status_code=400)
+    need, avail = m['margin_total'], m['margin_avail']
+    if need > avail + 1e-6:
+        return JSONResponse({'error': f'Not enough margin to fire now — needs ₹{need:,.0f}, available '
+                             f'₹{avail:,.0f}.'}, status_code=400)
+    sdata = (user.settings.data if user.settings else {}) or {}
+    try:
+        pct = float(sdata.get('max_broker_capital_pct', 100) or 100)
+    except (TypeError, ValueError):
+        pct = 100.0
+    if pct < 100:
+        # Margin-blocked cap: already-committed margin on live auto positions + this order's margin must
+        # stay within pct% of broker funds (same rule the engine's gate enforces).
+        committed = sum((x.margin_used or 0.0) for x in db.query(Order).filter(
+            Order.user_id == user.id, Order.mode == 'live', Order.source.in_(('auto', 'auto_smc')),
+            Order.status.in_(('open', 'pending'))).all())
+        cap = funds * pct / 100.0
+        if committed + need > cap + 1e-6:
+            return JSONResponse({'error': f'This would exceed your {pct:.0f}% broker-capital cap — margin '
+                                 f'in use ₹{committed:,.0f} + this ₹{need:,.0f} > cap ₹{cap:,.0f}. '
+                                 f'Raise the cap or skip.'}, status_code=400)
+    return None
+
+
+@router.post('/orders/{oid}/confirm')
+async def confirm_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """SEMI mode: the user confirms an `awaiting_confirm` auto order -> fire it now. Live places the real
+    FYERS order (plain entry; B1 protective legs are attached at fill by _sync_live); paper releases it to
+    the sim fill. A live order requires a protective stop (B1) and is re-validated against the current
+    price + funds (the ticket may be stale)."""
+    o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
+    if o is None:
+        return JSONResponse({'error': 'Order not found.'}, status_code=404)
+    if o.status != 'awaiting_confirm':
+        return JSONResponse({'error': 'This order is not awaiting confirmation.'}, status_code=400)
+    if o.mode == 'live':
+        from .. import scanners
+        from ..broker_orders import OrderError, place_live_order
+        from ..crypto import decrypt
+        from ..order_engine import _fy_symbol
+        if not o.stop:
+            return JSONResponse({'error': 'A live order needs a protective stop.'}, status_code=400)
+        own = scanners._own_broker(db, user)
+        if own is None or not own.token_enc or not scanners._token_is_fresh_today(own):
+            return JSONResponse({'error': 'Log in to your broker for today to fire this live order.',
+                                 'need_login': True}, status_code=403)
+        token = decrypt(own.token_enc) or ''
+        err = _revalidate_live_confirm(db, user, o, own.app_id, token)   # stale ticket / funds / cap
+        if err is not None:
+            return err
+        try:
+            o.broker_order_id = place_live_order(own.app_id, token,
+                                                 symbol=_fy_symbol(o.symbol), side=o.side, qty=o.qty,
+                                                 entry=o.entry, stop=o.stop, target=o.target,
+                                                 order_type=o.order_type or 'market', bracket=False,
+                                                 order_tag=f'rr{o.id}')
+        except OrderError as e:
+            return JSONResponse({'error': 'Broker rejected the order: ' + str(e)}, status_code=400)
+    o.status = 'pending'          # live: synced + legs attached on fill; paper: the sim fills it
+    o.note = ((o.note or '') + ' [CONFIRMED]')[:255]
+    db.commit()
+    return o.public()
+
+
+@router.post('/orders/{oid}/skip')
+async def skip_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """SEMI mode: the user declines an `awaiting_confirm` order -> cancel it (it was never placed)."""
+    from datetime import datetime
+    o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
+    if o is None:
+        return JSONResponse({'error': 'Order not found.'}, status_code=404)
+    if o.status != 'awaiting_confirm':
+        return JSONResponse({'error': 'This order is not awaiting confirmation.'}, status_code=400)
+    o.status, o.closed_at = 'cancelled', datetime.utcnow()
+    o.note = ((o.note or '') + ' [SKIPPED]')[:255]
+    db.commit()
+    return o.public()
+
+
+def _live_creds(db: Session, user: User):
+    """(app_id, token) for the user's own broker when connected + fresh today, else (None, None)."""
+    from .. import scanners
+    from ..crypto import decrypt
+    own = scanners._own_broker(db, user)
+    if not own or not own.token_enc or not scanners._token_is_fresh_today(own):
+        return None, None
+    return own.app_id, decrypt(own.token_enc)
+
+
+def _modify_live_leg(db: Session, user: User, o: Order, *, kind: str, price: float):
+    """Move the real broker protective leg for a LIVE, filled order before persisting the edit. Returns an
+    error JSONResponse if the broker rejects it (so the DB never drifts from the broker), else None.
+    A paper order, or a live order whose leg isn't placed yet (still working), needs no broker call."""
+    leg_id = o.stop_order_id if kind == 'stop' else o.target_order_id
+    if o.mode != 'live' or o.status != 'open' or not leg_id:
+        return None
+    from ..broker_orders import modify_live_order, OrderError
+    app_id, token = _live_creds(db, user)
+    if not (app_id and token):
+        return JSONResponse({'error': 'Broker not connected — reconnect to edit a live order.'},
+                            status_code=400)
+    try:
+        if kind == 'stop':
+            modify_live_order(app_id, token, leg_id, order_type=3, stop_price=price)
+        else:
+            modify_live_order(app_id, token, leg_id, order_type=1, limit_price=price)
+    except OrderError as e:
+        return JSONResponse({'error': f'Broker rejected the {kind} change: {e}'}, status_code=400)
+    return None
+
+
+@router.get('/broker/health')
+def broker_health_status(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """Circuit state of the user's broker app for the UI banner (#12): none (no broker) / closed /
+    degraded / open (+retry_in). Read-only, no broker call."""
+    from .. import scanners
+    from ..broker_orders import broker_health
+    own = scanners._own_broker(db, user)
+    if not own:
+        return {'state': 'none'}
+    return broker_health(own.app_id)
+
+
 @router.post('/orders/{oid}/target')
 async def update_target(oid: int, request: Request, user: User = Depends(require_user),
                         db: Session = Depends(get_db)):
@@ -276,6 +422,9 @@ async def update_target(oid: int, request: Request, user: User = Depends(require
             return JSONResponse({'error': f'A LONG target must be above the entry ({ref}).'}, status_code=400)
         if o.side == 'SHORT' and target >= ref:
             return JSONResponse({'error': f'A SHORT target must be below the entry ({ref}).'}, status_code=400)
+    err = _modify_live_leg(db, user, o, kind='target', price=target)   # move the real broker leg first
+    if err is not None:
+        return err
     o.target = target
     db.commit()
     return o.public()
@@ -305,6 +454,9 @@ async def update_stop(oid: int, request: Request, user: User = Depends(require_u
             return JSONResponse({'error': f'A LONG stop must be below the entry ({ref}).'}, status_code=400)
         if o.side == 'SHORT' and stop <= ref:
             return JSONResponse({'error': f'A SHORT stop must be above the entry ({ref}).'}, status_code=400)
+    err = _modify_live_leg(db, user, o, kind='stop', price=stop)   # move the real broker leg first
+    if err is not None:
+        return err
     o.stop = stop
     db.commit()
     return o.public()
@@ -503,9 +655,21 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             except Exception:
                 pass
     wins = [o for o in closed if (o.pnl or 0) > 0]
+    # Live insights come from the BROKER (#9/#10): the engine warms a realized/unrealized/net snapshot;
+    # here we only READ the cache (no broker call, no quota spent). None when cold (engine idle / no broker).
+    broker_pnl = None
+    try:
+        from ..broker_orders import broker_pnl_cached
+        from .. import scanners
+        own = scanners._own_broker(db, user)
+        if own is not None:
+            broker_pnl = broker_pnl_cached(own.app_id)
+    except Exception:
+        broker_pnl = None
     return {'realised': round(realised, 2), 'running_pnl': round(today_closed + open_gross, 2),
             'running_pnl_gross': round(today_closed_gross + open_gross, 2),
             'running_pnl_net': round(today_closed + open_gross - open_charges, 2),
+            'broker_pnl': broker_pnl,
             'trades': len(closed), 'open': len(open_orders), 'working': working, 'wins': len(wins),
             'sim': sim_ctx, 'win_rate': round(100 * len(wins) / len(closed), 1) if closed else 0}
 

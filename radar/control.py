@@ -108,6 +108,13 @@ EDITABLE_CONFIG = {
     # anchors to a fresh (unmitigated) order block when price is inside one, else falls back to
     # `auto_trade_smc_atr_stop_mult` x ATR from entry.
     'auto_trade_smc': ('bool', None, None),
+    # Per-strategy execution mode: manual (you place it), semi (engine prepares, you tap Confirm),
+    # auto (engine fires). Live vs paper is the existing per-user trading_mode; the master on/off is the
+    # existing auto_paper_trade. These only add the per-strategy + semi granularity.
+    'orb_exec_mode': ('choice', ('manual', 'semi', 'auto'), None),
+    'smc_exec_mode': ('choice', ('manual', 'semi', 'auto'), None),
+    # Cap deployed capital to this % of the broker's ACTUAL available funds (live funds gate). 100 = no cap.
+    'max_broker_capital_pct': ('num', 0, 100),
     # (auto_trade_smc_min_score removed from the UI 2026-12-03 — with the Level Engine ON, SMC enters on
     #  OB-tap/sweep + R:R, not the score, so this gate did nothing. Kept in config.json for LE-off fallback.)
     'auto_trade_smc_atr_stop_mult': ('float', 0.5, 5.0),
@@ -183,6 +190,9 @@ USER_EDITABLE = frozenset({
     # Order-level per-user behaviours (read from settings.data by the order engine, so they honour the
     # override — unlike the stop-placement keys, which the shared scanner engine reads globally).
     'max_trades_per_symbol', 'smc_block_reentry_after_stop',
+    # Execution: paper vs real is the existing per-user trading_mode; these pick manual/semi/auto per
+    # strategy and cap deployed capital to a % of real broker funds.
+    'orb_exec_mode', 'smc_exec_mode', 'max_broker_capital_pct',
 })
 
 

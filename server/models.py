@@ -207,7 +207,9 @@ class Order(Base):
     mode = Column(String(8), default='paper')                  # paper | live
     sim = Column(Integer, default=0)                           # placed in the practice simulation?
     source = Column(String(16), default='manual')              # signal | manual
-    broker_order_id = Column(String(64))                        # broker's order id (live orders)
+    broker_order_id = Column(String(64))                        # broker's ENTRY order id (live orders)
+    stop_order_id = Column(String(64))       # B1: broker id of the app-managed protective STOP leg (live)
+    target_order_id = Column(String(64))     # B1: broker id of the app-managed TARGET leg (live, OCO)
     fill_price = Column(Float)               # actual entry fill price (set when it fills -> open)
     filled_at = Column(DateTime)             # when it filled
     pnl = Column(Float)                      # realised ₹ when closed

@@ -26,8 +26,14 @@ export default function AutoTrade() {
 // smc_atr_stop_floor[_mult], auto_trade_smc_atr_stop_mult) are NOT here — they're engine-global (shared
 // scanner reads config.json), tuned via config.json, so showing them per-user would silently no-op.
 const STRATEGY_KEYS = [
-  'auto_trade_smc', 'smc_runner_target', 'smc_enforce_min_rr',
+  'orb_exec_mode', 'smc_exec_mode', 'max_broker_capital_pct',
+  'smc_runner_target', 'smc_enforce_min_rr',
   'smc_block_reentry_after_stop', 'max_trades_per_symbol',
+]
+const EXEC_OPTS = [
+  { value: 'manual', label: 'Manual — you place it' },
+  { value: 'semi', label: 'Semi — prepare, you confirm' },
+  { value: 'auto', label: 'Auto — engine fires' },
 ]
 const STRATEGY_SET = new Set(STRATEGY_KEYS)
 // Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
@@ -201,14 +207,27 @@ function AutoTradeFlags() {
       <div className="panel-b">
         {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')}>{msg}</div>}
         <p className="note" style={{ marginBottom: 16 }}>
-          These control the automated <b>paper</b> trader only — live never auto-fires. Each is your
-          personal setting; changes apply on the next engine pass.
+          Per-strategy execution: <b>manual</b> (you place it), <b>semi</b> (engine prepares, you tap
+          Confirm), or <b>auto</b> (engine fires). Whether orders are <b>paper or real</b> is your account's
+          trading mode (team page). Changes apply on the next engine pass.
         </p>
         <div className="settings-grid">
-          <div className="field"><label>Auto-trade SMC setups</label>
-            <button className={'toggle' + (cfg.auto_trade_smc ? ' on' : '')} role="switch" aria-checked={!!cfg.auto_trade_smc}
-              onClick={() => set('auto_trade_smc', !cfg.auto_trade_smc)}><span className="knob" />{cfg.auto_trade_smc ? 'On' : 'Off'}</button>
-            <p className="note" style={{ marginTop: 8 }}>Auto-enter high-conviction SMC opportunities (separate strategy from the ORB auto-trade).</p>
+          <div className="field"><label>ORB execution</label>
+            <Select value={cfg.orb_exec_mode || 'manual'} width={'100%'}
+              onChange={(val) => set('orb_exec_mode', val)} options={EXEC_OPTS} />
+            <p className="note" style={{ marginTop: 8 }}>How ORB breakout/retest trades are executed. Real vs paper = your account trading mode.</p>
+          </div>
+          <div className="field"><label>SMC execution</label>
+            <Select value={cfg.smc_exec_mode || 'manual'} width={'100%'}
+              onChange={(val) => set('smc_exec_mode', val)} options={EXEC_OPTS} />
+            <p className="note" style={{ marginTop: 8 }}>How SMC opportunities are executed (separate from ORB).</p>
+          </div>
+          <div className="field"><label>Max broker capital used (%)</label>
+            <input type="number" min="1" max="100"
+              value={cfg.max_broker_capital_pct == null || cfg.max_broker_capital_pct === '' ? 100 : cfg.max_broker_capital_pct}
+              onChange={ev => set('max_broker_capital_pct',
+                ev.target.value === '' ? 100 : Math.max(1, Math.min(100, Math.round(Number(ev.target.value)) || 100)))} />
+            <p className="note" style={{ marginTop: 8 }}>Live only: never deploy more than this % of your actual FYERS available funds. 100 = no cap. (Never blank — clears to 100.)</p>
           </div>
           <div className="field"><label>Let winners run (no fixed target)</label>
             <button className={'toggle' + (cfg.smc_runner_target ? ' on' : '')} role="switch" aria-checked={!!cfg.smc_runner_target}
