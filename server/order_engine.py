@@ -511,6 +511,21 @@ def _smc_dyn_target(opp: dict, side: str, ref: float):
     return max(cands) if cands else None
 
 
+def _floor_dyn_target(ref: float, stop: float, side: str, nt: float, min_rr: float) -> float:
+    """Cap a dynamic re-aimed target so reward:risk (from `ref`, against the STRUCTURAL stop) stays
+    >= `min_rr`. The dynamic-target feature pulls the target toward the nearest opposing liquidity, but
+    left the structural stop untouched — so a wide stop + a near liquidity level could manufacture a
+    sub-1 RR position (live: NATIONALUM SHORT entry 304.8 / stop 310.13 / target pulled to 303.2 = 0.30
+    RR). This keeps the stop (never tighten a structural stop into a noise stop-out) and only refuses to
+    aim NEARER than the min_rr distance. Returns `nt` unchanged when min_rr<=0 or risk is unknown."""
+    risk = abs(ref - stop)
+    if not risk or min_rr <= 0:
+        return nt
+    if side == 'SHORT':
+        return min(nt, ref - min_rr * risk)   # target must sit >= min_rr*risk BELOW ref
+    return max(nt, ref + min_rr * risk)        # LONG: >= min_rr*risk ABOVE ref
+
+
 def _ist_date(dt):
     """IST calendar date of a (naive-UTC) timestamp, or None."""
     from datetime import timezone as _tz
@@ -866,6 +881,11 @@ def _auto_trade_smc(db: Session) -> int:
         # push out). Backtest (faithful min_score=0): SMC -831 -> +2573, the ONLY lever that flips SMC
         # positive. Thin edge, so watch under paper-live-parity. ORB is deliberately excluded (it cost -19%).
         if bool(sdata.get('smc_dynamic_target', cfg.get('smc_dynamic_target', False))):
+            # RR floor: dynamic-target may pull the target toward the nearest liquidity, but never so near
+            # that reward:risk (against the structural stop) drops below this. Keeps the stop structural;
+            # just refuses a sub-floor-RR target. Default 1.0 (never aim to make less than you risk).
+            min_rr_dyn = float(sdata.get('smc_dynamic_target_min_rr',
+                                         cfg.get('smc_dynamic_target_min_rr', 1.0)) or 0)
             opp_by = {watchpins.bare(o.get('symbol') or ''): o for o in opps}
             tgt_changed = False
             for p in (db.query(Order).filter(Order.user_id == u.id, Order.source == 'auto_smc',
@@ -873,6 +893,8 @@ def _auto_trade_smc(db: Session) -> int:
                 o = opp_by.get(watchpins.bare(p.symbol))
                 ref = p.fill_price if p.fill_price is not None else p.entry
                 nt = _smc_dyn_target(o, p.side, ref) if (o and ref) else None
+                if nt and p.stop and min_rr_dyn:
+                    nt = _floor_dyn_target(ref, p.stop, p.side, nt, min_rr_dyn)
                 if nt and p.target != nt and (
                         (p.side == 'LONG' and nt > ref) or (p.side == 'SHORT' and nt < ref)):
                     p.target = nt

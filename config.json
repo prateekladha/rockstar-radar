@@ -84,6 +84,7 @@
   "smc_averaging": false,
   "smc_avg_pullback_frac": 0.5,
   "smc_dynamic_target": true,
+  "smc_dynamic_target_min_rr": 1.0,
   "smc_runner_target": true,
   "smc_block_reentry_after_stop": true,
   "orb_block_reentry_after_stop": true,

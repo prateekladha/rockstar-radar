@@ -119,6 +119,10 @@ EDITABLE_CONFIG = {
     'smc_runner_target': ('bool', None, None),
     'smc_enforce_min_rr': ('bool', None, None),
     'smc_block_reentry_after_stop': ('bool', None, None),
+    # Floor on dynamic-target RR: when smc_dynamic_target re-aims an open position's target toward the
+    # nearest liquidity, it won't pull it in past this reward:risk (vs the structural stop). 1.0 = never
+    # aim to make less than you risk; 0 disables the floor (old behavior, can create sub-1 RR positions).
+    'smc_dynamic_target_min_rr': ('num', 0, 100),
     # SMC averaging (default OFF): two half-risk legs sharing stop/target, ONLY on an OB-tap entry (never
     # a sweep — a 2nd dip after a reclaim may be a failing grab). Leg 2 is a limit smc_avg_pullback_frac
     # of the way into the order block. Backtest-gated before enabling.
