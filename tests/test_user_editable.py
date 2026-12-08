@@ -21,6 +21,13 @@ class UserEditableTest(unittest.TestCase):
         with self.assertRaises(ControlError):
             validate_config_patch({'paper_slippage_bps': 3}, allowed_keys=USER_EDITABLE)
 
+    def test_order_level_behaviours_are_now_per_user(self):
+        # These two moved from global-only to per-user (read from settings.data by the order engine).
+        for k in ('max_trades_per_symbol', 'smc_block_reentry_after_stop'):
+            self.assertIn(k, USER_EDITABLE)
+        self.assertEqual(validate_config_patch({'max_trades_per_symbol': 3}, allowed_keys=USER_EDITABLE),
+                         {'max_trades_per_symbol': 3})
+
     def test_global_writer_still_accepts_global_key(self):
         # No allowed_keys → full EDITABLE_CONFIG (the global config writer path).
         self.assertEqual(validate_config_patch({'orb_stop_mode': 'structure'}), {'orb_stop_mode': 'structure'})

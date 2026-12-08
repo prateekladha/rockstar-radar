@@ -22,10 +22,12 @@ export default function AutoTrade() {
 
 // Per-user auto-trade / SMC strategy flags — overrides of config.json defaults, resolved by the order
 // engine as sdata.get(key, cfg.get(key)). Only these keys are PATCHed so nothing else is rewritten.
+// Per-user strategy knobs rendered in StrategyRisk. Stop-placement keys (smc_stop_mode, orb_stop_mode,
+// smc_atr_stop_floor[_mult], auto_trade_smc_atr_stop_mult) are NOT here — they're engine-global (shared
+// scanner reads config.json), tuned via config.json, so showing them per-user would silently no-op.
 const STRATEGY_KEYS = [
-  'auto_trade_smc', 'auto_trade_smc_atr_stop_mult',
-  'smc_runner_target', 'smc_enforce_min_rr', 'smc_block_reentry_after_stop',
-  'smc_stop_mode', 'smc_atr_stop_floor', 'smc_atr_stop_floor_mult', 'orb_stop_mode', 'max_trades_per_symbol',
+  'auto_trade_smc', 'smc_runner_target', 'smc_enforce_min_rr',
+  'smc_block_reentry_after_stop', 'max_trades_per_symbol',
 ]
 const STRATEGY_SET = new Set(STRATEGY_KEYS)
 // Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
@@ -228,42 +230,9 @@ function AutoTradeFlags() {
               onChange={ev => set('max_trades_per_symbol', ev.target.value)} />
             <p className="note" style={{ marginTop: 8 }}>Cap on auto entries per stock per day (both strategies share the count). Default 2.</p>
           </div>
-          <div className="field"><label>SMC stop placement</label>
-            <Select value={cfg.smc_stop_mode || 'ob_atr'} width={'100%'}
-              onChange={(val) => set('smc_stop_mode', val)}
-              options={[
-                { value: 'ob_atr', label: 'Order block → ATR (default)' },
-                { value: 'structure', label: 'Structure (nearest swing)' },
-              ]} />
-            <p className="note" style={{ marginTop: 8 }}>Where the SMC stop sits when price isn't inside a fresh order block.</p>
-          </div>
-          <div className="field"><label>SMC noise-clearing stop floor</label>
-            <button className={'toggle' + (cfg.smc_atr_stop_floor ? ' on' : '')} role="switch" aria-checked={!!cfg.smc_atr_stop_floor}
-              onClick={() => set('smc_atr_stop_floor', !cfg.smc_atr_stop_floor)}><span className="knob" />{cfg.smc_atr_stop_floor ? 'On' : 'Off'}</button>
-            <p className="note" style={{ marginTop: 8 }}>On: widen the SMC stop to at least a fraction of the symbol's daily ATR so it clears the 5-min noise band — the fix for the hair-trigger stop-outs. In the 10-day validation this cut SMC from −₹52k to −₹5k.</p>
-            {cfg.smc_atr_stop_floor && (
-              <div style={{ marginTop: 10 }}>
-                <label style={{ fontSize: 13, display: 'block', marginBottom: 4 }}>Floor = this × daily ATR</label>
-                <input type="number" step="0.1" min="0" max="5" value={cfg.smc_atr_stop_floor_mult ?? 0.5}
-                  onChange={ev => set('smc_atr_stop_floor_mult', ev.target.value)} />
-                <p className="note" style={{ marginTop: 6 }}>1.0 = one full day-ATR below/above entry (best in validation); 0.5 is the default.</p>
-              </div>
-            )}
-          </div>
-          <div className="field"><label>ORB retest stop placement</label>
-            <Select value={cfg.orb_stop_mode || 'atr_floor'} width={'100%'}
-              onChange={(val) => set('orb_stop_mode', val)}
-              options={[
-                { value: 'atr_floor', label: 'ATR floor (wider, safer)' },
-                { value: 'structure', label: 'Structure (tighter, better R:R)' },
-              ]} />
-            <p className="note" style={{ marginTop: 8 }}>'Structure' stops the radar hiding valid retests behind the 2:1 gate; 'ATR floor' widens the stop to at least ATR.</p>
-          </div>
-          <div className="field"><label>SMC ATR stop multiple (fallback)</label>
-            <input type="number" step="0.1" min="0.5" max="5" value={cfg.auto_trade_smc_atr_stop_mult ?? 1.5}
-              onChange={ev => set('auto_trade_smc_atr_stop_mult', ev.target.value)} />
-            <p className="note" style={{ marginTop: 8 }}>ATR multiple for the SMC stop when there's no order block or swing to anchor to. Default 1.5.</p>
-          </div>
+          {/* Stop-placement settings (SMC/ORB stop mode, SMC noise-clearing floor + mult, SMC ATR
+              fallback) were removed here — they're engine-global (shared scanner reads config.json),
+              so a per-user control would silently no-op. Tune them in config.json. */}
         </div>
         <div style={{ marginTop: 16 }}><button className="btn primary" onClick={save}>Save auto-trade settings</button></div>
       </div>

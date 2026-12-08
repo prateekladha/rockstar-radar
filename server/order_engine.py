@@ -785,7 +785,7 @@ def _auto_trade(db: Session) -> int:
                 continue
             if sym in pending_auto or sym in blocked_manual or sym in stopped_today:
                 continue
-            if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(cfg.get('max_trades_per_symbol', 4) or 4):
+            if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
                 continue
             rps = abs(entry - stop)
             # Pre-planned AVERAGING (config orb_averaging, default OFF): instead of one full-size entry,
@@ -933,7 +933,7 @@ def _auto_trade_smc(db: Session) -> int:
         # repeated same-symbol stop-outs (KALYANKJIL ×4 ≈ -₹7.8k, SOLARINDS ×3, …) were the bulk of the
         # losing bucket. Blocking re-entry after a stop cuts that churn. Config-gated (default on).
         stopped_today: set[str] = set()
-        if bool(cfg.get('smc_block_reentry_after_stop', True)):
+        if bool(sdata.get('smc_block_reentry_after_stop', cfg.get('smc_block_reentry_after_stop', True))):
             for so in (db.query(Order)
                        .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
                                Order.status == 'closed').all()):
@@ -1007,7 +1007,7 @@ def _auto_trade_smc(db: Session) -> int:
             sym = watchpins.bare(o.get('symbol') or '')
             if not sym or sym in held or sym in stopped_today or sym in blocked_manual:
                 continue
-            if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(cfg.get('max_trades_per_symbol', 4) or 4):
+            if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
                 continue
             rps = abs(entry - stop)
             # SMC averaging (config smc_averaging, default OFF): two half-risk legs sharing the stop/target,

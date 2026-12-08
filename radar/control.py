@@ -180,6 +180,9 @@ USER_EDITABLE = frozenset({
     'capital_split_enabled', 'orb_capital_frac', 'orb_capital_reserve', 'orb_reserve_frac',
     'orb_reserve_until', 'auto_trade_smc', 'smc_dynamic_target', 'smc_dynamic_target_min_rr',
     'smc_runner_target', 'smc_enforce_min_rr', 'paper_capital_includes_realized',
+    # Order-level per-user behaviours (read from settings.data by the order engine, so they honour the
+    # override — unlike the stop-placement keys, which the shared scanner engine reads globally).
+    'max_trades_per_symbol', 'smc_block_reentry_after_stop',
 })
 
 
