@@ -169,18 +169,34 @@ EDITABLE_CONFIG = {
     'cost_gst_pct': ('num', 0, 100),
 }
 
+# Of the map above, only these are honoured PER USER — read from each user's settings.data by the live
+# order engine (server/order_engine.py). The rest are GLOBAL strategy/engine config, read from the shared
+# config.json by the scanner engines (radar/engine.py, smc_engine.py, …); a per-user override of one would
+# silently NO-OP (the shared engine never reads settings.data), so the per-user settings API/UI exposes
+# and accepts ONLY this subset. The full EDITABLE_CONFIG still governs the GLOBAL config writer.
+USER_EDITABLE = frozenset({
+    'capital_inr', 'risk_pct', 'trading_halted', 'daily_max_loss_pct', 'max_concurrent_positions',
+    'max_trades_per_day', 'consecutive_loss_pause', 'square_off_time', 'new_trade_cutoff',
+    'capital_split_enabled', 'orb_capital_frac', 'orb_capital_reserve', 'orb_reserve_frac',
+    'orb_reserve_until', 'auto_trade_smc', 'smc_dynamic_target', 'smc_dynamic_target_min_rr',
+    'smc_runner_target', 'smc_enforce_min_rr', 'paper_capital_includes_realized',
+})
+
 
 class ControlError(Exception):
     pass
 
 
-def validate_config_patch(patch: dict) -> dict:
-    """Validate + coerce a config patch against EDITABLE_CONFIG. Returns cleaned values;
-    raises ControlError on unknown key / wrong type / out-of-range. Shared by the global
-    config writer and per-user settings."""
+def validate_config_patch(patch: dict, allowed_keys=None) -> dict:
+    """Validate + coerce a config patch. `allowed_keys` restricts WHICH keys may be set (the per-user
+    settings path passes USER_EDITABLE, so a global-only key is REJECTED rather than silently no-op'd);
+    the type metadata always comes from EDITABLE_CONFIG. Returns cleaned values; raises ControlError on
+    unknown/protected key / wrong type / out-of-range. Shared by the global config writer and per-user
+    settings."""
+    allowed = allowed_keys if allowed_keys is not None else EDITABLE_CONFIG
     cleaned = {}
     for key, value in patch.items():
-        if key not in EDITABLE_CONFIG:
+        if key not in allowed or key not in EDITABLE_CONFIG:
             raise ControlError(f'Unknown or protected config field: {key}')
         kind, lo, hi = EDITABLE_CONFIG[key]
         if kind == 'time':

@@ -17,7 +17,8 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
-from radar.control import ControlCenter, ControlError, EDITABLE_CONFIG, validate_config_patch
+from radar.control import (ControlCenter, ControlError, EDITABLE_CONFIG, USER_EDITABLE,
+                           validate_config_patch)
 from radar.selecting import SelectionError, normalize_morning_symbol
 from radar.utils import load_config
 
@@ -246,15 +247,16 @@ async def api_put_watchlist(request: Request, user: User = Depends(require_user)
 
 @app.get('/api/settings')
 def api_get_settings(user: User = Depends(require_user)):
-    base = {k: load_config().get(k) for k in EDITABLE_CONFIG}
-    # Only expose EDITABLE keys. A non-editable key that happens to live in settings.data (e.g.
-    # sim_speed, which the Preferences page manages via /api/me) would otherwise be echoed back by the
-    # settings grid's Save and rejected by validate_config_patch ("Unknown or protected config field").
+    base = {k: load_config().get(k) for k in USER_EDITABLE}
+    # Only expose PER-USER-editable keys (USER_EDITABLE). The rest of EDITABLE_CONFIG is global-only
+    # engine/strategy config that the shared scanner reads from config.json — exposing it here let the UI
+    # silently no-op a per-user override, so it's withheld. A non-editable key that happens to live in
+    # settings.data (e.g. sim_speed, managed via /api/me) is likewise not echoed back.
     overrides = (user.settings.data if user.settings else {}) or {}
     # A null/empty override must NOT blank out the config.json default — otherwise a field a user never
     # set (or that was saved empty by an earlier UI bug, e.g. square_off_time / new_trade_cutoff) shows
     # blank and fails validation. Fall back to the default for those.
-    base.update({k: v for k, v in overrides.items() if k in EDITABLE_CONFIG and v not in (None, '')})
+    base.update({k: v for k, v in overrides.items() if k in USER_EDITABLE and v not in (None, '')})
     return base
 
 
@@ -280,7 +282,7 @@ def api_activity(user: User = Depends(require_user), db: Session = Depends(get_d
 async def api_patch_settings(request: Request, user: User = Depends(require_user),
                              db: Session = Depends(get_db)):
     try:
-        cleaned = validate_config_patch(await request.json())
+        cleaned = validate_config_patch(await request.json(), allowed_keys=USER_EDITABLE)
     except ControlError as e:
         return JSONResponse({'error': str(e)}, status_code=400)
     st = user.settings or Settings(user_id=user.id, data={})
