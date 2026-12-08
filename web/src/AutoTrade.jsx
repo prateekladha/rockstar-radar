@@ -30,7 +30,7 @@ const STRATEGY_KEYS = [
 const STRATEGY_SET = new Set(STRATEGY_KEYS)
 // Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
 const TIME_KEYS = ['open_range_start', 'watch_start', 'new_signals_stop', 'square_off_time', 'new_trade_cutoff']
-const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging', 'orb_capital_reserve', 'capital_split_enabled', 'retest_reversal_invalidate', 'smc_dynamic_target', 'trading_halted']
+const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging', 'orb_capital_reserve', 'capital_split_enabled', 'retest_reversal_invalidate', 'smc_dynamic_target', 'trading_halted', 'paper_capital_includes_realized']
 // Secondary knobs kept out of the grid (still saved with their value; tune via config/API if needed).
 const HIDDEN_KEYS = ['orb_avg_pullback_frac', 'smc_avg_pullback_frac', 'orb_reserve_frac', 'orb_reserve_until']
 const okTime = (t) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(t))
