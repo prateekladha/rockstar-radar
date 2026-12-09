@@ -321,9 +321,35 @@ _TICK_MAP: dict[str, float] = {}
 _TICK_MTIME: float | None = None
 
 
-def _tick_master_path():
+_TICK_MASTER_URL = 'https://public.fyers.in/sym_details/NSE_CM.csv'
+
+
+def _tick_master_paths() -> list:
+    """Where the symbol master may be cached, in order of preference. The app's data directory is read-only
+    in some pods (the web pod), so the temp directory is the fallback."""
+    from pathlib import Path
     from radar.utils import ROOT
-    return ROOT / 'data' / 'nse_symbols.csv'
+    return [ROOT / 'data' / 'nse_symbols.csv', Path(tempfile.gettempdir()) / 'nse_symbols.csv']
+
+
+def _tick_master_path():
+    """The newest readable cached copy (or the preferred path when none exists yet)."""
+    have = [p for p in _tick_master_paths() if p.exists()]
+    return max(have, key=lambda p: p.stat().st_mtime) if have else _tick_master_paths()[0]
+
+
+def _parse_tick_map(lines) -> dict:
+    out: dict[str, float] = {}
+    for line in lines:
+        c = line.split(',')
+        if len(c) > 9 and c[9].startswith('NSE:'):
+            try:
+                t = float(c[4])
+            except ValueError:
+                continue
+            if t > 0:
+                out[c[9].strip()] = t
+    return out
 
 
 def _load_tick_map() -> None:
@@ -334,36 +360,51 @@ def _load_tick_map() -> None:
         mtime = path.stat().st_mtime
     except OSError:
         return
-    if mtime == _TICK_MTIME:
+    if mtime == _TICK_MTIME and _TICK_MAP:
         return
-    out: dict[str, float] = {}
     try:
         with path.open(encoding='utf-8', errors='ignore') as f:
-            for line in f:
-                c = line.split(',')
-                if len(c) > 9 and c[9].startswith('NSE:'):
-                    try:
-                        t = float(c[4])
-                    except ValueError:
-                        continue
-                    if t > 0:
-                        out[c[9].strip()] = t
+            out = _parse_tick_map(f)
     except OSError:
         return
-    with _TICK_LOCK:
-        _TICK_MAP.clear(); _TICK_MAP.update(out)
-        _TICK_MTIME = mtime
+    if out:
+        with _TICK_LOCK:
+            _TICK_MAP.clear(); _TICK_MAP.update(out)
+            _TICK_MTIME = mtime
 
 
 def refresh_tick_sizes() -> int:
-    """Make sure today's symbol master is on disk (downloads it if the cache is missing or from an earlier
-    day) and load it. Called by the order engine once a day; returns the number of symbols loaded."""
+    """Make sure today's symbol master is loaded: use a cached copy from today if there is one, else download
+    it. The downloaded text is loaded into memory FIRST and only then cached to whichever location is
+    writable, so a read-only disk can never leave the process without tick sizes. Returns symbols loaded."""
+    import urllib.request
+    from datetime import date
+    from radar.utils import now_ist
+    today = now_ist().date()
+    fresh = [p for p in _tick_master_paths() if p.exists() and date.fromtimestamp(p.stat().st_mtime) == today]
+    if fresh:
+        _load_tick_map()
+        if _TICK_MAP:
+            return len(_TICK_MAP)
     try:
-        from .routers.symbols import _load_fyers_master
-        _load_fyers_master()
+        req = urllib.request.Request(_TICK_MASTER_URL, headers={'User-Agent': 'rockstar-radar/1.0'})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            text = resp.read().decode('utf-8', errors='ignore')
+        out = _parse_tick_map(text.splitlines())
+        if out:
+            with _TICK_LOCK:
+                _TICK_MAP.clear(); _TICK_MAP.update(out)
+            for path in _tick_master_paths():
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding='utf-8')
+                    globals()['_TICK_MTIME'] = path.stat().st_mtime
+                    break
+                except OSError:
+                    continue
     except Exception as e:
-        print(f'[broker] symbol master refresh failed (using cached tick sizes): {e}')
-    _load_tick_map()
+        print(f'[broker] symbol master download failed (using any cached tick sizes): {e}')
+        _load_tick_map()
     if not _TICK_MAP:
         print('[broker] WARNING: no tick sizes loaded (symbol master missing). LIVE ENTRIES ARE PAUSED until it loads.')
     return len(_TICK_MAP)
@@ -371,17 +412,36 @@ def refresh_tick_sizes() -> int:
 
 def tick_sizes_loaded() -> bool:
     """True once the symbol master has been read (from disk, or after refresh_tick_sizes)."""
-    if not _TICK_MAP:
-        _load_tick_map()
+    _ensure_tick_sizes()
     return bool(_TICK_MAP)
+
+
+_TICK_TRIED_DAY = None
+
+
+def _ensure_tick_sizes() -> None:
+    """Load tick sizes on first use each day in ANY process. The order engine refreshes them itself, but the
+    web pod also rounds prices (by-hand orders, edits to a stop or target) and never runs that loop."""
+    global _TICK_TRIED_DAY
+    if _TICK_MAP:
+        return
+    _load_tick_map()
+    if _TICK_MAP:
+        return
+    from radar.utils import now_ist
+    today = now_ist().date()
+    if 'PYTEST_CURRENT_TEST' in os.environ:
+        return                          # unit tests never reach out to the network from here
+    if _TICK_TRIED_DAY != today:        # at most one download attempt per day from this path
+        _TICK_TRIED_DAY = today
+        refresh_tick_sizes()
 
 
 def tick_size(symbol: str | None) -> float:
     """Tick size for a FYERS symbol (NSE:XXX-EQ). Unknown symbol -> 0.05."""
     if not symbol:
         return _TICK_FALLBACK
-    if not _TICK_MAP:
-        _load_tick_map()
+    _ensure_tick_sizes()
     return _TICK_MAP.get(symbol, _TICK_FALLBACK)
 
 

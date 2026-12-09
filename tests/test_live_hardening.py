@@ -48,6 +48,32 @@ class TickSizeTest(unittest.TestCase):
         self.assertEqual(fy.place_order.call_args[0][0]['stopPrice'], 1234.6)
 
 
+class TickSizeReadOnlyDiskTest(unittest.TestCase):
+    def test_tick_sizes_load_even_when_the_data_directory_cannot_be_written(self):
+        # The web pod's /app/data is read-only: the download must still be USED, and cached somewhere writable.
+        tmp = Path(tempfile.mkdtemp())
+        readonly, writable = tmp / 'no_such_dir_ro' / 'nse_symbols.csv', tmp / 'cache' / 'nse_symbols.csv'
+        resp = Mock(); resp.read.return_value = MASTER.encode(); resp.__enter__ = lambda s: s; resp.__exit__ = lambda *a: False
+        real_mkdir = Path.mkdir
+
+        def mkdir(self, *a, **k):
+            if 'no_such_dir_ro' in str(self):
+                raise PermissionError(13, 'Permission denied')
+            return real_mkdir(self, *a, **k)
+
+        bo._TICK_MAP.clear(); bo._TICK_MTIME = None
+        try:
+            with patch.object(bo, '_tick_master_paths', return_value=[readonly, writable]), \
+                 patch('urllib.request.urlopen', return_value=resp), patch.object(Path, 'mkdir', mkdir):
+                self.assertEqual(bo.refresh_tick_sizes(), 4)
+                self.assertEqual(bo.tick_size('NSE:RELIANCE-EQ'), 0.1)
+                self.assertTrue(writable.exists())               # cached in the fallback location
+                bo._TICK_MAP.clear(); bo._TICK_MTIME = None
+                self.assertEqual(bo.refresh_tick_sizes(), 4)     # second call: served from today's cache
+        finally:
+            bo._TICK_MAP.clear(); bo._TICK_MTIME = None
+
+
 class MarginCacheTest(unittest.TestCase):
     def test_same_ticket_is_looked_up_once_and_cleared_on_a_fill(self):
         bo._MARGIN_CACHE.clear()

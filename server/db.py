@@ -223,7 +223,16 @@ def _apply_additive_migrations() -> None:
 def init_db() -> None:
     (ROOT / 'data').mkdir(parents=True, exist_ok=True)
     from . import models  # noqa: F401 — register tables
-    Base.metadata.create_all(engine)
+    try:
+        Base.metadata.create_all(engine)
+    except Exception as e:
+        # Several pods start together after a deploy; two can both decide a NEW table is missing and the
+        # loser's CREATE fails ("name is already used", ORA-00955 / "already exists"). The table is there:
+        # run once more, which now finds it and creates only what is still missing.
+        if 'ORA-00955' in str(e) or 'already exists' in str(e).lower():
+            Base.metadata.create_all(engine)
+        else:
+            raise
     _apply_additive_migrations()
 
 
