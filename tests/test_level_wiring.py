@@ -37,7 +37,8 @@ class SmcWiringTest(unittest.TestCase):
 
     def test_smc_trades_on_fresh_ob_tap(self):
         # New logic: price INSIDE a fresh bullish OB (97.8–98.2) -> a real trigger -> tradeable ticket
-        # with entry at the OB, stop just below it, target on liquidity/swing.
+        # with entry at the OB, stop just below it, target on liquidity/swing. (strong-level filter off
+        # here — it's exercised in StrongLevelFilterTest below.)
         cfg = {'use_level_engine': True, 'min_net_reward_risk': 1.0}
         plan = derive_smc_trade_plan(_state(_ramp()), DISCOUNT, 98.0, cfg)
         self.assertIn('entry', plan)
@@ -55,6 +56,11 @@ class SmcWiringTest(unittest.TestCase):
         self.assertIs(plan.get('confluence'), False)
         self.assertEqual(plan['side'], 'LONG')
 
+
+def _state_with_low(is_strong):
+    s = _state(_ramp())
+    s.swing_low = SMCPivot(level=95.0, time=T0, bar_index=2, pivot_type='LOW', is_strong=is_strong)
+    return s
 
 if __name__ == '__main__':
     unittest.main()

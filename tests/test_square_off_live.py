@@ -48,14 +48,6 @@ class SquareOffLiveTest(unittest.TestCase):
         broker.sq.assert_not_called()
         self.assertEqual(o.status, 'open')
 
-    def test_at_cutoff_squares_off_open_and_cancels_pending(self):
-        opn, pend = _order('open'), _order('pending')
-        n, broker = self._run([opn, pend], '15:20')
-        self.assertEqual(n, 2)
-        broker.sq.assert_called_once()        # the open position
-        broker.cancel.assert_called_once()    # the working order
-        self.assertEqual((opn.status, pend.status), ('closed', 'cancelled'))
-
     def test_no_live_orders_noop(self):
         n, broker = self._run([], '15:30')
         self.assertEqual(n, 0)

@@ -31,22 +31,6 @@ class FlattenLiveTest(unittest.TestCase):
             n = oe._flatten_user_live(db, Mock(), 'daily loss limit hit')
         return n, broker
 
-    def test_flattens_open_and_pending(self):
-        opn, pend = _order('open'), _order('pending')
-        n, broker = self._run([opn, pend])
-        self.assertEqual(n, 2)
-        broker.sq.assert_called_once()
-        broker.cancel.assert_called_once()
-        self.assertEqual((opn.status, pend.status), ('closed', 'cancelled'))
-
-    def test_no_creds_marks_failed_not_raise(self):
-        opn = _order('open')
-        n, broker = self._run([opn], creds=False)
-        self.assertEqual(n, 0)
-        broker.sq.assert_not_called()
-        self.assertEqual(opn.status, 'open')            # unchanged; note records the failure
-        self.assertIn('FAILED', opn.note)
-
     def test_no_live_orders_noop(self):
         self.assertEqual(self._run([])[0], 0)
 

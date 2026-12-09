@@ -334,10 +334,11 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
                 pool.append(swing_lo)
             if pool:
                 stop = min(stop, min(pool) - buf)
-        eqh_above = [l for l in (getattr(state, 'equal_highs', None) or []) if l > current_price]
-        target = (min(eqh_above) if eqh_above else                              # liquidity pool first
-                  state.swing_high.level if (state.swing_high and state.swing_high.level > current_price)
-                  else state.trailing_high)
+        # Target = the nearest equal-high liquidity or swing high above; the range extreme if none.
+        tc = [l for l in (getattr(state, 'equal_highs', None) or []) if l > current_price]
+        if state.swing_high and state.swing_high.level > current_price:
+            tc.append(state.swing_high.level)
+        target = min(tc) if tc else state.trailing_high
     else:  # SHORT
         if in_fresh_ob:
             stop = ob.high + buf
@@ -355,10 +356,11 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
                 pool.append(swing_hi)
             if pool:
                 stop = max(stop, max(pool) + buf)
-        eql_below = [l for l in (getattr(state, 'equal_lows', None) or []) if l < current_price]
-        target = (max(eql_below) if eql_below else                              # liquidity pool first
-                  state.swing_low.level if (state.swing_low and state.swing_low.level < current_price)
-                  else state.trailing_low)
+        # Mirror for a SHORT: nearest equal-low liquidity or swing low below; the range extreme if none.
+        tc = [l for l in (getattr(state, 'equal_lows', None) or []) if l < current_price]
+        if state.swing_low and state.swing_low.level < current_price:
+            tc.append(state.swing_low.level)
+        target = max(tc) if tc else state.trailing_low
 
     plan = {'side': side, 'in_fresh_ob': in_fresh_ob, 'in_sweep': in_sweep}
     if stop is None or target is None:
@@ -375,12 +377,13 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
         'target': round(target, 2),
         'rr': round(net_reward / risk, 2),
     })
-    # New SMC logic (use_level_engine ON): this is now a REAL trade — a fresh order-block tap (required
-    # above) with entry at the OB, stop beyond the OB, and the target on the nearest liquidity pool
-    # (EQH/EQL). Mark it confluence so the order engine takes it. No generic CMP-confluence override —
-    # that produced the arbitrary "somewhere in the zone" entries.
+    # Whether the trade is with a STRONG swing level (short into a strong high / long off a strong low).
+    # Shown on the radar as information; it is not a gate.
+    plan['strong_level'] = bool(
+        (side == 'SHORT' and state.swing_high and getattr(state.swing_high, 'is_strong', False))
+        or (side == 'LONG' and state.swing_low and getattr(state.swing_low, 'is_strong', False)))
     if level_engine.enabled(config):
-        plan['confluence'] = True
+        plan['confluence'] = True   # a priced OB-tap / sweep plan is tradeable (key kept for the consumers)
     return plan
 
 

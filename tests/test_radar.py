@@ -20,7 +20,7 @@ from radar.demo import demo_engine
 # use_level_engine OFF + min-stop floor OFF: these test the formula / state-machine mechanics with
 # exact numbers. The Level Engine (default ON) and the stop floor are covered by their own tests.
 CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
-           orb_min_stop_pct=0, orb_min_stop_atr_mult=0)
+           orb_min_stop_pct=0, orb_min_stop_atr_mult=0, orb_stop_beyond_liquidity=False)
 DAY = date(2026, 11, 4)
 SYM = 'NSE:TEST-EQ'
 
@@ -169,6 +169,19 @@ class RadarTests(unittest.TestCase):
         self.assertAlmostEqual(st.stop, 1000.4995, places=3)  # structural, below the OR high
         self.assertEqual(st.target, 1020)
         self.assertGreater(st.net_rr, 2)
+
+    def test_live_rule_puts_the_stop_beyond_the_far_side_of_the_range(self):
+        # The ORB rule in config.json: the stop sits past the OPPOSITE edge of the opening range (below the
+        # range low for a long), so a dip back through the whole range does not stop the trade out.
+        self.assertTrue(load_config()['orb_stop_beyond_liquidity'])
+        e = engine(highs=[1040], config=dict(CFG, orb_stop_beyond_liquidity=True))
+        e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
+        e.ingest_closed_bar(SYM, cd('09:20', 1002, 1007, 1001, 1005, 20000), market_dt(DAY, '09:25'))
+        st = e.states[SYM]
+        self.assertEqual((st.state, st.entry), ('CONFIRMED', 1005))
+        self.assertLess(st.stop, 998)                    # beyond the range LOW, not just under the range high
+        self.assertAlmostEqual(st.stop, 998 * (1 - 0.0005), places=3)
+        self.assertGreater(st.net_rr, 2)                 # the wider stop still has to clear the 2:1 gate
 
     def test_confirmed_no_ticket_when_rr_fails(self):
         # A CONFIRMED breakout whose nearest target is too close to clear 2:1 must leave the ticket

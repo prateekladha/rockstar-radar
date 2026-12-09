@@ -19,7 +19,7 @@ import os
 import socket
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
@@ -205,7 +205,14 @@ def _token_is_fresh_today(conn: BrokerConnection) -> bool:
         return False
     if ts.tzinfo is None:  # SQLite returns naive; we store UTC
         ts = ts.replace(tzinfo=timezone.utc)
-    return ts.astimezone(IST).date() == now_ist().date()
+    # FYERS access tokens die at ~06:00 IST the next morning (the token's own `exp`; docs say 6:30), not at
+    # midnight. So a token is usable from when it was minted until the first 06:00 IST after that: a login
+    # at 00:30 is dead by 06:00 the same calendar day, and a login at 21:00 is NOT good for tomorrow.
+    minted, now = ts.astimezone(IST), now_ist()
+    cutoff = minted.replace(hour=6, minute=0, second=0, microsecond=0)
+    if minted >= cutoff:
+        cutoff += timedelta(days=1)
+    return now < cutoff and minted.date() == now.date()
 
 
 def _cc_for(owner_id: int, app_id: str, token: str, idx: str, pins: str = '',

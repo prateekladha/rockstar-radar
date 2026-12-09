@@ -20,6 +20,7 @@ A raised/returned 429 anywhere would surface via the resilience layer (RateLimit
 import argparse
 import os
 import sys
+import tempfile
 import threading
 import time
 
@@ -113,7 +114,7 @@ def main():
             print('  on_error:', str(e)[:200])
 
         sock = order_ws.FyersOrderSocket(
-            access_token=f'{app_id}:{token}', write_to_file=False, log_path='',
+            access_token=f'{app_id}:{token}', write_to_file=False, log_path=tempfile.gettempdir(),
             on_connect=onopen, on_close=lambda m=None: print('  on_close'), on_error=onerr, on_orders=onmsg)
         threading.Thread(target=sock.connect, daemon=True).start()
         time.sleep(args.socket_secs)

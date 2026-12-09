@@ -56,7 +56,7 @@ export default function Trades() {
   const [awaitMsg, setAwaitMsg] = useState('')   // stale-ticket / funds / cap errors from confirm
   const loadAwaiting = async () => {
     try {
-      const r = await api('/api/orders?' + new URLSearchParams({ status: 'awaiting_confirm', mode, page_size: 50 }))
+      const r = await api('/api/orders?' + new URLSearchParams({ status: 'awaiting', mode, page_size: 50 }))
       setAwaiting((r && r.items) || [])
     } catch { setAwaiting([]) }
   }
@@ -75,7 +75,13 @@ export default function Trades() {
     { resetKey: `${mode}|${f.status}|${f.side}|${f.q}|${page}` })
 
   // Close CTA: exit the position at CMP (the backend uses the live price when no exit_price is sent).
-  const close = async (id) => { await api(`/api/orders/${id}/close`, { method: 'POST', body: {} }); refreshLive(); loadOrders() }
+  const [closeErr, setCloseErr] = useState('')
+  const close = async (id) => {
+    setCloseErr('')
+    try { await api(`/api/orders/${id}/close`, { method: 'POST', body: {} }) }
+    catch (e) { setCloseErr(e.message || 'Could not close the position') }
+    refreshLive(); loadOrders()
+  }
   const [closingAll, setClosingAll] = useState(false)
   const closeAll = async () => {
     if (!positions.length || closingAll) return
@@ -88,7 +94,7 @@ export default function Trades() {
   }
   const onTargetSaved = () => { refreshLive(); loadOrders() }
   const cancel = async (id) => { await api(`/api/orders/${id}/cancel`, { method: 'POST' }); refreshLive(); loadOrders() }
-  // Semi mode: the engine prepared these (awaiting_confirm); the user fires or drops them.
+  // Semi mode: the engine prepared these (awaiting); the user fires or drops them.
   const confirmOrder = async (id) => {
     try { setAwaitMsg(''); await api(`/api/orders/${id}/confirm`, { method: 'POST' }); loadAwaiting(); refreshLive(); loadOrders() }
     catch (e) { setAwaitMsg(e.message || 'Could not confirm'); loadAwaiting() }
@@ -187,6 +193,7 @@ export default function Trades() {
           {positions.length > 0 && <button className="btn danger" onClick={closeAll} disabled={closingAll}
             style={{ marginRight: 8 }}>{closingAll ? 'Closing…' : `Close all (${positions.length})`}</button>}
           <button className="btn primary" onClick={() => setPlace(true)}>+ New order</button></div>
+        {closeErr && <div className="hint" role="alert" style={{ color: 'var(--red, #d33)', padding: '6px 14px' }}>{closeErr}</div>}
         <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
           <table>
             <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num">Fill</th>
@@ -202,7 +209,7 @@ export default function Trades() {
                   <td className={'num ' + (o.unrealized != null ? (o.unrealized >= 0 ? 'up' : 'down') : '')}>{o.unrealized != null ? money(o.unrealized) : '—'}</td>
                   <td className="num"><div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
                     <button className="btn" onClick={() => setChartFor(o)}>Chart</button>
-                    <button className="btn danger" onClick={() => close(o.id)}>Close</button></div></td></tr>
+                    <button className="btn danger" disabled={!!o.closing} title={o.closing ? 'Exit order sent; waiting for the broker fill' : ''} onClick={() => close(o.id)}>{o.closing ? 'Closing…' : 'Close'}</button></div></td></tr>
               )) : <tr><td colSpan="10"><div className="empty">No open positions. Place an order or act on a radar signal.</div></td></tr>}
             </tbody>
           </table>

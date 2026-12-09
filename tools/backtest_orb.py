@@ -120,7 +120,7 @@ def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
             baseline_len=20, use_exit_engine=False, daily_adx_min=0.0, target_mode='plan',
             ema_filter=False, structure_exit=False, averaging=False, avg_pullback_frac=0.5,
             pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0,
-            dynamic_target='off', midday_skip=False) -> list:
+            dynamic_target='off', midday_skip=False, hold_to_close=False) -> list:
     """Replay each symbol day-by-day through a fresh ORB engine; return a list of trade dicts shaped like
     backtest.run() (symbol, side, day, at, pnl, result_r, reason, qty)."""
     trades = []
@@ -249,6 +249,10 @@ def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
                         ax = _adx([c.high for c in upto], [c.low for c in upto],
                                   [c.close for c in upto], adx_period)
                         ok = ax is not None and ax['adx'] >= adx_min
+                    if ok and hold_to_close:
+                        # Same trade selection (the plan's R:R filter above still applies), but no profit
+                        # target: the trade ends at its stop or at the session close.
+                        t = e + 1000 * risk if side == 'LONG' else e - 1000 * risk
                     if ok:
                         op = st.opening
                         factors = {'rvol': round(st.rvol, 2) if st.rvol is not None else None,

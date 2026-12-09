@@ -24,8 +24,10 @@ DAY = date(2026, 11, 4)
 SYM = 'NSE:TEST-EQ'
 
 # use_level_engine OFF: these exercise the formula/state-machine path (Level Engine tested separately).
-ONE_MIN = dict(load_config(), use_one_minute_candles=True, rvol_mode='per_bar', use_level_engine=False)
-FIVE_MIN = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False)
+ONE_MIN = dict(load_config(), use_one_minute_candles=True, rvol_mode='per_bar', use_level_engine=False,
+               orb_stop_beyond_liquidity=False)
+FIVE_MIN = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
+               orb_stop_beyond_liquidity=False)
 
 # 09:15-09:19 inclusive: five 1-minute bars spanning the 5-minute opening range. The high (1004)
 # and low (998) sit on different bars, so a merged range can only be right if all five are used.

@@ -56,7 +56,7 @@ class ProtectiveLegsTest(unittest.TestCase):
         self.assertEqual((o.stop_order_id, o.target_order_id), ('SID', 'TID'))
 
     def test_idempotent_when_already_protected(self):
-        o = self._o(stop_id='EXISTING')
+        o = self._o(stop_id='EXISTING'); o.target_order_id = 'TGT'
         with patch('server.broker_orders.place_exit_leg') as p:
             self.assertTrue(oe._place_protective_legs('A', 'T', o))
             p.assert_not_called()

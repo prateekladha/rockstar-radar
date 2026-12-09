@@ -9,6 +9,8 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from radar.control import user_settings
+
 from ..auth import require_user
 from ..db import get_db
 from ..listing import apply_sort
@@ -139,7 +141,7 @@ async def place_order(request: Request, user: User = Depends(require_user),
 
     from radar.utils import load_config
     cfg = load_config()
-    sdata = (user.settings.data if user.settings else {}) or {}
+    sdata = user_settings(user.settings.data if user.settings else None)
     risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
 
     broker_oid = None
@@ -150,6 +152,15 @@ async def place_order(request: Request, user: User = Depends(require_user),
         if not own.token_enc or not scanners._token_is_fresh_today(own):
             return JSONResponse({'error': 'Log in to your broker for today before placing a live '
                                  'order.', 'need_login': True}, status_code=403)
+        if not stop:
+            return JSONResponse({'error': 'A live order needs a stop. The app places it at the broker as '
+                                 'soon as the entry fills.'}, status_code=400)
+        from ..order_engine import _account_gate, _price_map
+        blocked, why, _ = _account_gate(db, user, sdata, cfg,
+                                        float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0),
+                                        _price_map(db, user))
+        if blocked:   # trading stopped, daily loss limit hit, or the book is full
+            return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
         # Live capital comes from the BROKER (not Settings). Insufficient funds -> clear message,
         # never a silent fall back to paper.
         token = decrypt(own.token_enc) or ''
@@ -169,11 +180,8 @@ async def place_order(request: Request, user: User = Depends(require_user),
                                  f'over your limit of ₹{round(max_risk):,} ({risk_pct}% of your broker '
                                  f'balance ₹{round(capital):,}). Lower the quantity or tighten the '
                                  'stop.'}, status_code=400)
-        try:
-            broker_oid = place_live_order(own.app_id, token, symbol=symbol, side=side, qty=qty,
-                                          entry=entry, stop=stop, target=target, order_type=order_type)
-        except OrderError as e:
-            return JSONResponse({'error': 'Broker rejected the order: ' + str(e)}, status_code=400)
+        # The broker call happens BELOW, after the row is saved: an order must never exist at the broker
+        # without a local row that carries its tag.
     else:
         # Paper risk ceiling uses the user's configured capital (Settings, else config).
         capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
@@ -204,6 +212,26 @@ async def place_order(request: Request, user: User = Depends(require_user),
         pass
     db.commit()
     db.refresh(o)
+    if mode == 'live':
+        # Same contract as the engine's entries: saved row first, tagged order, app-managed stop/target legs
+        # after the fill (no broker bracket), and a lost reply keeps the row so the engine can match it.
+        from ..broker_orders import BrokerUncertain
+        from ..order_engine import _fy_symbol
+        o.exit_sent_at = datetime.utcnow()           # entry send time (grace clock while unconfirmed)
+        db.commit()
+        try:
+            o.broker_order_id = place_live_order(own.app_id, token, symbol=_fy_symbol(symbol), side=side,
+                                                 qty=qty, entry=entry, stop=stop, target=target,
+                                                 order_type=order_type, bracket=False, order_tag=f'rr{o.id}')
+        except BrokerUncertain:
+            o.note = ((o.note or '') + ' [LIVE UNCONFIRMED: no reply from broker]')[:255]
+        except OrderError as e:
+            o.status, o.closed_at = 'rejected', datetime.utcnow()
+            o.note = ((o.note or '') + f' [LIVE REJECTED: {str(e)[:80]}]')[:255]
+            db.commit()
+            return JSONResponse({'error': 'Broker rejected the order: ' + str(e)}, status_code=400)
+        db.commit()
+        db.refresh(o)
     # Paper: if the market has already traded through the entry, fill it immediately so it shows as
     # an open position at once (otherwise the engine fills it on its next pass, within seconds).
     if mode == 'paper':
@@ -232,18 +260,19 @@ async def close_order(oid: int, request: Request, user: User = Depends(require_u
     live_px = _price_map(db, user).get(_bare(o.symbol))
     # Live: square off at the broker (user-initiated — the only place we fire an exit order).
     if o.mode == 'live':
-        from .. import scanners
-        from ..broker_orders import OrderError, square_off_live
-        from ..crypto import decrypt
-        own = scanners._own_broker(db, user)
-        if own is None or not own.token_enc or not scanners._token_is_fresh_today(own):
+        # Real exit: cancel the legs, exit what is actually held, and let the broker's fill close the row.
+        from ..order_engine import _exit_live, _live_creds
+        app_id, token = _live_creds(db, user)
+        if not (app_id and token):
             return JSONResponse({'error': 'Log in to your broker for today to close this live '
                                  'position.', 'need_login': True}, status_code=403)
-        try:
-            square_off_live(own.app_id, decrypt(own.token_enc) or '', symbol=o.symbol,
-                            side=o.side, qty=o.qty)
-        except OrderError as e:
-            return JSONResponse({'error': 'Broker rejected the square-off: ' + str(e)}, status_code=400)
+        if not _exit_live(db, user, app_id, token, o, 'manual'):
+            db.commit()
+            return JSONResponse({'error': 'The exit could not be sent to the broker. The position is still '
+                                 'open and its stop order is being restored. Try again in a few seconds.'},
+                                status_code=502)
+        db.commit()
+        return o.public()   # status stays "open" with closing=true until the fill is confirmed
     exit_price = float(b.get('exit_price') or live_px or o.target or o.fill_price or o.entry)
     # Tag the manual exit so the auto-trader won't fight the override by re-entering this symbol today.
     mark_closed(o, exit_price, reason='manual')
@@ -280,7 +309,7 @@ def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, tok
     if need > avail + 1e-6:
         return JSONResponse({'error': f'Not enough margin to fire now — needs ₹{need:,.0f}, available '
                              f'₹{avail:,.0f}.'}, status_code=400)
-    sdata = (user.settings.data if user.settings else {}) or {}
+    sdata = user_settings(user.settings.data if user.settings else None)
     try:
         pct = float(sdata.get('max_broker_capital_pct', 100) or 100)
     except (TypeError, ValueError):
@@ -301,39 +330,67 @@ def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, tok
 
 @router.post('/orders/{oid}/confirm')
 async def confirm_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
-    """SEMI mode: the user confirms an `awaiting_confirm` auto order -> fire it now. Live places the real
+    """SEMI mode: the user confirms an `awaiting` auto order -> fire it now. Live places the real
     FYERS order (plain entry; B1 protective legs are attached at fill by _sync_live); paper releases it to
     the sim fill. A live order requires a protective stop (B1) and is re-validated against the current
     price + funds (the ticket may be stale)."""
     o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
     if o is None:
         return JSONResponse({'error': 'Order not found.'}, status_code=404)
-    if o.status != 'awaiting_confirm':
+    if o.status != 'awaiting':
         return JSONResponse({'error': 'This order is not awaiting confirmation.'}, status_code=400)
+    def _claim() -> bool:
+        """Atomically move awaiting -> pending. Only ONE of several simultaneous confirms (double tap, two
+        devices, a retry) wins; the rest see zero rows changed and must not place anything."""
+        n = (db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting')
+             .update({'status': 'pending', 'exit_sent_at': datetime.utcnow()}, synchronize_session=False))
+        db.commit()
+        db.refresh(o)
+        return n == 1
+
+    already = JSONResponse({'error': 'This order was already confirmed.'}, status_code=409)
+    # The same account checks the engine applies to its own entries: a ticket prepared before a stop, a loss
+    # limit breach or a full book must not be fired after it.
+    from radar.utils import load_config
+    from ..order_engine import _account_gate, _price_map
+    _cfg = load_config()
+    _sd = user_settings(user.settings.data if user.settings else None)
+    blocked, why, _ = _account_gate(db, user, _sd, _cfg,
+                                    float(_sd.get('capital_inr', _cfg.get('capital_inr', 0)) or 0),
+                                    _price_map(db, user))
+    if blocked:
+        return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
     if o.mode == 'live':
-        from .. import scanners
-        from ..broker_orders import OrderError, place_live_order
-        from ..crypto import decrypt
-        from ..order_engine import _fy_symbol
+        from ..broker_orders import BrokerUncertain, OrderError, place_live_order
+        from ..order_engine import _fy_symbol, _live_creds
         if not o.stop:
             return JSONResponse({'error': 'A live order needs a protective stop.'}, status_code=400)
-        own = scanners._own_broker(db, user)
-        if own is None or not own.token_enc or not scanners._token_is_fresh_today(own):
+        app_id, token = _live_creds(db, user)
+        if not (app_id and token):
             return JSONResponse({'error': 'Log in to your broker for today to fire this live order.',
                                  'need_login': True}, status_code=403)
-        token = decrypt(own.token_enc) or ''
-        err = _revalidate_live_confirm(db, user, o, own.app_id, token)   # stale ticket / funds / cap
+        err = _revalidate_live_confirm(db, user, o, app_id, token)   # stale ticket / funds / cap
         if err is not None:
             return err
+        if not _claim():
+            return already
         try:
-            o.broker_order_id = place_live_order(own.app_id, token,
+            o.broker_order_id = place_live_order(app_id, token,
                                                  symbol=_fy_symbol(o.symbol), side=o.side, qty=o.qty,
                                                  entry=o.entry, stop=o.stop, target=o.target,
                                                  order_type=o.order_type or 'market', bracket=False,
                                                  order_tag=f'rr{o.id}')
+        except BrokerUncertain:
+            # No reply: the order may exist. Stay pending; the engine matches it by tag or releases it.
+            o.note = ((o.note or '') + ' [CONFIRMED, LIVE UNCONFIRMED]')[:255]
+            db.commit()
+            return o.public()
         except OrderError as e:
+            o.status = 'awaiting'            # definitely not placed: hand the ticket back for another try
+            db.commit()
             return JSONResponse({'error': 'Broker rejected the order: ' + str(e)}, status_code=400)
-    o.status = 'pending'          # live: synced + legs attached on fill; paper: the sim fills it
+    elif not _claim():
+        return already
     o.note = ((o.note or '') + ' [CONFIRMED]')[:255]
     db.commit()
     return o.public()
@@ -341,12 +398,12 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
 
 @router.post('/orders/{oid}/skip')
 async def skip_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
-    """SEMI mode: the user declines an `awaiting_confirm` order -> cancel it (it was never placed)."""
+    """SEMI mode: the user declines an `awaiting` order -> cancel it (it was never placed)."""
     from datetime import datetime
     o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
     if o is None:
         return JSONResponse({'error': 'Order not found.'}, status_code=404)
-    if o.status != 'awaiting_confirm':
+    if o.status != 'awaiting':
         return JSONResponse({'error': 'This order is not awaiting confirmation.'}, status_code=400)
     o.status, o.closed_at = 'cancelled', datetime.utcnow()
     o.note = ((o.note or '') + ' [SKIPPED]')[:255]
@@ -372,15 +429,16 @@ def _modify_live_leg(db: Session, user: User, o: Order, *, kind: str, price: flo
     if o.mode != 'live' or o.status != 'open' or not leg_id:
         return None
     from ..broker_orders import modify_live_order, OrderError
+    from ..order_engine import _fy_symbol
     app_id, token = _live_creds(db, user)
     if not (app_id and token):
         return JSONResponse({'error': 'Broker not connected — reconnect to edit a live order.'},
                             status_code=400)
     try:
         if kind == 'stop':
-            modify_live_order(app_id, token, leg_id, order_type=3, stop_price=price)
+            modify_live_order(app_id, token, leg_id, order_type=3, stop_price=price, symbol=_fy_symbol(o.symbol))
         else:
-            modify_live_order(app_id, token, leg_id, order_type=1, limit_price=price)
+            modify_live_order(app_id, token, leg_id, order_type=1, limit_price=price, symbol=_fy_symbol(o.symbol))
     except OrderError as e:
         return JSONResponse({'error': f'Broker rejected the {kind} change: {e}'}, status_code=400)
     return None
@@ -426,6 +484,7 @@ async def update_target(oid: int, request: Request, user: User = Depends(require
     if err is not None:
         return err
     o.target = target
+    o.target_locked = 1   # a manual edit wins — the SMC dynamic-target re-aim must not overwrite it
     db.commit()
     return o.public()
 
@@ -525,15 +584,34 @@ async def cancel_order(oid: int, user: User = Depends(require_user), db: Session
         return JSONResponse({'error': 'No working order to cancel (it may already be filled or '
                              'closed).'}, status_code=404)
     if o.mode == 'live' and o.broker_order_id:
-        from .. import scanners
-        from ..broker_orders import OrderError, cancel_live_order
-        from ..crypto import decrypt
-        own = scanners._own_broker(db, user)
-        if own and own.token_enc and scanners._token_is_fresh_today(own):
-            try:
-                cancel_live_order(own.app_id, decrypt(own.token_enc) or '', o.broker_order_id)
-            except OrderError as e:
-                return JSONResponse({'error': 'Broker rejected the cancel: ' + str(e)}, status_code=400)
+        from ..broker_orders import OrderError, cancel_live_order, fetch_orderbook
+        from ..order_engine import _live_creds, _resolve_entry
+        app_id, token = _live_creds(db, user)
+        if not (app_id and token):
+            return JSONResponse({'error': 'Log in to your broker for today to cancel this live order.',
+                                 'need_login': True}, status_code=403)
+        err = None
+        try:
+            cancel_live_order(app_id, token, o.broker_order_id)
+        except OrderError as e:
+            err = e
+        # The order book decides what really happened (cancelled, part-filled, or filled before the cancel).
+        try:
+            info = fetch_orderbook(app_id, token).get(o.broker_order_id)
+        except OrderError:
+            info = None
+        if info and _resolve_entry(o, info):
+            db.commit()
+            if o.status == 'open':
+                return JSONResponse({'error': f'The order had already filled ({o.qty} shares). It is now an '
+                                     'open position; use Close to exit it.'}, status_code=409)
+            return o.public()
+        if err is not None:
+            return JSONResponse({'error': 'Broker rejected the cancel: ' + str(err)}, status_code=400)
+        return o.public()   # cancel accepted, not yet reflected: the engine marks it cancelled shortly
+    if o.mode == 'live':
+        return JSONResponse({'error': 'This order is still being confirmed with the broker. Try again in '
+                             'a few seconds.'}, status_code=409)
     o.status = 'cancelled'
     o.closed_at = datetime.utcnow()
     db.commit()

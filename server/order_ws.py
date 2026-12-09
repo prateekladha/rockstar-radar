@@ -17,9 +17,15 @@ envelope are the only things a live connection must confirm (noted inline).
 from __future__ import annotations
 
 import threading
+import tempfile
 from datetime import datetime
 
 from .models import Order, User
+
+# The FYERS SDK writes its log under log_path (empty -> the CWD, which is /app and NOT writable by the
+# non-root container user -> PermissionError that kills the socket). Point it at the temp dir, like
+# broker_orders._model does for the REST client.
+_WS_LOG_DIR = tempfile.gettempdir()
 
 # FYERS order status ints (orderbook + order websocket): see broker_orders._FY_STATUS.
 _FILLED, _CANCELLED, _REJECTED = 2, 1, 5
@@ -55,6 +61,8 @@ def apply_order_event(db, user: User, app_id: str, token: str, ev: dict) -> bool
             db.commit()
             return True
         if status == _CANCELLED:
+            if int(ev.get('filledQty') or 0) > 0:
+                return False   # part-filled then cancelled = a real position: the poll opens + protects it
             o.status = 'cancelled'; db.commit(); return True
         if status == _REJECTED:
             o.status = 'rejected'; db.commit(); return True
@@ -68,6 +76,13 @@ def apply_order_event(db, user: User, app_id: str, token: str, ev: dict) -> bool
                    (Order.stop_order_id == oid) | (Order.target_order_id == oid)).first())
     if leg is None:
         return False
+    # Only a leg that covers the WHOLE position is closed from the push. After a part fill the sizes differ
+    # (the stop was resized, shares were booked); the REST poll owns that accounting.
+    ev_qty = ev.get('qty')
+    if (leg.booked_qty or 0) or (ev_qty and int(ev_qty) != int(leg.qty or 0)):
+        return False
+    if 'STOP RESIZE FAILED' in (leg.note or ''):
+        return False   # the stop was left larger than the position: only the poll can account for that fill
     from .order_engine import mark_closed          # lazy: avoid import cycle
     from .broker_orders import cancel_live_order, OrderError
     if leg.stop_order_id == oid:
@@ -80,7 +95,7 @@ def apply_order_event(db, user: User, app_id: str, token: str, ev: dict) -> bool
         try:
             cancel_live_order(app_id, token, sibling)   # OCO: the other leg must go, now
         except OrderError:
-            pass   # the REST reconciler will catch a missed cancel next pass
+            pass   # the engine's closed-row sweep (_sync_live) retries this cancel until the leg is dead
     db.commit()
     return True
 
@@ -129,7 +144,7 @@ class OrderSocketManager:
             self._on_orders(user_id, app_id, token, message)
 
         sock = order_ws.FyersOrderSocket(
-            access_token=access, write_to_file=False, log_path='',
+            access_token=access, write_to_file=False, log_path=_WS_LOG_DIR,
             on_connect=on_connect, on_close=lambda m=None: None,
             on_error=lambda e=None: print(f'order-ws error (user {user_id}): {e}'),
             on_orders=on_orders)

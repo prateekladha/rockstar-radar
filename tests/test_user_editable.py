@@ -21,12 +21,27 @@ class UserEditableTest(unittest.TestCase):
         with self.assertRaises(ControlError):
             validate_config_patch({'paper_slippage_bps': 3}, allowed_keys=USER_EDITABLE)
 
-    def test_order_level_behaviours_are_now_per_user(self):
-        # These two moved from global-only to per-user (read from settings.data by the order engine).
-        for k in ('max_trades_per_symbol', 'smc_block_reentry_after_stop'):
-            self.assertIn(k, USER_EDITABLE)
-        self.assertEqual(validate_config_patch({'max_trades_per_symbol': 3}, allowed_keys=USER_EDITABLE),
-                         {'max_trades_per_symbol': 3})
+    def test_exactly_ten_user_settings_and_strategy_constants_are_not_among_them(self):
+        from radar.control import USER_SETTINGS
+        self.assertEqual(len(USER_SETTINGS), 10)
+        for k in ('max_trades_per_symbol', 'smc_block_reentry_after_stop', 'smc_enforce_min_rr'):
+            self.assertNotIn(k, USER_EDITABLE)
+            with self.assertRaises(ControlError):
+                validate_config_patch({k: 1}, allowed_keys=USER_EDITABLE)
+
+    def test_engine_ignores_strategy_constants_frozen_in_an_old_row(self):
+        from radar.control import user_settings
+        row = {'capital_inr': 196000, 'orb_capital_frac': 0.4, 'capital_split_enabled': True,
+               'smc_enforce_min_rr': False, 'max_extension_pct': 0.45, 'sim_speed': 10, 'square_off_time': ''}
+        self.assertEqual(user_settings(row), {'capital_inr': 196000, 'sim_speed': 10})
+
+    def test_kill_switch_cannot_be_switched_off_and_times_must_be_padded(self):
+        with self.assertRaises(ControlError):
+            validate_config_patch({'daily_max_loss_pct': 0}, allowed_keys=USER_EDITABLE)
+        with self.assertRaises(ControlError):
+            validate_config_patch({'square_off_time': '9:30'}, allowed_keys=USER_EDITABLE)   # sorts after "15:00"
+        self.assertEqual(validate_config_patch({'square_off_time': '15:10'}, allowed_keys=USER_EDITABLE),
+                         {'square_off_time': '15:10'})
 
     def test_global_writer_still_accepts_global_key(self):
         # No allowed_keys → full EDITABLE_CONFIG (the global config writer path).
@@ -41,3 +56,19 @@ class UserEditableTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MultiChoicePatchTest(unittest.TestCase):
+    """Regression: a 'choice'/'enum' key must not clobber the allowed-key set for the keys after it
+    (the settings page sends orb_exec_mode then smc_exec_mode in one PATCH)."""
+    def test_two_choice_keys_then_others_in_one_patch(self):
+        from radar.control import USER_EDITABLE, validate_config_patch
+        out = validate_config_patch({'orb_exec_mode': 'auto', 'smc_exec_mode': 'manual',
+                                     'max_broker_capital_pct': 50, 'max_concurrent_positions': 2},
+                                    allowed_keys=USER_EDITABLE)
+        self.assertEqual((out['orb_exec_mode'], out['smc_exec_mode']), ('auto', 'manual'))
+
+    def test_bad_choice_still_rejected(self):
+        from radar.control import ControlError, USER_EDITABLE, validate_config_patch
+        with self.assertRaises(ControlError):
+            validate_config_patch({'orb_exec_mode': 'yolo'}, allowed_keys=USER_EDITABLE)

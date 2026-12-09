@@ -54,9 +54,12 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        for t in (sched_task, engine_task, simworker_task):
-            if t:
-                t.cancel()
+        tasks = [t for t in (sched_task, engine_task, simworker_task) if t]
+        for t in tasks:
+            t.cancel()
+        # Let them finish their shutdown work: the order engine waits for its running pass and only then
+        # releases the engine lease, so the next pod never overlaps with this one.
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title='Rockstar Radar', lifespan=lifespan)
@@ -247,23 +250,19 @@ async def api_put_watchlist(request: Request, user: User = Depends(require_user)
 
 @app.get('/api/settings')
 def api_get_settings(user: User = Depends(require_user)):
-    base = {k: load_config().get(k) for k in USER_EDITABLE}
-    # Only expose PER-USER-editable keys (USER_EDITABLE). The rest of EDITABLE_CONFIG is global-only
-    # engine/strategy config that the shared scanner reads from config.json — exposing it here let the UI
-    # silently no-op a per-user override, so it's withheld. A non-editable key that happens to live in
-    # settings.data (e.g. sim_speed, managed via /api/me) is likewise not echoed back.
-    overrides = (user.settings.data if user.settings else {}) or {}
-    # A null/empty override must NOT blank out the config.json default — otherwise a field a user never
-    # set (or that was saved empty by an earlier UI bug, e.g. square_off_time / new_trade_cutoff) shows
-    # blank and fails validation. Fall back to the default for those.
-    base.update({k: v for k, v in overrides.items() if k in USER_EDITABLE and v not in (None, '')})
-    # exec modes have no config default — surface the EFFECTIVE value (the user's explicit setting, else the
-    # legacy auto_paper_trade fallback) so the UI matches what the engine actually does and a Save can't
-    # silently flip auto off for a user who never opened these dropdowns.
+    """The user's settings: exactly radar.control.USER_SETTINGS, in that order, each with its effective
+    value (the user's own, else the config.json default)."""
+    from radar.control import USER_SETTINGS, user_settings
     from .order_engine import _exec_mode
-    base['orb_exec_mode'] = _exec_mode(user, overrides, load_config(), 'orb')
-    base['smc_exec_mode'] = _exec_mode(user, overrides, load_config(), 'smc')
-    return base
+    cfg = load_config()
+    mine = user_settings(user.settings.data if user.settings else None)
+    out = {k: mine.get(k, cfg.get(k)) for k in USER_SETTINGS}
+    if float(out.get('daily_max_loss_pct') or 0) <= 0:      # older rows stored 0 (= off): show what applies
+        out['daily_max_loss_pct'] = float(cfg.get('daily_max_loss_pct', 0) or 0) or 3.0
+    # The modes have no config default: show what the engine actually does for this user.
+    out['orb_exec_mode'] = _exec_mode(user, mine, cfg, 'orb')
+    out['smc_exec_mode'] = _exec_mode(user, mine, cfg, 'smc')
+    return out
 
 
 @app.get('/api/activity')
@@ -292,7 +291,9 @@ async def api_patch_settings(request: Request, user: User = Depends(require_user
     except ControlError as e:
         return JSONResponse({'error': str(e)}, status_code=400)
     st = user.settings or Settings(user_id=user.id, data={})
-    data = dict(st.data or {})
+    # Saving also drops strategy constants an older settings page froze into this row.
+    from radar.control import user_settings
+    data = user_settings(st.data)
     data.update(cleaned)
     st.data = data
     db.add(st)

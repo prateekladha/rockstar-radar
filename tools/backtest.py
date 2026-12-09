@@ -361,6 +361,12 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                         if dax is None or dax['adx'] < daily_adx_min:
                             continue
                     pl = opp.trade
+                    # Honor the live confluence gate (strong-level + VP-confluence), exactly like the
+                    # order engine's `_auto_trade_smc` does: under the level engine, a plan is auto-tradeable
+                    # ONLY when plan['confluence'] is True. Without this, the harness enters on bare taps and
+                    # silently ignores the gates (the bug that made strong/VP look like no-ops).
+                    if cfg.get('use_level_engine') and not pl.get('confluence'):
+                        continue
                     side, e, s, t, rr = (pl.get('side'), pl.get('entry'), pl.get('stop'),
                                          pl.get('target'), pl.get('rr'))
                     if side in ('LONG', 'SHORT') and e and s and t:

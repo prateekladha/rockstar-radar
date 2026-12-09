@@ -210,6 +210,12 @@ class Order(Base):
     broker_order_id = Column(String(64))                        # broker's ENTRY order id (live orders)
     stop_order_id = Column(String(64))       # B1: broker id of the app-managed protective STOP leg (live)
     target_order_id = Column(String(64))     # B1: broker id of the app-managed TARGET leg (live, OCO)
+    target_locked = Column(Integer, default=0)   # 1 = user set the target manually; dynamic-target won't override
+    exit_order_id = Column(String(64))       # broker id of a market EXIT in flight ('?' = sent, reply lost)
+    exit_sent_at = Column(DateTime)          # when that exit was sent
+    exit_attempt = Column(Integer, default=0)   # numbers each exit attempt so every one has its own tag
+    stop_sent_at = Column(DateTime)          # the STOP leg was sent and its reply lost (wait before re-placing)
+    target_sent_at = Column(DateTime)        # same, for the TARGET leg
     fill_price = Column(Float)               # actual entry fill price (set when it fills -> open)
     filled_at = Column(DateTime)             # when it filled
     pnl = Column(Float)                      # realised ₹ when closed
@@ -254,7 +260,7 @@ class Order(Base):
             'working': self.status == 'pending', 'source': self.source,
             'pnl': self.pnl, 'result_r': self.result_r, 'unrealized': unreal, 'note': self.note,
             'ltp': last_price,   # live price (open positions) so the UI can show it next to entry
-            'gross_pnl': self.gross_pnl, 'charges': self.charges, 'exit_reason': self.exit_reason,
+            'gross_pnl': self.gross_pnl, 'charges': self.charges, 'exit_reason': self.exit_reason, 'closing': bool(self.exit_order_id),
         }
 
 
@@ -352,6 +358,14 @@ class SimRun(Base):
     max_drawdown_r = Column(Float)
 
     user = relationship('User')
+
+
+class EngineLease(Base):
+    """One row per background engine: who is allowed to run it right now (see order_engine._hold_lease)."""
+    __tablename__ = 'engine_leases'
+    name = Column(String(32), primary_key=True)
+    holder = Column(String(128))
+    expires_at = Column(DateTime)
 
 
 class SimHistoricalBar(Base):

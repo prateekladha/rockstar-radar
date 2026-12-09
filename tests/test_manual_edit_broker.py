@@ -26,13 +26,15 @@ class ModifyLiveLegTest(unittest.TestCase):
         with patch.object(tr, '_live_creds', return_value=('A', 'T')), \
              patch('server.broker_orders.modify_live_order') as mod:
             self.assertIsNone(tr._modify_live_leg(Mock(), Mock(), self._o(), kind='stop', price=94.0))
-            self.assertEqual(mod.call_args.kwargs, {'order_type': 3, 'stop_price': 94.0})
+            kw = dict(mod.call_args.kwargs); self.assertTrue(kw.pop('symbol').startswith('NSE:'))
+            self.assertEqual(kw, {'order_type': 3, 'stop_price': 94.0})
 
     def test_live_target_moves_broker_leg(self):
         with patch.object(tr, '_live_creds', return_value=('A', 'T')), \
              patch('server.broker_orders.modify_live_order') as mod:
             tr._modify_live_leg(Mock(), Mock(), self._o(), kind='target', price=150.0)
-            self.assertEqual(mod.call_args.kwargs, {'order_type': 1, 'limit_price': 150.0})
+            kw = dict(mod.call_args.kwargs); self.assertTrue(kw.pop('symbol').startswith('NSE:'))
+            self.assertEqual(kw, {'order_type': 1, 'limit_price': 150.0})
 
     def test_no_broker_connection_returns_error(self):
         with patch.object(tr, '_live_creds', return_value=(None, None)):

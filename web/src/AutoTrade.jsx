@@ -11,8 +11,7 @@ export default function AutoTrade() {
   return (
     <>
       <ScanUniverse />
-      <StrategyRisk />
-      <AutoTradeFlags />
+      <TradingSettings />
       <PrerequisiteChecks />
       <RvolSettings />
       <EmaSettings />
@@ -20,29 +19,102 @@ export default function AutoTrade() {
   )
 }
 
-// Per-user auto-trade / SMC strategy flags — overrides of config.json defaults, resolved by the order
-// engine as sdata.get(key, cfg.get(key)). Only these keys are PATCHed so nothing else is rewritten.
-// Per-user strategy knobs rendered in StrategyRisk. Stop-placement keys (smc_stop_mode, orb_stop_mode,
-// smc_atr_stop_floor[_mult], auto_trade_smc_atr_stop_mult) are NOT here — they're engine-global (shared
-// scanner reads config.json), tuned via config.json, so showing them per-user would silently no-op.
-const STRATEGY_KEYS = [
-  'orb_exec_mode', 'smc_exec_mode', 'max_broker_capital_pct',
-  'smc_runner_target', 'smc_enforce_min_rr',
-  'smc_block_reentry_after_stop', 'max_trades_per_symbol',
-]
+// The ten settings a user controls (radar/control.py USER_SETTINGS — the server sends exactly these).
+// Everything else about the strategies is one shared definition in config.json and is not editable here.
 const EXEC_OPTS = [
-  { value: 'manual', label: 'Manual — you place it' },
-  { value: 'semi', label: 'Semi — prepare, you confirm' },
-  { value: 'auto', label: 'Auto — engine fires' },
+  { value: 'manual', label: 'Manual — signals only, you place the order' },
+  { value: 'semi', label: 'Semi — order is prepared, you confirm' },
+  { value: 'auto', label: 'Auto — the engine places it' },
 ]
-const STRATEGY_SET = new Set(STRATEGY_KEYS)
-// Keys in the /api/settings payload that aren't plain numbers — rendered specially in <StrategyRisk/>.
-const TIME_KEYS = ['open_range_start', 'watch_start', 'new_signals_stop', 'square_off_time', 'new_trade_cutoff']
-const BOOL_KEYS = ['use_one_minute_candles', 'use_level_engine', 'smc_faithful_detectors', 'orb_averaging', 'smc_averaging', 'orb_capital_reserve', 'capital_split_enabled', 'retest_reversal_invalidate', 'smc_dynamic_target', 'trading_halted', 'paper_capital_includes_realized']
-// Secondary knobs kept out of the grid (still saved with their value; tune via config/API if needed).
-const HIDDEN_KEYS = ['orb_avg_pullback_frac', 'smc_avg_pullback_frac', 'orb_reserve_frac', 'orb_reserve_until']
-const okTime = (t) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(t))
-const human = (k) => k.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/Pct/g, '%').replace(/Inr/g, '₹').replace(/Cr/g, '(cr)').replace(/Atr/g, 'ATR').replace(/Rvol/g, 'RVOL').replace(/Or /g, 'OR ')
+const okTime = (t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(t))
+const FIELDS = [
+  { group: 'Money at risk' },
+  { k: 'capital_inr', label: 'Trading capital (₹)', kind: 'num', min: 1000, hint: 'Position sizes are calculated from this amount.' },
+  { k: 'risk_pct', label: 'Risk per trade (%)', kind: 'num', min: 0.1, max: 10, step: 0.1, hint: 'Share of capital lost if one trade hits its stop.' },
+  { k: 'daily_max_loss_pct', label: 'Daily loss limit (%)', kind: 'num', min: 0.5, max: 20, step: 0.5, hint: 'At this loss for the day, everything is closed and trading stops until tomorrow.' },
+  { k: 'max_concurrent_positions', label: 'Max open positions', kind: 'int', min: 1, max: 100, hint: 'No new trade is opened beyond this many at once.' },
+  { k: 'max_broker_capital_pct', label: 'Share of broker balance to use (%)', kind: 'num', min: 1, max: 100, hint: 'Live trading only: margin blocked never exceeds this share of your broker balance.' },
+  { group: 'How trades are placed' },
+  { k: 'orb_exec_mode', label: 'ORB (opening range breakout)', kind: 'mode' },
+  { k: 'smc_exec_mode', label: 'SMC (smart money concepts)', kind: 'mode' },
+  { group: 'Session times' },
+  { k: 'new_trade_cutoff', label: 'No new trades after', kind: 'time', hint: 'Open trades keep running; no new ones start.' },
+  { k: 'square_off_time', label: 'Close everything at', kind: 'time', hint: 'All open positions are closed at this time.' },
+]
+
+const GROUPS = FIELDS.reduce((acc, f) => { if (f.group) acc.push({ title: f.group, fields: [] }); else acc[acc.length - 1].fields.push(f); return acc }, [])
+
+function TradingSettings() {
+  const [cfg, setCfg] = useState(null)
+  const [saved, setSaved] = useState(null)
+  const [msg, setMsg] = useState('')
+  useEffect(() => { api('/api/settings').then(r => { setCfg(r); setSaved(r) }).catch(e => setMsg('Error: ' + e.message)) }, [])
+  if (!cfg) return msg ? <div className="banner toast err">{msg}</div> : null
+  const set = (k, v) => setCfg({ ...cfg, [k]: v })
+  const err = (f) => {
+    const v = cfg[f.k]
+    if (f.kind === 'time') return okTime(v) ? '' : 'Use 24-hour HH:MM, e.g. 09:30'
+    if (f.kind === 'mode') return ''
+    if (v === '' || v === null || isNaN(Number(v))) return 'Enter a number'
+    if (f.kind === 'int' && !Number.isInteger(Number(v))) return 'Whole number'
+    if (f.min !== undefined && Number(v) < f.min) return `At least ${f.min}`
+    if (f.max !== undefined && Number(v) > f.max) return `At most ${f.max}`
+    return ''
+  }
+  const fields = FIELDS.filter(f => f.k)
+  const timesOk = okTime(cfg.new_trade_cutoff) && okTime(cfg.square_off_time)
+  const orderErr = timesOk && cfg.new_trade_cutoff > cfg.square_off_time ? '"No new trades after" must not be later than "Close everything at".' : ''
+  const anyErr = fields.some(err) || !!orderErr
+  const dirty = fields.some(f => String(cfg[f.k]) !== String(saved[f.k])) || cfg.trading_halted !== saved.trading_halted
+  const save = async (patch) => {
+    // Send only what changed, so one bad field can never block the others and nothing is rewritten.
+    const body = patch || {}
+    if (!patch) fields.forEach(f => { if (String(cfg[f.k]) !== String(saved[f.k])) body[f.k] = f.kind === 'num' || f.kind === 'int' ? Number(cfg[f.k]) : cfg[f.k] })
+    try {
+      const r = await api('/api/settings', { method: 'PATCH', body })
+      setCfg(patch ? { ...cfg, ...patch } : r); setSaved(patch ? { ...saved, ...patch } : r)
+      setMsg('Saved'); setTimeout(() => setMsg(''), 3000)
+    } catch (e) { setMsg('Error: ' + e.message) }
+  }
+  const halted = !!cfg.trading_halted
+  return (
+    <div className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel-h"><h2>Trading settings</h2><span className="hint">These ten are yours. The strategy rules themselves are fixed and the same for everyone.</span></div>
+      <div className="panel-b">
+        {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')} role="status">{msg}</div>}
+        <div className={'banner ' + (halted ? 'err' : 'ok')} style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 14 }}>
+          <span style={{ flex: 1 }}>{halted ? 'Trading is STOPPED. No new trades will be opened; open positions keep their stops.' : 'Trading is on.'}</span>
+          <button className={'btn ' + (halted ? 'primary' : 'danger')} onClick={() => save({ trading_halted: !halted })}>
+            {halted ? 'Resume trading' : 'Stop trading'}</button>
+        </div>
+        {GROUPS.map((g, i) => (
+          <section key={g.title} style={{ marginTop: i ? 18 : 0 }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: 13, opacity: 0.75 }}>{g.title}</h3>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px 20px', alignItems: 'start' }}>
+              {g.fields.map(f => (
+                <div className="field" key={f.k} style={{ margin: 0 }}>
+                  <label htmlFor={'set-' + f.k}>{f.label}</label>
+                  {f.kind === 'mode'
+                    ? <Select value={cfg[f.k]} onChange={v => set(f.k, v)} width={'100%'} options={EXEC_OPTS} />
+                    : <input id={'set-' + f.k} type={f.kind === 'time' ? 'text' : 'number'} value={cfg[f.k] ?? ''}
+                        min={f.min} max={f.max} step={f.step || (f.kind === 'int' ? 1 : 'any')} inputMode={f.kind === 'time' ? 'numeric' : 'decimal'}
+                        placeholder={f.kind === 'time' ? 'HH:MM' : ''} aria-invalid={!!err(f)}
+                        onChange={e => set(f.k, e.target.value)} />}
+                  {err(f) ? <p className="note" role="alert" style={{ color: 'var(--red, #d33)', margin: '6px 0 0' }}>{err(f)}</p>
+                    : f.hint && <p className="note" style={{ margin: '6px 0 0' }}>{f.hint}</p>}
+                </div>
+              ))}
+            </div>
+          </section>
+        ))}
+        {orderErr && <p className="note" role="alert" style={{ color: 'var(--red, #d33)' }}>{orderErr}</p>}
+        <button className="btn primary" disabled={anyErr || !dirty} onClick={() => save()} style={{ marginTop: 18 }}>Save settings</button>
+      </div>
+    </div>
+  )
+}
+
+
 
 // Per-user scan universe (/api/universe — require_user). Which group of stocks this member's radar watches.
 function ScanUniverse() {
@@ -74,192 +146,7 @@ function ScanUniverse() {
 // Per-user strategy & risk tuning — the generic /api/settings grid (times, risk numbers, candle mode).
 // The auto-trade / SMC flags ride in the same payload but are rendered by <AutoTradeFlags/>, so they
 // are excluded from this grid (and skipped by its validator and its PATCH body).
-function StrategyRisk() {
-  const [cfg, setCfg] = useState(null)
-  const [msg, setMsg] = useState('')
-  useEffect(() => { api('/api/settings').then(setCfg).catch(e => setMsg('Error: ' + e.message)) }, [])
-  if (!cfg) return null
-  const err = (k, v) => {
-    if (STRATEGY_SET.has(k) || HIDDEN_KEYS.includes(k)) return ''
-    if (BOOL_KEYS.includes(k)) return ''
-    if (TIME_KEYS.includes(k)) return okTime(v) ? '' : 'HH:MM'
-    return v === '' || isNaN(Number(v)) ? 'number' : (Number(v) < 0 ? '≥ 0' : '')
-  }
-  const anyErr = Object.entries(cfg).some(([k, v]) => err(k, v))
-  const set = (k, v) => setCfg({ ...cfg, [k]: v })
-  const save = async () => {
-    const body = {}
-    Object.entries(cfg).forEach(([k, v]) => { if (!STRATEGY_SET.has(k)) body[k] = v })
-    try { const r = await api('/api/settings', { method: 'PATCH', body }); setCfg(r); setMsg('Settings saved'); setTimeout(() => setMsg(''), 3000) }
-    catch (e) { setMsg('Error: ' + e.message) }
-  }
-  return (
-    <div className="panel" style={{ marginBottom: 16 }}>
-      <div className="panel-h"><h2>🛠️ Strategy &amp; risk</h2><span className="hint">Your personal tuning for the scanner &amp; risk engine</span></div>
-      <div className="panel-b">
-        {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')}>{msg}</div>}
-        <div className="settings-grid">
-          {Object.entries(cfg).filter(([k]) => !STRATEGY_SET.has(k) && !HIDDEN_KEYS.includes(k)).map(([k, v]) => {
-            const e = err(k, v)
-            if (BOOL_KEYS.includes(k)) {
-              return (
-                <div className="field" key={k}><label>{human(k)}</label>
-                  <button className={'toggle' + (v ? ' on' : '')} role="switch" aria-checked={!!v}
-                    onClick={() => set(k, !v)}><span className="knob" />{v ? 'On' : 'Off'}</button>
-                  {k === 'use_one_minute_candles' && (
-                    <p className="note" style={{ marginTop: 8 }}>
-                      Off (default): breakouts and retests are judged on 5-minute candles.
-                      On: 1-minute candles, so setups are spotted sooner and more of them
-                      appear — but a stock that doesn't trade for one minute of 09:15–09:20
-                      gets no opening range, and no signals, that day. The opening range stays
-                      09:15–09:20 either way. Takes effect when the scanner next starts.
-                    </p>
-                  )}
-                  {k === 'use_level_engine' && (
-                    <p className="note" style={{ marginTop: 8 }}>
-                      On (default): entry, stop and target are priced from the <b>confluence</b> of
-                      your levels — Fib pivots, order blocks, FVG, volume profile (VAH/VAL/POC),
-                      EQH/EQL, EMA 5/20, the opening range and prior-session S/R. Both <b>ORB</b> and
-                      <b>SMC</b> then trade <b>only</b> where levels stack — no confluence, no trade.
-                      Off: the original formula-based pricing runs instead (ORB retest ticket, SMC
-                      zone fade). Takes effect when the scanner next starts.
-                    </p>
-                  )}
-                  {k === 'smc_faithful_detectors' && (
-                    <p className="note" style={{ marginTop: 8 }}>
-                      On (default): SMC structure, order blocks, FVG, pivots, EQH/EQL and
-                      premium/discount zones are computed to match the <b>LuxAlgo</b> chart (leg-based
-                      pivots, extreme-bar order blocks with volatility parsing, momentum-filtered
-                      FVGs, 50% zone split). Off: the older simplified approximations. Takes effect
-                      when the scanner next starts.
-                    </p>
-                  )}
-                  {k === 'trading_halted' && (
-                    <p className="note" style={{ marginTop: 8 }}>
-                      <b>Kill switch.</b> On = immediately stop opening any new auto trades (open positions
-                      stay — use “Close all” on the Trades tab to flatten). Separate from the automatic
-                      <b> daily loss limit</b> below, which halts <i>and</i> flattens on its own when the
-                      day's loss crosses the threshold.
-                    </p>
-                  )}
-                  {k === 'orb_capital_reserve' && (
-                    <p className="note" style={{ marginTop: 8 }}>
-                      On (default): hold back a share of capital for <b>ORB</b> early in the session so
-                      SMC entries (tradeable from pre-open) don't use up the budget before the ORB
-                      retests fire (~09:30+). The reserve starts at half the capital at the open and
-                      <b>decays to zero by 11:00</b>, and is released whenever there's no pending ORB
-                      setup — so capital is never left idle on a quiet ORB morning.
-                    </p>
-                  )}
-                  {k === 'capital_split_enabled' && (
-                    <p className="note" style={{ marginTop: 8 }}>
-                      <b>Per-strategy capital split (OFF by default).</b> On = guarantee ORB and SMC each
-                      a fixed share of buying power that never expires, so a heavy-SMC day can't lock ORB
-                      out of its retests (as happened 2026-12-07). ORB's share is the <b>Orb Capital
-                      Frac</b> field below (0–1; default <b>0.4</b> = 40% to ORB, 60% to SMC); keep it
-                      high enough to fund at least one ORB position's margin or ORB still won't enter
-                      under full contention. <b>Demand-aware:</b> when one strategy has no live setups,
-                      the other may use its idle share, so capital is never wasted. <b>Supersedes the ORB
-                      reserve above</b> when on. Backtest note: on average this costs a little total
-                      P&amp;L versus the shared pool — treat it as lockout insurance, not an edge.
-                    </p>
-                  )}
-                </div>
-              )
-            }
-            return (
-              <div className="field" key={k}><label>{human(k)}</label>
-                <input type={TIME_KEYS.includes(k) ? 'text' : 'number'} value={v ?? ''}
-                  className={e ? 'input-bad' : ''}
-                  placeholder={TIME_KEYS.includes(k) ? 'HH:MM' : ''}
-                  onChange={ev => set(k, ev.target.value)} />
-                {e && <div className="err-txt">{e === 'number' ? 'Enter a number' : e === 'HH:MM' ? 'Use 24h HH:MM' : 'Must be ≥ 0'}</div>}
-              </div>
-            )
-          })}
-        </div>
-        <div style={{ marginTop: 16 }}><button className="btn primary" disabled={anyErr} onClick={save}>Save settings</button></div>
-      </div>
-    </div>
-  )
-}
 
-function AutoTradeFlags() {
-  const [cfg, setCfg] = useState(null)
-  const [msg, setMsg] = useState('')
-  useEffect(() => { api('/api/settings').then(setCfg).catch(e => setMsg('Error: ' + e.message)) }, [])
-  if (!cfg) return <div className="empty">Loading your settings…</div>
-  const set = (k, v) => setCfg({ ...cfg, [k]: v })
-  const save = async () => {
-    const body = {}
-    STRATEGY_KEYS.forEach(k => { if (k in cfg) body[k] = cfg[k] })
-    try {
-      const r = await api('/api/settings', { method: 'PATCH', body })
-      setCfg(r); setMsg('Auto-trade settings saved'); setTimeout(() => setMsg(''), 3000)
-    } catch (e) { setMsg('Error: ' + e.message) }
-  }
-  return (
-    <div className="panel" style={{ marginBottom: 16 }}>
-      <div className="panel-h">
-        <h2>⚡ Auto-trade &amp; strategy flags</h2>
-        <span className="hint">How the automated paper trader enters and exits (ORB + SMC)</span>
-      </div>
-      <div className="panel-b">
-        {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')}>{msg}</div>}
-        <p className="note" style={{ marginBottom: 16 }}>
-          Per-strategy execution: <b>manual</b> (you place it), <b>semi</b> (engine prepares, you tap
-          Confirm), or <b>auto</b> (engine fires). Whether orders are <b>paper or real</b> is your account's
-          trading mode (team page). Changes apply on the next engine pass.
-        </p>
-        <div className="settings-grid">
-          <div className="field"><label>ORB execution</label>
-            <Select value={cfg.orb_exec_mode || 'manual'} width={'100%'}
-              onChange={(val) => set('orb_exec_mode', val)} options={EXEC_OPTS} />
-            <p className="note" style={{ marginTop: 8 }}>How ORB breakout/retest trades are executed. Real vs paper = your account trading mode.</p>
-          </div>
-          <div className="field"><label>SMC execution</label>
-            <Select value={cfg.smc_exec_mode || 'manual'} width={'100%'}
-              onChange={(val) => set('smc_exec_mode', val)} options={EXEC_OPTS} />
-            <p className="note" style={{ marginTop: 8 }}>How SMC opportunities are executed (separate from ORB).</p>
-          </div>
-          <div className="field"><label>Max broker capital used (%)</label>
-            <input type="number" min="1" max="100"
-              value={cfg.max_broker_capital_pct == null || cfg.max_broker_capital_pct === '' ? 100 : cfg.max_broker_capital_pct}
-              onChange={ev => set('max_broker_capital_pct',
-                ev.target.value === '' ? 100 : Math.max(1, Math.min(100, Math.round(Number(ev.target.value)) || 100)))} />
-            <p className="note" style={{ marginTop: 8 }}>Live only: never deploy more than this % of your actual FYERS available funds. 100 = no cap. (Never blank — clears to 100.)</p>
-          </div>
-          <div className="field"><label>Let winners run (no fixed target)</label>
-            <button className={'toggle' + (cfg.smc_runner_target ? ' on' : '')} role="switch" aria-checked={!!cfg.smc_runner_target}
-              onClick={() => set('smc_runner_target', !cfg.smc_runner_target)}><span className="knob" />{cfg.smc_runner_target ? 'On' : 'Off'}</button>
-            <p className="note" style={{ marginTop: 8 }}>On: SMC positions ride to the stop or the session square-off instead of a fixed target — the profit engine from the 23-Nov run.</p>
-          </div>
-          <div className="field"><label>Enforce 2:1 reward:risk gate</label>
-            <button className={'toggle' + (cfg.smc_enforce_min_rr ? ' on' : '')} role="switch" aria-checked={!!cfg.smc_enforce_min_rr}
-              onClick={() => set('smc_enforce_min_rr', !cfg.smc_enforce_min_rr)}><span className="knob" />{cfg.smc_enforce_min_rr ? 'On' : 'Off'}</button>
-            <p className="note" style={{ marginTop: 8 }}>On: reject SMC entries whose net R:R is below 2:1. Off: take them anyway (R:R still shown on the ticket).</p>
-          </div>
-          <div className="field"><label>Block re-entry after a stop-out</label>
-            <button className={'toggle' + (cfg.smc_block_reentry_after_stop ? ' on' : '')} role="switch" aria-checked={!!cfg.smc_block_reentry_after_stop}
-              onClick={() => set('smc_block_reentry_after_stop', !cfg.smc_block_reentry_after_stop)}><span className="knob" />{cfg.smc_block_reentry_after_stop ? 'On' : 'Off'}</button>
-            <p className="note" style={{ marginTop: 8 }}>On: once a symbol takes a stop today, don't re-enter it — cuts the same-symbol churn that bled the 23-Nov run.</p>
-          </div>
-          <div className="field"><label>Max trades per symbol / day</label>
-            <input type="number" min="1" max="20" value={cfg.max_trades_per_symbol ?? 2}
-              onChange={ev => set('max_trades_per_symbol', ev.target.value)} />
-            <p className="note" style={{ marginTop: 8 }}>Cap on auto entries per stock per day (both strategies share the count). Default 2.</p>
-          </div>
-          {/* Stop-placement settings (SMC/ORB stop mode, SMC noise-clearing floor + mult, SMC ATR
-              fallback) were removed here — they're engine-global (shared scanner reads config.json),
-              so a per-user control would silently no-op. Tune them in config.json. */}
-        </div>
-        <div style={{ marginTop: 16 }}><button className="btn primary" onClick={save}>Save auto-trade settings</button></div>
-      </div>
-    </div>
-  )
-}
-
-// Per-user pre-requisite checks (/api/prerequisites — require_user). Mandatory gates before strategy eval.
 function PrerequisiteChecks() {
   const [prereq, setPrereq] = useState(null)
   const [msg, setMsg] = useState('')

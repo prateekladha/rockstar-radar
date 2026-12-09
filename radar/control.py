@@ -27,7 +27,7 @@ from .fyers import (_auth_url, _exchange_and_save, _extract_auth_code, _login_cr
 from .selecting import SelectionError, load_morning_pins, normalize_morning_symbol
 from .utils import ROOT, load_config, now_ist
 
-_TIME_RE = re.compile(r'^(?:[01]?\d|2[0-3]):[0-5]\d$')
+_TIME_RE = re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
 
 # Editable config fields: key -> (kind, min, max). 'time' fields are HH:MM strings.
 EDITABLE_CONFIG = {
@@ -72,31 +72,14 @@ EDITABLE_CONFIG = {
     # + volatility parsing), FVG (momentum + auto threshold), swing + internal structure, EQH/EQL —
     # matched to the LuxAlgo chart. OFF falls back to the legacy approximations. Default ON.
     'smc_faithful_detectors': ('bool', None, None),
-    # Pre-planned averaging (ORB): two half-risk legs sharing the stop/target — leg 1 at the retest, leg 2
-    # a limit at a better level (orb_avg_pullback_frac of the way to the stop). Total risk stays within the
-    # cap; the blend improves R on a pullback. Backtest: win 49->54%, avg_r +0.22->+0.39. Default OFF.
-    'orb_averaging': ('bool', None, None),
-    'orb_avg_pullback_frac': ('num', 0, 1),
-    # ORB-priority capital reservation (default OFF): hold back a decaying share of capital for ORB so
-    # early SMC fills (pre-open/09:15) don't starve the later ORB retests (~09:30+). orb_reserve_frac is
-    # the max fraction reserved at open; it decays linearly to 0 by orb_reserve_until, and is 0 when ORB
-    # has no pending demand. Backtest-gated before enabling.
-    'orb_capital_reserve': ('bool', None, None),
-    'orb_reserve_frac': ('num', 0, 1),
-    'orb_reserve_until': ('time', None, None),
-    # Per-strategy capital split (default OFF, supersedes the reserve when on): ORB + SMC each get a
-    # fixed, non-expiring, demand-aware share so neither starves the other. orb_capital_frac = ORB's
-    # share (SMC gets the rest). Backtest-gated before enabling; see docs/BACKTEST_FINDINGS.md.
-    'capital_split_enabled': ('bool', None, None),
-    'orb_capital_frac': ('num', 0, 1),
     'capital_inr': ('num', 0, 1000000000),
-    'risk_pct': ('num', 0, 10),   # hard ceiling: keep conservative (0.5-1%)
+    'risk_pct': ('num', 0.1, 10),
     # Account-level safety net (all OFF at 0/false). trading_halted = manual kill switch (block new auto
     # entries). daily_max_loss_pct = halt+FLATTEN when the day's net P&L crosses -X% of capital.
     # max_concurrent_positions / max_trades_per_day / consecutive_loss_pause = portfolio caps.
     'trading_halted': ('bool', None, None),
-    'daily_max_loss_pct': ('num', 0, 100),
-    'max_concurrent_positions': ('int', 0, 100),
+    'daily_max_loss_pct': ('num', 0.5, 20),   # 0 (= off) is not accepted: the kill switch always exists
+    'max_concurrent_positions': ('int', 1, 100),
     'max_trades_per_day': ('int', 0, 1000),
     'consecutive_loss_pause': ('int', 0, 50),
     # auto_trade_trigger (RETEST_READY vs CONFIRMED) was removed from the editable settings 2026-12-02:
@@ -107,14 +90,13 @@ EDITABLE_CONFIG = {
     # the score clears `auto_trade_smc_min_score` and the net R:R clears the 2:1 gate. The stop
     # anchors to a fresh (unmitigated) order block when price is inside one, else falls back to
     # `auto_trade_smc_atr_stop_mult` x ATR from entry.
-    'auto_trade_smc': ('bool', None, None),
     # Per-strategy execution mode: manual (you place it), semi (engine prepares, you tap Confirm),
     # auto (engine fires). Live vs paper is the existing per-user trading_mode; the master on/off is the
     # existing auto_paper_trade. These only add the per-strategy + semi granularity.
     'orb_exec_mode': ('choice', ('manual', 'semi', 'auto'), None),
     'smc_exec_mode': ('choice', ('manual', 'semi', 'auto'), None),
     # Cap deployed capital to this % of the broker's ACTUAL available funds (live funds gate). 100 = no cap.
-    'max_broker_capital_pct': ('num', 0, 100),
+    'max_broker_capital_pct': ('num', 1, 100),
     # (auto_trade_smc_min_score removed from the UI 2026-12-03 — with the Level Engine ON, SMC enters on
     #  OB-tap/sweep + R:R, not the score, so this gate did nothing. Kept in config.json for LE-off fallback.)
     'auto_trade_smc_atr_stop_mult': ('float', 0.5, 5.0),
@@ -126,6 +108,11 @@ EDITABLE_CONFIG = {
     'smc_runner_target': ('bool', None, None),
     'smc_enforce_min_rr': ('bool', None, None),
     'smc_block_reentry_after_stop': ('bool', None, None),
+    # Only SHORT into a strong high / LONG off a strong low (skip weak levels likely to be swept).
+    # Target the NEAREST opposing level (liquidity / opposing order block / swing), not the far range extreme.
+    # Require real confluence at the SMC entry (levels stacking) INCLUDING volume profile — like ORB.
+    # Hold SMC entries until the open settles (HH:MM) — avoids the first-minutes correlated burst.
+    # Max NEW SMC entries per engine pass (0 = unlimited) — stops a burst of simultaneous entries.
     # Floor on dynamic-target RR: when smc_dynamic_target re-aims an open position's target toward the
     # nearest liquidity, it won't pull it in past this reward:risk (vs the structural stop). 1.0 = never
     # aim to make less than you risk; 0 disables the floor (old behavior, can create sub-1 RR positions).
@@ -134,11 +121,6 @@ EDITABLE_CONFIG = {
     # sizing/budgets track booked gains/losses like a real broker's margin. ON by default. Does NOT move
     # the kill-switch loss-% baseline (that stays on the configured capital). Set false for a flat figure.
     'paper_capital_includes_realized': ('bool', None, None),
-    # SMC averaging (default OFF): two half-risk legs sharing stop/target, ONLY on an OB-tap entry (never
-    # a sweep — a 2nd dip after a reclaim may be a failing grab). Leg 2 is a limit smc_avg_pullback_frac
-    # of the way into the order block. Backtest-gated before enabling.
-    'smc_averaging': ('bool', None, None),
-    'smc_avg_pullback_frac': ('num', 0, 1),
     # Live SMC dynamic target (default OFF): re-aim an open SMC position at the current nearest opposing
     # liquidity as levels evolve. Backtest flips SMC positive (-831->+2573); thin edge — watch under parity.
     'smc_dynamic_target': ('bool', None, None),
@@ -181,19 +163,32 @@ EDITABLE_CONFIG = {
 # config.json by the scanner engines (radar/engine.py, smc_engine.py, …); a per-user override of one would
 # silently NO-OP (the shared engine never reads settings.data), so the per-user settings API/UI exposes
 # and accepts ONLY this subset. The full EDITABLE_CONFIG still governs the GLOBAL config writer.
-USER_EDITABLE = frozenset({
-    'capital_inr', 'risk_pct', 'trading_halted', 'daily_max_loss_pct', 'max_concurrent_positions',
-    'max_trades_per_day', 'consecutive_loss_pause', 'square_off_time', 'new_trade_cutoff',
-    'capital_split_enabled', 'orb_capital_frac', 'orb_capital_reserve', 'orb_reserve_frac',
-    'orb_reserve_until', 'auto_trade_smc', 'smc_dynamic_target', 'smc_dynamic_target_min_rr',
-    'smc_runner_target', 'smc_enforce_min_rr', 'paper_capital_includes_realized',
-    # Order-level per-user behaviours (read from settings.data by the order engine, so they honour the
-    # override — unlike the stop-placement keys, which the shared scanner engine reads globally).
-    'max_trades_per_symbol', 'smc_block_reentry_after_stop',
-    # Execution: paper vs real is the existing per-user trading_mode; these pick manual/semi/auto per
-    # strategy and cap deployed capital to a % of real broker funds.
-    'orb_exec_mode', 'smc_exec_mode', 'max_broker_capital_pct',
-})
+# The ONLY settings a user controls. Everything else is one shared strategy definition in config.json:
+# a per-user copy of a strategy constant is how two people (or one person, months apart) end up running
+# different, untested strategies without knowing it. Order here is the order the page shows them.
+USER_SETTINGS = (
+    'capital_inr',               # rupees the engine may size against
+    'risk_pct',                  # % of capital lost if one trade hits its stop
+    'daily_max_loss_pct',        # kill switch: flatten + stop for the day at this loss
+    'max_concurrent_positions',  # open positions at once
+    'max_broker_capital_pct',    # live only: share of the broker balance that may be blocked as margin
+    'orb_exec_mode',             # manual | semi | auto
+    'smc_exec_mode',             # manual | semi | auto
+    'new_trade_cutoff',          # no new entries after this time
+    'square_off_time',           # everything is closed at this time
+    'trading_halted',            # manual stop switch
+)
+USER_EDITABLE = frozenset(USER_SETTINGS)
+# Per-user state that is not strategy configuration (kept as-is in settings.data).
+USER_STATE_KEYS = frozenset({'sim_speed', 'universe_index', 'session', 'opportunities'})
+
+
+def user_settings(data: dict | None) -> dict:
+    """What the engine may read from a user's stored settings: the USER_SETTINGS they chose, plus per-user
+    state. Anything else in the row (strategy constants saved by older versions of the settings page) is
+    ignored, so the engine falls back to config.json for it."""
+    return {k: v for k, v in (data or {}).items()
+            if (k in USER_EDITABLE and v not in (None, '')) or k in USER_STATE_KEYS}
 
 
 class ControlError(Exception):
@@ -216,18 +211,18 @@ def validate_config_patch(patch: dict, allowed_keys=None) -> dict:
             if not isinstance(value, str) or not _TIME_RE.match(value):
                 raise ControlError(f'{key} must be HH:MM (24h), got {value!r}')
         elif kind == 'enum':
-            allowed = lo  # for enum, the 2nd slot holds the tuple of allowed values
+            choices = lo  # for enum, the 2nd slot holds the tuple of allowed values
             sval = str(value).upper()
-            if sval not in allowed:
-                raise ControlError(f'{key} must be one of {", ".join(allowed)}, got {value!r}')
+            if sval not in choices:
+                raise ControlError(f'{key} must be one of {", ".join(choices)}, got {value!r}')
             value = sval
         elif kind == 'choice':
             # Case-sensitive enum: the engines compare against lowercase literals, so (unlike 'enum')
             # the value is matched as-is rather than upper-cased.
-            allowed = lo  # 2nd slot holds the tuple of allowed values
+            choices = lo  # 2nd slot holds the tuple of allowed values
             sval = str(value)
-            if sval not in allowed:
-                raise ControlError(f'{key} must be one of {", ".join(allowed)}, got {value!r}')
+            if sval not in choices:
+                raise ControlError(f'{key} must be one of {", ".join(choices)}, got {value!r}')
             value = sval
         elif kind == 'bool':
             # Accept the JSON booleans a UI sends and the strings a form posts, but nothing vaguer:

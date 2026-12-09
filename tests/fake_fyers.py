@@ -1,0 +1,128 @@
+"""A scriptable stand-in for the FYERS v3 SDK client, for testing the real-money order path without a
+broker. It keeps an order book and derives net positions from fills, and it can be told to misbehave the
+way a real broker does: lose a reply after accepting an order, drop a request before it arrives, reject,
+fill partially, or reject an order after first accepting it.
+
+Usage: patch `server.broker_orders._model` to return one FakeFyers instance.
+"""
+from __future__ import annotations
+
+WORKING, FILLED, CANCELLED, REJECTED = 6, 2, 1, 5
+
+
+class FakeFyers:
+    def __init__(self, ltp: float = 100.0):
+        self.orders: dict[str, dict] = {}
+        self.seq = 0
+        self.default_ltp = ltp
+        self.ltp: dict[str, float] = {}
+        self.auto_fill_market = True      # market orders fill immediately at LTP
+        self.fail_next: list[str] = []    # queue of failure modes applied to successive place_order calls
+        self.place_calls = 0
+        self.fail_cancels = 0             # next N cancel_order calls fail transiently (order stays working)
+        self.hide_new_for_reads = 0       # an order accepted now is missing from the next N order-book reads
+        self._hidden: dict[str, int] = {}
+        self.cancel_lag_reads = 0         # an accepted cancel only shows in the book after this many reads
+        self._cancelling: dict[str, int] = {}
+        self.empty_positions = False      # positions() answers ok with an empty list
+
+    # ---- test controls -------------------------------------------------------------------------------
+    def fill(self, oid: str, price: float | None = None, qty: int | None = None) -> None:
+        o = self.orders[oid]
+        want = o['qty'] - o['filledQty'] if qty is None else qty
+        o['filledQty'] += want
+        o['tradedPrice'] = price if price is not None else (o['limitPrice'] or o['stopPrice']
+                                                            or self.ltp.get(o['symbol'], self.default_ltp))
+        o['status'] = FILLED if o['filledQty'] >= o['qty'] else WORKING
+
+    def reject_later(self, oid: str) -> None:
+        """The broker accepted the order (returned an id) and then RMS/exchange rejected it."""
+        self.orders[oid]['status'] = REJECTED
+
+    def by_tag(self, tag: str) -> list[dict]:
+        return [o for o in self.orders.values() if o['orderTag'] == f'1:{tag}']
+
+    def working(self) -> list[dict]:
+        return [o for o in self.orders.values() if o['status'] == WORKING]
+
+    def net(self, symbol: str) -> int:
+        return sum(o['filledQty'] * o['side'] for o in self.orders.values() if o['symbol'] == symbol)
+
+    # ---- SDK surface used by server/broker_orders.py ---------------------------------------------------
+    def place_order(self, data: dict) -> dict:
+        self.place_calls += 1
+        mode = self.fail_next.pop(0) if self.fail_next else None
+        if mode == 'never_arrives':                 # dropped before the broker saw it
+            raise ConnectionError('connection reset before send')
+        if mode == 'reject':
+            return {'s': 'error', 'code': -99, 'message': 'RMS: order rejected'}
+        self.seq += 1
+        oid = str(1000 + self.seq)
+        tag = data.get('orderTag')
+        self.orders[oid] = {
+            'id': oid, 'symbol': data['symbol'], 'qty': int(data['qty']), 'type': data['type'],
+            'side': data['side'], 'limitPrice': data.get('limitPrice') or 0,
+            'stopPrice': data.get('stopPrice') or 0, 'productType': data.get('productType'),
+            'status': WORKING, 'filledQty': 0, 'tradedPrice': 0,
+            'orderTag': f'1:{tag}' if tag else '2:Untagged'}
+        if self.hide_new_for_reads:
+            self._hidden[oid] = self.hide_new_for_reads
+        if data['type'] == 2 and self.auto_fill_market:
+            self.fill(oid, self.ltp.get(data['symbol'], self.default_ltp))
+        if mode == 'reply_lost':                    # accepted by the broker, but we never hear back
+            raise TimeoutError('read timed out')
+        return {'s': 'ok', 'code': 1101, 'message': 'Order submitted', 'id': oid}
+
+    def modify_order(self, data: dict) -> dict:
+        o = self.orders.get(str(data.get('id')))
+        if o is None or o['status'] != WORKING:
+            return {'s': 'error', 'code': -51, 'message': 'order not modifiable'}
+        for k in ('limitPrice', 'stopPrice', 'qty'):
+            if k in data:
+                o[k] = data[k]
+        return {'s': 'ok', 'code': 1101, 'id': o['id']}
+
+    def cancel_order(self, data: dict) -> dict:
+        if self.fail_cancels:
+            self.fail_cancels -= 1
+            raise ConnectionError('cancel failed: connection reset')
+        o = self.orders.get(str(data.get('id')))
+        if o is None or o['status'] != WORKING:
+            return {'s': 'error', 'code': -51, 'message': 'order not cancellable'}
+        if self.cancel_lag_reads:
+            self._cancelling.setdefault(o['id'], self.cancel_lag_reads)   # accepted; takes effect a little later
+        else:
+            o['status'] = CANCELLED
+        return {'s': 'ok', 'code': 1103, 'id': o['id']}
+
+    def orderbook(self) -> dict:
+        visible = []
+        for oid in list(self._cancelling):
+            self._cancelling[oid] -= 1
+            if self._cancelling[oid] < 0:
+                if self.orders[oid]['status'] == WORKING:
+                    self.orders[oid]['status'] = CANCELLED
+                del self._cancelling[oid]
+        for oid, o in self.orders.items():
+            if self._hidden.get(oid):
+                self._hidden[oid] -= 1          # the broker's book lags: not listed yet
+                continue
+            visible.append(dict(o))
+        return {'s': 'ok', 'orderBook': visible}
+
+    def positions(self) -> dict:
+        if self.empty_positions:
+            return {'s': 'ok', 'netPositions': []}
+        syms = sorted({o['symbol'] for o in self.orders.values() if o['filledQty']})
+        def avg(sym, side):
+            f = [(o['filledQty'], o['tradedPrice']) for o in self.orders.values()
+                 if o['symbol'] == sym and o['side'] == side and o['filledQty']]
+            q = sum(x for x, _ in f)
+            return round(sum(x * p for x, p in f) / q, 2) if q else 0
+        return {'s': 'ok', 'netPositions': [
+            {'symbol': s, 'netQty': self.net(s), 'ltp': self.ltp.get(s, self.default_ltp),
+             'buyAvg': avg(s, 1), 'sellAvg': avg(s, -1),
+             'realized_profit': 0.0, 'unrealized_profit': 0.0} for s in syms]}
+
+    def funds(self) -> dict:
+        return {'s': 'ok', 'fund_limit': [{'id': 10, 'title': 'Available Balance', 'equityAmount': 174000.0}]}

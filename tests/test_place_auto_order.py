@@ -8,6 +8,9 @@ from server.broker_orders import OrderError
 
 
 class PlaceAutoOrderTest(unittest.TestCase):
+    def setUp(self):
+        oe._ENTRY_COOLDOWN.clear()      # a rejection in one test must not block the same symbol in the next
+
     def _u(self, trading_mode='live', sim=False):
         u = Mock(); u.id = 1; u.trading_mode = trading_mode; u.sim_enabled = sim
         return u
@@ -43,13 +46,13 @@ class PlaceAutoOrderTest(unittest.TestCase):
         self.assertEqual((o.mode, o.status), ('live', 'rejected'))
 
     def test_semi_awaits_confirm_no_broker_call(self):
-        # exec_mode='semi' on a live user: the row is awaiting_confirm and the broker is NOT hit yet.
+        # exec_mode='semi' on a live user: the row is awaiting and the broker is NOT hit yet.
         with patch('server.broker_orders.place_live_order') as p:
             o = oe._place_auto_order(Mock(), self._u(), symbol='NSE:X-EQ', side='LONG', qty=10, entry=100.0,
                                      stop=5.0, target=110.0, order_type='market', source='auto',
                                      margin_used=50.0, note='t', sdata={}, cfg={}, app_id='A', token='T',
                                      exec_mode='semi')
-        self.assertEqual((o.mode, o.status), ('live', 'awaiting_confirm'))
+        self.assertEqual((o.mode, o.status), ('live', 'awaiting'))
         p.assert_not_called()
 
 

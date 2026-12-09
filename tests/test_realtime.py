@@ -12,7 +12,8 @@ SYM = 'NSE:BHARTIARTL-EQ'
 # Written against 5-minute bars; see test_one_minute_candles.py for the 1-minute path.
 # use_level_engine OFF: these test the formula / provisional-reconcile path (Level Engine default ON
 # in prod is covered by tests/test_levels.py + tests/test_level_wiring.py).
-CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False)
+CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
+           orb_stop_beyond_liquidity=False)
 
 
 def c(hhmm, o, h, l, cl, v):

@@ -29,7 +29,7 @@ supportBot:
 # broker layer falls back to a per-pod in-process limiter, so trading is never blocked on this cache.
 valkey:
   enabled: true
-  image: valkey/valkey:8-alpine
+  image: docker.io/valkey/valkey:8-alpine   # fully-qualified: the cluster runtime enforces short-name mode
   port: 6379
   maxmemory: 64mb
   # url: redis://valkey:6379/0   # default derived from the service name + port; override only if needed

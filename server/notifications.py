@@ -124,7 +124,7 @@ def notify_user_daily_pnl(db: Session) -> int:
     return sent
 
 
-def notify_awaiting_confirm(db: Session, user: User, *, symbol: str, side: str, qty: int,
+def notify_awaiting(db: Session, user: User, *, symbol: str, side: str, qty: int,
                             entry, stop, target, strategy: str) -> bool:
     """#1: Telegram support for SEMI-mode signals — when the engine prepares an order for the user to
     confirm, DM them the ticket + a tap-through link to the Trades page (where Confirm/Skip live), via
@@ -147,6 +147,23 @@ def notify_awaiting_confirm(db: Session, user: User, *, symbol: str, side: str, 
     # network send is dispatched to a daemon thread so a slow Telegram API can NEVER stall the order
     # engine tick (this runs inside tick() in _place_auto_order).
     _dispatch_telegram(text, token, chat)
+    return True
+
+
+def notify_trade_alert(db: Session, user: User, text: str) -> bool:
+    """Urgent live-trading alert (a stop could not be placed, an exit failed, square-off could not reach
+    the broker) to the user's OWN Telegram bot. Sent regardless of the signal-alert channel toggle: these
+    are about real money already at risk. Best-effort; False if the user has no bot."""
+    from .crypto import decrypt
+    from .models import AlertConfig
+    cfg = db.query(AlertConfig).filter_by(user_id=user.id).first()
+    if cfg is None:
+        return False
+    token = decrypt(cfg.telegram_token_enc)
+    chat = (cfg.telegram_chat_id or '').strip()
+    if not token or not chat:
+        return False
+    _dispatch_telegram(f'🚨 <b>Live trading alert</b>\n{text}\n👉 {_site()}/trades', token, chat)
     return True
 
 

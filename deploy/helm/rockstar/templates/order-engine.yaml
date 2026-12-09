@@ -23,7 +23,7 @@ spec:
     spec:
       imagePullSecrets: [{ name: ocir-pull }]
       {{- include "rockstar.podSecurity" . | nindent 6 }}
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 60
       containers:
         - name: order-engine
           image: {{ .Values.image.repository }}:{{ .Values.image.tag }}

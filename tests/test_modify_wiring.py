@@ -20,7 +20,8 @@ class ModifyLiveTargetsTest(unittest.TestCase):
             db = Mock()
             oe._modify_live_targets(db, Mock(), [self._pos()])
             mod.assert_called_once()
-            self.assertEqual(mod.call_args.kwargs, {'order_type': 1, 'limit_price': 222.15})
+            kw = dict(mod.call_args.kwargs); self.assertTrue(kw.pop('symbol').startswith('NSE:'))
+            self.assertEqual(kw, {'order_type': 1, 'limit_price': 222.15})
 
     def test_no_creds_skips_and_keeps_stop(self):
         with patch.object(oe.scanners, '_own_broker', return_value=None), \

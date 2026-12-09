@@ -16,7 +16,7 @@ class AwaitingNotifyTest(unittest.TestCase):
         cfg = Mock(channels={'telegram': True}, telegram_token_enc=b'x', telegram_chat_id='123')
         with patch('server.crypto.decrypt', return_value='TOK'), \
              patch('server.notifications._dispatch_telegram') as disp:
-            ok = nt.notify_awaiting_confirm(self._db(cfg), Mock(email='u@x'), symbol='X', side='LONG',
+            ok = nt.notify_awaiting(self._db(cfg), Mock(email='u@x'), symbol='X', side='LONG',
                                             qty=10, entry=100, stop=98, target=106, strategy='ORB')
         self.assertTrue(ok)
         self.assertIn('Confirm needed', disp.call_args[0][0])
@@ -25,7 +25,7 @@ class AwaitingNotifyTest(unittest.TestCase):
 
     def test_noop_without_bot(self):
         with patch('server.notifications._dispatch_telegram') as disp:
-            ok = nt.notify_awaiting_confirm(self._db(None), Mock(email='u@x'), symbol='X', side='LONG',
+            ok = nt.notify_awaiting(self._db(None), Mock(email='u@x'), symbol='X', side='LONG',
                                             qty=10, entry=100, stop=98, target=106, strategy='ORB')
         self.assertFalse(ok)
         disp.assert_not_called()
@@ -33,7 +33,7 @@ class AwaitingNotifyTest(unittest.TestCase):
     def test_respects_telegram_channel_off(self):
         cfg = Mock(channels={'telegram': False}, telegram_token_enc=b'x', telegram_chat_id='123')
         with patch('server.notifications._dispatch_telegram') as disp:
-            self.assertFalse(nt.notify_awaiting_confirm(self._db(cfg), Mock(email='u@x'), symbol='X',
+            self.assertFalse(nt.notify_awaiting(self._db(cfg), Mock(email='u@x'), symbol='X',
                              side='LONG', qty=10, entry=100, stop=98, target=106, strategy='ORB'))
             disp.assert_not_called()
 
