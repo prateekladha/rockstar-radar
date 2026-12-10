@@ -137,6 +137,25 @@ class ChartSourceTest(unittest.TestCase):
             self.assertEqual(bo.broker_health('A:data').get('state'), 'closed')    # a full allowance is not a failure
         bo._GOVS.clear()
 
+    def test_a_burst_of_chart_opens_is_smoothed_not_refused(self):
+        # Found on prod: four charts opened within a second -> the 3rd and 4th were refused by the per-second
+        # limit and showed a single scanner candle. A burst now waits briefly; only the MINUTE limit refuses.
+        import time
+        from unittest.mock import patch
+        from server import broker_orders as bo
+        bo._GOVS.clear()
+        with patch.object(bo, '_valkey_client', return_value=None):
+            g = bo._gov('B:data')
+            t0 = time.time()
+            got = [g.try_acquire() for _ in range(6)]            # twice the per-second allowance, back to back
+            self.assertEqual(got, [True] * 6)
+            self.assertLess(time.time() - t0, 4.0)
+            g.PER_MIN = 6                                        # now the minute allowance is exhausted
+            t0 = time.time()
+            self.assertFalse(g.try_acquire())
+            self.assertLess(time.time() - t0, 0.5)               # refused at once, no queueing
+        bo._GOVS.clear()
+
     def test_the_shared_valkey_pacer_also_uses_the_small_data_allowance(self):
         from unittest.mock import Mock, patch
         from server import broker_orders as bo
@@ -145,7 +164,7 @@ class ChartSourceTest(unittest.TestCase):
         with patch.object(bo, '_valkey_client', return_value=client):
             self.assertTrue(bo._gov('A:data').try_acquire()); bo._gov('A').acquire()
         limits = [c.args[-2:] for c in client.eval.call_args_list]
-        self.assertEqual(limits, [(2, 30), (8, 170)])            # data first, then orders
+        self.assertEqual(limits, [(3, 30), (8, 170)])            # data first, then orders
         self.assertEqual(bo._gov('A:data')._fallback.PER_MIN, 30)
         bo._GOVS.clear()
 

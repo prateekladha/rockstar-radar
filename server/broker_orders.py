@@ -39,7 +39,7 @@ _EXEC = ThreadPoolExecutor(max_workers=8, thread_name_prefix='fyers')
 # failing data host - or someone leaving a chart open - must never use up the workers, or open the
 # breaker, that placing, closing, cancelling and modifying ORDERS depend on.
 _DATA_EXEC = ThreadPoolExecutor(max_workers=4, thread_name_prefix='fyers-data')
-_DATA_PER_SEC = int(os.getenv('FYERS_DATA_PER_SEC', '2'))
+_DATA_PER_SEC = int(os.getenv('FYERS_DATA_PER_SEC', '3'))
 _DATA_PER_MIN = int(os.getenv('FYERS_DATA_PER_MIN', '30'))
 
 
@@ -77,16 +77,25 @@ class _Governor:
         self._lock = threading.Lock()
         self._hits: deque[float] = deque()
 
-    def try_acquire(self) -> bool:
-        """Take one slot if the allowance has room; never waits. For calls that can simply be skipped."""
-        with self._lock:
-            now = time.monotonic()
-            while self._hits and now - self._hits[0] > 60:
-                self._hits.popleft()
-            if sum(1 for t in self._hits if now - t < 1.0) < self.PER_SEC and len(self._hits) < self.PER_MIN:
-                self._hits.append(now)
-                return True
-            return False
+    def try_acquire(self, wait: float = 2.0) -> bool:
+        """Take one slot without queueing behind the MINUTE allowance. A burst inside one second (a chart
+        opening needs two calls; two people opening charts together) is smoothed by waiting up to `wait`
+        seconds for the per-second window - but if the per-minute allowance is used up it returns False at
+        once, so a web request never sits here for a minute."""
+        deadline = time.monotonic() + wait
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._hits and now - self._hits[0] > 60:
+                    self._hits.popleft()
+                if len(self._hits) >= self.PER_MIN:
+                    return False
+                if sum(1 for t in self._hits if now - t < 1.0) < self.PER_SEC:
+                    self._hits.append(now)
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
 
     def acquire(self) -> None:
         while True:
@@ -159,13 +168,21 @@ class _ValkeyGovernor:
         self._km = 'rl:{%s}:m' % app_id
         self._fallback = _Governor()
 
-    def try_acquire(self) -> bool:
-        """Take one slot if the shared allowance has room; never waits (the script only counts a granted call)."""
-        try:
-            wait_ms = self._c.eval(_RL_LUA, 2, self._ks, self._km, self.PER_SEC, self.PER_MIN)
-        except Exception:
-            return self._fallback.try_acquire()
-        return not wait_ms or int(wait_ms) <= 0
+    def try_acquire(self, wait: float = 2.0) -> bool:
+        """Shared-counter version of _Governor.try_acquire: waits out a per-second burst (a short wait
+        returned by the script), gives up at once when the wait is the per-minute window. The script only
+        counts a call it grants."""
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                wait_ms = self._c.eval(_RL_LUA, 2, self._ks, self._km, self.PER_SEC, self.PER_MIN)
+            except Exception:
+                return self._fallback.try_acquire(max(0.0, deadline - time.monotonic()))
+            if not wait_ms or int(wait_ms) <= 0:
+                return True
+            if int(wait_ms) > 1000 or time.monotonic() >= deadline:   # > 1s can only be the minute window
+                return False
+            time.sleep(min(int(wait_ms) / 1000.0, 0.2))
 
     def acquire(self) -> None:
         for _ in range(300):   # bounded wait

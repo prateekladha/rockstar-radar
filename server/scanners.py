@@ -804,6 +804,8 @@ def chart_candles(db: Session, user: User, symbol: str, day: str = '', tf: str =
     if out.get('candles'):
         out['source'] = 'scanner'
         out['partial'] = True
+        # Say WHY it is partial: 'log in' is only right when there was no login; otherwise the broker was busy.
+        out['reason'] = why
     else:
         out = {'symbol': sym, 'tf': tf, 'day': day, 'candles': [], 'reason': why or out.get('reason', '')}
     # Remember a BROKER failure briefly: an open chart polls every few seconds and must not hammer a broker

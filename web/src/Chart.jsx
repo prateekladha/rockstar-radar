@@ -17,7 +17,7 @@ export default function Chart({ symbol, levels, day, onClose }) {
   const box = useRef(null)
   const [tf, setTf] = useState('5m')
   const [err, setErr] = useState('')
-  const [partial, setPartial] = useState(false)
+  const [partial, setPartial] = useState('')
 
   const [live, setLive] = useState(false)
 
@@ -27,7 +27,7 @@ export default function Chart({ symbol, levels, day, onClose }) {
     const step = { '1m': 60, '5m': 300, '15m': 900 }[tf]
     const url = '/api/chart/' + encodeURIComponent(symbol) + '?tf=' + tf
       + (levels?.entry ? '&base=' + levels.entry : '') + (day ? '&day=' + encodeURIComponent(day) : '')
-    setErr(''); setPartial(false); setLive(false)
+    setErr(''); setPartial(''); setLive(false)
 
     const draw = (d) => {
       if (!chart) {
@@ -84,7 +84,7 @@ export default function Chart({ symbol, levels, day, onClose }) {
           setErr('')
           box.current.style.display = 'block'
         }
-        setPartial(!!d.partial)
+        setPartial(d.partial ? (d.reason || 'Showing only the candles the scanner recorded.') : '')
         draw(d)
         tick(d.ltp)
         drawn = true
@@ -97,7 +97,8 @@ export default function Chart({ symbol, levels, day, onClose }) {
       if (d.live) timer = setTimeout(load, 4000)
       // Not a live session and nothing drawn yet (e.g. the server was briefly busy): try a few more times
       // instead of leaving a message that says "retrying" while nothing retries.
-      else if (!drawn && emptyRetries++ < 3) timer = setTimeout(load, 5000)
+      // The same when only the scanner's few candles came back: keep trying for the full session.
+      else if ((!drawn || d.partial) && emptyRetries++ < 3) timer = setTimeout(load, 5000)
     }
     load()
     return () => { disposed = true; if (timer) clearTimeout(timer); if (chart) { chart._cleanup?.(); chart.remove() } }
@@ -118,7 +119,7 @@ export default function Chart({ symbol, levels, day, onClose }) {
           {err && <div className="empty" role="status">{err}</div>}
           {/* always mounted, so a chart that had nothing to show yet can start drawing when candles arrive */}
           <div ref={box} style={{ width: '100%', display: err ? 'none' : 'block' }} />
-          {partial && !err && <p className="note" role="status">Showing only the candles the scanner recorded. Log in to your broker for today to see the full session.</p>}
+          {partial && !err && <p className="note" role="status">Partial chart: {partial}</p>}
           <p className="note">Drag to pan, scroll to zoom. Blue = opening range; white/red/green = your entry/stop/target.</p>
         </div>
       </div>
