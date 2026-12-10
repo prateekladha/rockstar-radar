@@ -368,6 +368,24 @@ class EngineLease(Base):
     expires_at = Column(DateTime)
 
 
+class SwingBars(Base):
+    """Daily bars for one symbol, kept for the swing (multi-day) momentum list. `bars` is a JSON list of
+    [day, open, high, low, close, volume] rows, oldest first (about a year)."""
+    __tablename__ = 'swing_bars'
+    symbol = Column(String(40), primary_key=True)
+    updated_at = Column(DateTime, default=_now)
+    bars = Column(Text)
+
+
+class SwingState(Base):
+    """Named JSON documents for the swing feature: 'latest' (today's ranked list) and 'portfolio' (the paper
+    model portfolio that follows it)."""
+    __tablename__ = 'swing_state'
+    name = Column(String(40), primary_key=True)
+    updated_at = Column(DateTime, default=_now)
+    data = Column(Text)
+
+
 class SimHistoricalBar(Base):
     """Cached historical market data (shared across all sim runs)."""
     __tablename__ = 'sim_historical_bars'

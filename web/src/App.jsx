@@ -16,6 +16,7 @@ import Brokers from './Brokers.jsx'
 import Alerts from './Alerts.jsx'
 import Insights from './Insights.jsx'
 import Journal from './Journal.jsx'
+import Swing from './Swing.jsx'
 import Simulation from './Simulation.jsx'
 import Family from './Family.jsx'
 import Landing from './Landing.jsx'
@@ -33,7 +34,7 @@ function ViewModeToggle({ sim }) {
   )
 }
 
-const NAV = [['/radar', 'Radar'], ['/smc-radar', 'SMC Radar'], ['/debug', 'Debug'], ['/watchlist', 'Watchlist'], ['/trades', 'Trades'], ['/journal', 'Journal'], ['/insights', 'Insights']]
+const NAV = [['/radar', 'Radar'], ['/smc-radar', 'SMC Radar'], ['/debug', 'Debug'], ['/watchlist', 'Watchlist'], ['/trades', 'Trades'], ['/swing', 'Swing'], ['/journal', 'Journal'], ['/insights', 'Insights']]
 const ACCOUNT_PATHS = ['/brokers', '/alerts', '/family', '/auto-trade', '/preferences']
 
 export default function App() {
@@ -219,6 +220,7 @@ function Shell({ user, onLogout }) {
           <Route path="/watchlist" element={<Watchlist />} />
           <Route path="/trades" element={<Trades />} />
           <Route path="/journal" element={<Journal />} />
+          <Route path="/swing" element={<Swing user={user} />} />
           <Route path="/simulation" element={<Simulation />} />
           <Route path="/insights" element={<Insights />} />
           <Route path="/brokers" element={<Brokers />} />

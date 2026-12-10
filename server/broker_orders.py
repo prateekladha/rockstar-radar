@@ -286,7 +286,7 @@ def _rate_limited(resp) -> bool:
 
 
 def _call(label: str, app_id: str, fn, *, retries: int = 2, sends_order: bool = False,
-          protective: bool = False, data: bool = False):
+          protective: bool = False, data: bool = False, block: bool = False):
     """Route one broker SDK call through the per-app governor + timeout + breaker + 429 backoff.
     Returns the parsed response (the caller still checks `s == 'ok'`).
 
@@ -310,7 +310,9 @@ def _call(label: str, app_id: str, fn, *, retries: int = 2, sends_order: bool = 
         if data:
             # A chart can wait for its next refresh; a web request must not sit in a pacer queue. No room in
             # the data allowance -> say so at once (the caller keeps showing the candles it already has).
-            if not _gov(key).try_acquire():
+            if block:
+                _gov(key).acquire()            # a background job may queue for the data allowance
+            elif not _gov(key).try_acquire():
                 raise RateLimited(f'{label}: chart data allowance used for this minute; retrying shortly')
         else:
             _gov(key).acquire()
@@ -613,6 +615,31 @@ def fetch_intraday_candles(app_id: str, access_token: str, *, symbol: str, day: 
         if at.date().isoformat() == day and 9 * 60 + 15 <= hm < 15 * 60 + 30:
             out.append((int(c[0]), float(c[1]), float(c[2]), float(c[3]), float(c[4]), int(c[5])))
     return sorted(out)
+
+
+def fetch_daily_bars(app_id: str, access_token: str, *, symbol: str, days: int = 360) -> list:
+    """Daily bars for `symbol` over the last `days` calendar days: [[day, o, h, l, c, v], ...] oldest first.
+    For background jobs only: it queues for the (small) market-data allowance rather than failing fast."""
+    from datetime import datetime, timedelta, timezone
+    fy = _model(app_id, access_token)
+    end = datetime.now(timezone.utc).date()
+    out = {}
+    while days > 0:                                   # FYERS: at most 366 days per daily request
+        span = min(days, 360)
+        frm = end - timedelta(days=span)
+        data = {'symbol': symbol, 'resolution': 'D', 'date_format': '1', 'range_from': frm.isoformat(),
+                'range_to': end.isoformat(), 'cont_flag': '1'}
+        resp = _call('history_daily', app_id, lambda d=data: fy.history(data=d), retries=1, data=True, block=True)
+        if not isinstance(resp, dict) or resp.get('s') not in ('ok', 'no_data'):
+            raise OrderError(str((resp or {}).get('message', 'daily history failed'))[:160])
+        for c in (resp.get('candles') or []):
+            try:
+                d = datetime.fromtimestamp(int(c[0]), timezone.utc).date().isoformat()
+                out[d] = [d, float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5])]
+            except (TypeError, ValueError, IndexError, OSError):
+                continue
+        end, days = frm - timedelta(days=1), days - span
+    return [out[d] for d in sorted(out)]
 
 
 def fetch_orderbook(app_id: str, access_token: str) -> dict:

@@ -31,6 +31,8 @@ _SUPERVISE_EVERY_MIN = int(os.environ.get('RADAR_SCHED_SUPERVISE_EVERY_MIN', '2'
 # After the supervisor stops (so it won't just restart them), kill any lingering scanner processes so
 # none survives overnight holding its per-owner FYERS lock and blocks tomorrow's feed.
 _EOD_CLEANUP_AT = os.environ.get('RADAR_SCHED_EOD_CLEANUP_HHMM', '15:40')
+# Daily bars are final a while after the close; refresh the swing momentum list then.
+_SWING_AT = os.environ.get('RADAR_SCHED_SWING_HHMM', '16:15')
 # Loop period. Also the worst-case delay between a signal appearing on the radar and the Telegram
 # alert going out; well inside a 5-minute bar. Every other action is day- or minute-gated, so a
 # faster tick only affects alert latency.
@@ -207,6 +209,49 @@ def _supervise_scanners() -> None:
         db.close()
 
 
+_bg_tasks: set = set()
+_swing = {'ok_day': None, 'last_try': 0.0, 'running': False, 'runs_day': None, 'runs': 0}
+_SWING_MAX_FULL_RUNS = 3     # per day: each full run is ~500 market-data requests on a borrowed login
+_SWING_RETRY_SECONDS = 20 * 60
+
+
+def _swing_due(today: str) -> bool:
+    """Run the swing refresh once a day after the close - and, if it did not succeed (no broker login yet,
+    a restart mid-run), try again every 20 minutes for the rest of the evening."""
+    import time
+    if _swing['runs_day'] != today:
+        _swing['runs_day'], _swing['runs'] = today, 0
+    if _swing['running'] or _swing['ok_day'] == today or _swing['runs'] >= _SWING_MAX_FULL_RUNS \
+            or time.time() - _swing['last_try'] < _SWING_RETRY_SECONDS:
+        return False
+    _swing['running'], _swing['last_try'] = True, time.time()
+    return True
+
+
+def _swing_refresh(today: str) -> None:
+    """Refresh the swing momentum list and its paper portfolio (server/swing.py). Never raises."""
+    from . import swing
+    from .db import SessionLocal
+    db = SessionLocal()
+    try:
+        latest = swing._get(db, 'latest') or {}
+        if latest.get('day') == swing.final_day_cutoff() and latest.get('complete'):
+            _swing['ok_day'] = today              # already done for today (an admin's run, or before a restart)
+            return
+        out = swing.refresh(db, strict=True)
+        if out.get('ok'):
+            _swing['ok_day'] = today
+        elif not (out.get('busy') or out.get('no_bar')):
+            _swing['runs'] += 1                    # a full run that did not complete counts toward the cap
+        print(f"[scheduler] swing refresh: {out.get('message') or ('list for ' + str(out.get('day')))}")
+    except Exception as e:
+        _swing['runs'] += 1                        # a run that blew up counts toward the cap too
+        print(f'[scheduler] swing refresh failed: {type(e).__name__}: {e}')
+    finally:
+        _swing['running'] = False
+        db.close()
+
+
 async def run_scheduler() -> None:
     print(f'[scheduler] on — login reminder {_REMIND_AT} IST, scanner start {_START_AT} IST (trading days)')
     while True:
@@ -223,6 +268,9 @@ async def run_scheduler() -> None:
                     await asyncio.to_thread(_daily_pnl_summary)
                 if hhmm >= _EOD_CLEANUP_AT and _run_once('eod_cleanup', today):
                     await asyncio.to_thread(_eod_cleanup)
+                if hhmm >= _SWING_AT and _swing_due(today):
+                    t = asyncio.create_task(asyncio.to_thread(_swing_refresh, today))   # long: don't hold the loop
+                    _bg_tasks.add(t); t.add_done_callback(_bg_tasks.discard)   # keep a reference until it ends
                 # Supervisor: during market hours, keep scanners up (restart crashes) every few min.
                 global _last_supervise_min
                 if _START_AT <= hhmm <= _SUPERVISE_UNTIL:

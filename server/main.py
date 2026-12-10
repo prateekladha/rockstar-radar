@@ -67,6 +67,7 @@ app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site='lax'
 
 from .routers import (alerts, brokers, charts, family, insights,  # noqa: E402
                       simulation, stream, support, symbols, trading, watchlist)
+from .routers import swing as swing_router  # noqa: E402
 app.include_router(stream.router)
 app.include_router(brokers.router)
 app.include_router(alerts.router)
@@ -78,6 +79,7 @@ app.include_router(charts.router)
 app.include_router(symbols.router)
 app.include_router(support.router)
 app.include_router(simulation.router)
+app.include_router(swing_router.router)
 
 
 # ----------------------------------------------------------------- auth
