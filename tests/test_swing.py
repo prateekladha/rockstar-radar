@@ -244,6 +244,21 @@ class HardeningTest(unittest.TestCase):
         finally:
             swing._job_lock.release()
 
+    def test_the_list_file_is_found_under_either_name(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        rows = ('Company Name,Industry,Symbol,Series,ISIN Code\n' + ''.join(f'C{i},X,SYM{i},EQ,IN{i}\n' for i in range(120))
+                + 'B,X,BOND,BE,IN\n')
+        for name in ('universe_nifty500.csv', 'nifty500.csv'):                   # scanner pod's volume / image copy
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / 'data').mkdir(); (Path(d) / 'data' / name).write_text(rows)
+                with patch('radar.utils.ROOT', Path(d)):
+                    got = swing.universe_symbols()
+            self.assertEqual((len(got), got[0]), (120, 'NSE:SYM0-EQ'), name)
+        with tempfile.TemporaryDirectory() as d, patch('radar.utils.ROOT', Path(d)):
+            self.assertEqual(swing.universe_symbols(), [])
+
     def test_a_short_reply_never_wipes_stored_history(self):
         old = [[d, 1, 1, 1, 1, 1] for d in self.dd[:250]]
         merged = swing.merge_rows(old, [[self.dd[249], 2, 2, 2, 2, 2], [self.dd[250], 3, 3, 3, 3, 3]])
@@ -276,9 +291,11 @@ class RefreshJobTest(unittest.TestCase):
             rows = self.src.get(symbol, [])[:self.upto + 1]
             return rows[-8:] if days <= 10 else rows[-245:]
         self.uni = [s for s in self.src if s != swing.BENCH]
+        self.web = []                                     # what the index provider's download returns
         for p in (patch('server.broker_orders.fetch_daily_bars', side_effect=fetch),
                   patch.object(swing, '_creds', return_value=('A', 'T')),
                   patch.object(swing, 'universe_symbols', side_effect=lambda: list(self.uni)),
+                  patch.object(swing, '_download_universe', side_effect=lambda: list(self.web)),
                   patch.object(swing, 'JOB_GAP_SECONDS', 0)):
             p.start(); self.addCleanup(p.stop)
 
@@ -330,15 +347,38 @@ class RefreshJobTest(unittest.TestCase):
         h2 = next(h for h in swing._get(self.db, 'portfolio')['holdings'] if h['symbol'] == sym)
         self.assertAlmostEqual(h2['qty'], h0['qty'] * 2)
 
+    def test_a_pod_without_the_list_file_uses_the_stored_list_and_never_succeeds_empty(self):
+        saved, self.uni = list(self.uni), []                                     # this pod has no list file
+        out = self._run(self.dd[270], strict=True)
+        self.assertFalse(out['ok']); self.assertIn('Nifty 500 list', out['message'])
+        self.assertEqual(self.calls, [swing.BENCH])                              # nothing fetched, nothing recorded
+        self.assertIsNone(swing._get(self.db, 'portfolio'))
+        self.uni = saved; self.assertTrue(self._run(self.dd[270], strict=True)['ok'])   # a pod with the file ran once
+        self.uni = []; self.upto = 271
+        self.assertTrue(self._run(self.dd[271], strict=True)['ok'])              # the file-less pod now has the list
+        self.assertEqual(len(swing._get(self.db, 'portfolio')['holdings']), swing.SLOTS)
+
     def test_a_holding_that_left_the_index_list_is_still_fetched(self):
+        from datetime import datetime, timedelta
         self._run(self.dd[270], strict=True); self.upto = 271; self._run(self.dd[271], strict=True)
         gone = swing._get(self.db, 'portfolio')['holdings'][0]['symbol']
-        self.uni.remove(gone); self.calls.clear(); self.upto = 272
+        self.web = [s for s in self.uni if s != gone]                            # the index dropped it...
+        doc = swing._get(self.db, 'universe'); doc['at'] = (datetime.utcnow() - timedelta(days=40)).isoformat()
+        swing._put(self.db, 'universe', doc)                                     # ...and our copy is due for renewal
+        self.calls.clear(); self.upto = 272
         self.assertTrue(self._run(self.dd[272], strict=True)['ok'])
+        self.assertNotIn(gone, swing._get(self.db, 'universe')['symbols'])
         self.assertIn(gone, self.calls)
         h = next(h for h in swing._get(self.db, 'portfolio')['holdings'] if h['symbol'] == gone)
         self.assertEqual(h['last_day'], self.dd[272])
 
+    def test_one_list_for_every_pod_and_a_failed_download_keeps_the_stored_copy(self):
+        self.web = self.uni[:30] + ['NSE:NEW-EQ']                                # the provider's list wins over disk
+        self._run(self.dd[270], strict=True)
+        self.assertEqual(swing._get(self.db, 'universe')['symbols'], self.web)
+        self.uni, self.web = [], []                                              # another pod: no file, download down
+        self.calls.clear(); self.upto = 271; self._run(self.dd[271], strict=True)
+        self.assertIn('NSE:NEW-EQ', self.calls); self.assertNotIn('NSE:S035-EQ', self.calls)
 
 if __name__ == '__main__':
     unittest.main()

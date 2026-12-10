@@ -284,15 +284,82 @@ def load_bars(db: Session) -> dict:
     return out
 
 
-def universe_symbols() -> list[str]:
-    """The Nifty 500 list the scanner already keeps (data/nifty500.csv)."""
+UNIVERSE_MAX_AGE_DAYS = 30     # the index changes twice a year; a monthly re-download keeps the list current
+
+
+def _read_list(path) -> list[str]:
+    """Symbols from an NSE constituent CSV ("Company Name,Industry,Symbol,Series,ISIN Code"); [] if unusable."""
     import csv
-    from radar.utils import ROOT
-    path = ROOT / 'data' / 'nifty500.csv'
-    if not path.exists():
+    try:
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            out = []
+            for r in csv.DictReader(f):
+                row = {k.strip().lower(): v.strip() for k, v in r.items() if isinstance(k, str) and isinstance(v, str)}
+                if row.get('symbol') and row.get('series', 'EQ') == 'EQ':
+                    out.append(f"NSE:{row['symbol']}-EQ")
+    except (OSError, ValueError, csv.Error):
         return []
-    with path.open(encoding='utf-8-sig') as f:
-        return [f'NSE:{r["Symbol"].strip()}-EQ' for r in csv.DictReader(f) if (r.get('Symbol') or '').strip()]
+    out = list(dict.fromkeys(out))
+    return out if len(out) >= 100 else []
+
+
+def universe_symbols() -> list[str]:
+    """The Nifty 500 list from disk. Two places, because the pods differ: the scanner pod's data volume holds
+    the list the scanner downloads (universe_nifty500.csv) and hides the copy shipped in the image
+    (nifty500.csv), which is what the web pod sees."""
+    from radar.utils import ROOT
+    for name in ('universe_nifty500.csv', 'nifty500.csv'):
+        out = _read_list(ROOT / 'data' / name)
+        if out:
+            return out
+    return []
+
+
+def _download_universe() -> list[str]:
+    """The current Nifty 500 list from the index provider (the scanner's own download helper); [] on failure."""
+    import tempfile
+    from pathlib import Path
+    from radar import universe as U
+    from radar.selecting import download_nifty_csv
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d) / 'nifty500.csv'
+            download_nifty_csv(U.url_for('nifty500'), dest)
+            out = _read_list(dest)
+        return out if len(out) >= 480 else []      # the list is always close to 500; less means a bad download
+    except Exception:
+        return []
+
+
+def _stored_universe(db: Session):
+    doc = _get(db, 'universe')
+    if isinstance(doc, list):                          # the first deployed shape
+        doc = {'at': None, 'symbols': doc}
+    return doc if isinstance(doc, dict) and doc.get('symbols') else None
+
+
+def _universe(db: Session, renew: bool = False) -> list[str]:
+    """The Nifty 500 list every pod agrees on: ONE copy, kept in the database. With `renew` (the refresh
+    job), a copy that is missing or over a month old is replaced by a fresh download; if the download fails
+    the stored copy stays, and with nothing stored the list on this pod's disk is used and stored."""
+    doc = _stored_universe(db)
+    age = None
+    if doc and doc.get('at'):
+        try:
+            age = (datetime.utcnow() - datetime.fromisoformat(doc['at'])).days
+        except ValueError:
+            age = None
+    if renew and (doc is None or age is None or age >= UNIVERSE_MAX_AGE_DAYS):
+        fresh = _download_universe()
+        if fresh:
+            _put(db, 'universe', {'at': datetime.utcnow().isoformat(), 'symbols': fresh, 'source': 'download'})
+            return fresh
+    if doc:
+        return list(doc['symbols'])
+    disk = universe_symbols()
+    if disk:                                           # no stamp: a later refresh still tries the download
+        _put(db, 'universe', {'at': None, 'symbols': disk, 'source': 'disk'})
+    return disk
 
 
 _job_lock = threading.Lock()
@@ -376,7 +443,11 @@ def refresh(db: Session, strict: bool = False) -> dict:
             return {'ok': False, 'no_bar': True, 'message': msg}
         cutoff = idx[-1][0]                            # the last completed session (Friday, on a weekend)
         pf_now = _get(db, 'portfolio') or {}
-        uni = universe_symbols()
+        uni = _universe(db, renew=True)
+        if not uni:                                    # never "succeed" with nothing to rank
+            msg = 'The Nifty 500 list could not be found on this server; nothing was refreshed.'
+            _set_status(db, False, msg)
+            return {'ok': False, 'message': msg}
         # holdings and orders waiting to fill are fetched even if the stock has since left the index list
         extra = [h['symbol'] for h in pf_now.get('holdings', [])] + list((pf_now.get('pending') or {}).get('buy') or [])
         todo = [BENCH] + uni + sorted(set(extra) - set(uni))
@@ -454,7 +525,7 @@ def recompute(db: Session, cutoff: str | None = None) -> dict:
     pf0 = _get(db, 'portfolio')
     # Only the current Nifty 500 list (plus what is held and the index) counts: a symbol that has left the
     # list keeps its stored rows but must neither be ranked nor be counted as "missing today".
-    uni = set(universe_symbols())
+    uni = set(_universe(db))
     keep = uni | {BENCH} | {h['symbol'] for h in (pf0 or {}).get('holdings', [])}
     bars = {s_: [r for r in rows if r[0] <= cutoff] for s_, rows in load_bars(db).items() if not uni or s_ in keep}
     bench = bars.get(BENCH) or []
