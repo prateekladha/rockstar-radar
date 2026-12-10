@@ -9,6 +9,12 @@ import Chart from './Chart.jsx'
 const money = (x) => (x == null ? '—' : (x < 0 ? '-₹' : '₹') + Math.abs(Math.round(x)).toLocaleString('en-IN'))
 // Price-vs-your-levels view for a working/open order: entry (or fill), stop, target.
 const orderLevels = (o) => ({ entry: o.fill_price != null ? o.fill_price : o.entry, stop: o.stop, target: o.target })
+// The session an order belongs to (IST date), so the chart of an older trade shows THAT day, not today.
+const istDay = (iso) => {
+  if (!iso) return ''
+  const d = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : iso + 'Z')
+  return isNaN(d) ? '' : d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+}
 
 export default function Trades() {
   const [pnl, setPnl] = useState(null)
@@ -266,7 +272,8 @@ export default function Trades() {
       </div>
 
       {place && <PlaceOrder onClose={() => setPlace(false)} onDone={afterPlace} />}
-      {chartFor && <Chart symbol={chartFor.symbol} levels={orderLevels(chartFor)} onClose={() => setChartFor(null)} />}
+      {chartFor && <Chart symbol={chartFor.symbol} levels={orderLevels(chartFor)}
+        day={istDay(chartFor.filled_at || chartFor.created_at)} onClose={() => setChartFor(null)} />}
     </div>
   )
 }

@@ -20,7 +20,10 @@ from radar.demo import demo_engine
 # use_level_engine OFF + min-stop floor OFF: these test the formula / state-machine mechanics with
 # exact numbers. The Level Engine (default ON) and the stop floor are covered by their own tests.
 CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
-           orb_min_stop_pct=0, orb_min_stop_atr_mult=0, orb_stop_beyond_liquidity=False)
+           orb_min_stop_pct=0, orb_min_stop_atr_mult=0, orb_stop_beyond_liquidity=False,
+           # fixtures use a breakout bar at 2.0x normal volume: keep the gate these tests were written for
+           rvol_thresholds={'per_bar': {'watch': 1.0, 'ready': 1.25, 'confirm': 1.5},
+                            'cumulative': {'watch': 1.0, 'ready': 1.1, 'confirm': 1.2}})
 DAY = date(2026, 11, 4)
 SYM = 'NSE:TEST-EQ'
 

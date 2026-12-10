@@ -31,11 +31,15 @@ def replay(symbol: str, user: User = Depends(require_user), db: Session = Depend
 @router.get('/api/chart/{symbol}')
 def chart(symbol: str, user: User = Depends(require_user), db: Session = Depends(get_db),
           tf: str = Query('5m'), base: float = Query(0), day: str = Query('')):
-    """REAL intraday candles for `symbol` on `day` (default today), sourced from the scanner's
-    per-day journal CSV via scanners.chart_candles. Returns an empty candle list with a `reason`
-    when nothing was recorded — never a synthetic series, so the chart can't look live when it isn't."""
+    """REAL intraday candles for `symbol` on `day` (default today): the full session from the broker's
+    history API, falling back to the scanner's partial per-day file (see scanners.chart_candles). Returns an
+    empty candle list with a `reason` when neither has data — never a synthetic series."""
     from .. import scanners
     data = scanners.chart_candles(db, user, symbol, day, tf)
-    return {'symbol': symbol, 'tf': tf, 'candles': data.get('candles') or [],
+    live = scanners.chart_is_live(data.get('day', day))
+    return {'symbol': data.get('symbol', symbol), 'tf': tf, 'candles': data.get('candles') or [],
             'or_high': data.get('or_high'), 'or_low': data.get('or_low'),
-            'day': data.get('day', day), 'reason': data.get('reason', '')}
+            'day': data.get('day', day), 'reason': data.get('reason', ''),
+            'source': data.get('source', ''), 'partial': bool(data.get('partial')),
+            # live = keep polling; ltp = the feed's latest price so the last candle moves between refreshes
+            'live': live, 'ltp': scanners.chart_ltp(db, user, symbol) if live else None}

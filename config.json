@@ -27,7 +27,7 @@
   "smc_rvol_mode": "cumulative",
   "rvol_length": 10,
   "rvol_thresholds": {
-    "per_bar": {"watch": 1.0, "ready": 1.25, "confirm": 1.5},
+    "per_bar": {"watch": 1.0, "ready": 1.25, "confirm": 2.5},
     "cumulative": {"watch": 1.0, "ready": 1.1, "confirm": 1.2}
   },
   "min_bar_turnover_cr": 0.3,
@@ -77,6 +77,7 @@
   "smc_runner_target": true,
   "smc_block_reentry_after_stop": true,
   "orb_block_reentry_after_stop": true,
+  "orb_auto_top_n": 25,
   "exit_breakeven_at_r": 0,
   "exit_partial_frac": 0,
   "exit_partial_at_r": 1.0,
@@ -85,7 +86,7 @@
   "exit_mgmt_cutoff": "15:00",
   "max_trades_per_symbol": 2,
   "paper_apply_charges": true,
-  "paper_slippage_bps": 5,
+  "paper_slippage_bps": 1.5,
   "paper_margin_gate": true,
   "intraday_leverage_floor": 1.5,
   "block_reentry_after_manual_exit": true,

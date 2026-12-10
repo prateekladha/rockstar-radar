@@ -25,9 +25,15 @@ SYM = 'NSE:TEST-EQ'
 
 # use_level_engine OFF: these exercise the formula/state-machine path (Level Engine tested separately).
 ONE_MIN = dict(load_config(), use_one_minute_candles=True, rvol_mode='per_bar', use_level_engine=False,
-               orb_stop_beyond_liquidity=False)
+               orb_stop_beyond_liquidity=False,
+           # fixtures use a breakout bar at 2.0x normal volume: keep the gate these tests were written for
+           rvol_thresholds={'per_bar': {'watch': 1.0, 'ready': 1.25, 'confirm': 1.5},
+                            'cumulative': {'watch': 1.0, 'ready': 1.1, 'confirm': 1.2}})
 FIVE_MIN = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
-               orb_stop_beyond_liquidity=False)
+               orb_stop_beyond_liquidity=False,
+           # fixtures use a breakout bar at 2.0x normal volume: keep the gate these tests were written for
+           rvol_thresholds={'per_bar': {'watch': 1.0, 'ready': 1.25, 'confirm': 1.5},
+                            'cumulative': {'watch': 1.0, 'ready': 1.1, 'confirm': 1.2}})
 
 # 09:15-09:19 inclusive: five 1-minute bars spanning the 5-minute opening range. The high (1004)
 # and low (998) sit on different bars, so a merged range can only be right if all five are used.

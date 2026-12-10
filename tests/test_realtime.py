@@ -13,7 +13,10 @@ SYM = 'NSE:BHARTIARTL-EQ'
 # use_level_engine OFF: these test the formula / provisional-reconcile path (Level Engine default ON
 # in prod is covered by tests/test_levels.py + tests/test_level_wiring.py).
 CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
-           orb_stop_beyond_liquidity=False)
+           orb_stop_beyond_liquidity=False,
+           # fixtures use a breakout bar at 2.0x normal volume: keep the gate these tests were written for
+           rvol_thresholds={'per_bar': {'watch': 1.0, 'ready': 1.25, 'confirm': 1.5},
+                            'cumulative': {'watch': 1.0, 'ready': 1.1, 'confirm': 1.2}})
 
 
 def c(hhmm, o, h, l, cl, v):

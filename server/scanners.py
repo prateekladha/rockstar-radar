@@ -680,17 +680,141 @@ def _replay_state_local(db: Session, user: User, symbol: str, day: str = '') -> 
 _TF_MIN = {'1m': 1, '5m': 5, '15m': 15}
 
 
+_CHART_CACHE: dict[tuple, tuple[float, dict]] = {}
+_CHART_LIVE_TTL = 15        # seconds a live (today's) candle set is reused before asking the broker again
+
+
+def chart_is_live(day: str = '') -> bool:
+    """True while `day` is today's session and the market is open: the chart should keep updating."""
+    from radar.utils import is_market_day
+    now = now_ist()
+    if day and day != now.date().isoformat():
+        return False
+    return bool(is_market_day(now.date())) and '09:15' <= now.strftime('%H:%M') <= '15:31'
+
+
+def chart_ltp(db: Session, user: User, symbol: str):
+    """The latest traded price from the live feed (the scanner's FYERS websocket), or None when this stock is
+    not in today's feed. Lets the chart move its last candle tick by tick between candle refreshes."""
+    try:
+        from .order_engine import _price_map
+        px = _price_map(db, user).get(watchpins.bare(chart_symbol(symbol)))
+        return float(px) if px else None
+    except Exception:
+        return None
+
+
+def chart_symbol(symbol: str) -> str:
+    """Any spelling the UI sends ("SBIN", "SBIN-EQ", "NSE:SBIN", "NSE:SBIN-EQ") -> the FYERS symbol. Orders
+    placed by the engine store the bare ticker, which is why the Trades chart used to find no candles.
+    Index symbols (NSE:NIFTY50-INDEX) and the BE series are kept as they are."""
+    s = str(symbol or '').strip().upper()
+    if s.startswith('NSE:'):
+        s = s[4:]
+    if s.rsplit('-', 1)[-1] in ('EQ', 'BE', 'INDEX') and '-' in s:
+        return 'NSE:' + s
+    return 'NSE:' + s + '-EQ'
+
+
+def _data_creds(db: Session, user: User):
+    """(app_id, token) of a broker login that is valid today: the user's own, else one from their household
+    (candles are public market data, the same whichever login reads them)."""
+    from .crypto import decrypt
+    own = _own_broker(db, user)
+    conns = ([own] if own else []) + [
+        c for c in db.query(BrokerConnection).join(User, BrokerConnection.user_id == User.id)
+        .filter(User.household_id == user.household_id).all() if own is None or c.id != own.id]
+    for c in conns:
+        if c is not None and (c.broker or 'fyers') == 'fyers' and c.app_id and c.token_enc \
+                and _token_is_fresh_today(c):
+            tok = decrypt(c.token_enc)
+            if tok:
+                return c.app_id, tok
+    return None, None
+
+
 def chart_candles(db: Session, user: User, symbol: str, day: str = '', tf: str = '5m') -> dict:
-    """REAL intraday candles for the in-app Chart (replaces the old synthetic series). On the `web`
-    pod proxies to the `scanner` pod — the per-day journal CSVs live only there — otherwise reads
-    locally."""
+    """REAL candles for the in-app Chart.
+
+    Source 1 (preferred): the FYERS history API for that symbol and day at the requested bar size. This is
+    the full session exactly as the exchange printed it, for ANY symbol (radar, SMC, watchlist, journal,
+    trades) and any day in the last year.
+    Source 2 (fallback, when no broker login is valid today or FYERS cannot be reached): the scanner's own
+    per-day candle file. That file only holds the bars the scanner happened to verify, so it is partial.
+    Never a synthetic series: with neither source the chart says so."""
+    import time as _time
+    from datetime import date as _date
+    from radar.utils import load_config, now_ist
+    sym = chart_symbol(symbol)
+    today = now_ist().date().isoformat()
+    day = day or today
+    try:
+        _date.fromisoformat(day)
+    except ValueError:
+        return {'symbol': sym, 'tf': tf, 'candles': [], 'reason': 'Bad day.'}
+    key = (sym, day, tf)
+    hit = _CHART_CACHE.get(key)
+    if hit and _time.time() - hit[0] < (hit[1].get('_ttl') or (_CHART_LIVE_TTL if day == today else 6 * 3600)):
+        return hit[1]
+    app_id, token = _data_creds(db, user)
+    why = ''
+    if app_id and token:
+        try:
+            from . import broker_orders
+            cfg = load_config()
+            minutes = _TF_MIN.get(tf, 5)
+            from radar.utils import IST
+            from datetime import datetime as _dt
+            rows = [(_dt.fromtimestamp(t, IST), o, h, l, c, v) for (t, o, h, l, c, v) in
+                    broker_orders.fetch_intraday_candles(app_id, token, symbol=sym, day=day, minutes=minutes)]
+            if rows:
+                out = _chart_payload(rows, sym, day, tf, minutes, str(cfg.get('open_range_start', '09:15')),
+                                     int(cfg.get('open_range_minutes', 5)))
+                if minutes > int(cfg.get('open_range_minutes', 5)):
+                    # A 15-minute bar is wider than the opening range: take the range from the 5-minute bars.
+                    fine = chart_candles(db, user, sym, day, '5m')
+                    out['or_high'], out['or_low'] = fine.get('or_high'), fine.get('or_low')
+                out['source'] = 'broker'
+                if len(_CHART_CACHE) > 500:
+                    _CHART_CACHE.clear()
+                _CHART_CACHE[key] = (_time.time(), out)
+                return out
+            why = f'The exchange has no candles for this stock on {day} (holiday, not yet open, or not traded).'
+        except Exception as e:
+            if hit and hit[1].get('candles'):
+                # The broker could not be asked right now (allowance used, timeout, breaker open). Keep
+                # showing the candles we already have; the live price still moves the last one, and the
+                # next refresh tries again.
+                return hit[1]
+            why = f'Could not read candles from the broker ({str(e)[:80]}).'
+    else:
+        why = 'Log in to your broker for today to see the full chart.'
+    # Fallback: the scanner's partial file (lives on the scanner pod).
     if SCANNER_HOST:
         import urllib.parse
-        extra = ('&symbol=' + urllib.parse.quote(symbol, safe='')
+        extra = ('&symbol=' + urllib.parse.quote(sym, safe='')
                  + (('&day=' + urllib.parse.quote(day, safe='')) if day else '')
                  + '&tf=' + urllib.parse.quote(tf, safe=''))
-        return _proxy_internal('chart-candles', user.id, extra)
-    return _chart_candles_local(db, user, symbol, day, tf)
+        try:
+            out = _proxy_internal('chart-candles', user.id, extra)
+        except Exception:
+            out = {}
+    else:
+        out = _chart_candles_local(db, user, sym, day, tf)
+    if out.get('candles'):
+        out['source'] = 'scanner'
+        out['partial'] = True
+    else:
+        out = {'symbol': sym, 'tf': tf, 'day': day, 'candles': [], 'reason': why or out.get('reason', '')}
+    # Remember a BROKER failure briefly: an open chart polls every few seconds and must not hammer a broker
+    # that is already failing. Only when a login was actually used: the cache is shared by everyone, so a
+    # "log in first" answer (or one household's partial scanner candles) must never be handed to another user.
+    if app_id and token and not out.get('candles'):
+        out['_ttl'] = 8
+        if len(_CHART_CACHE) > 500:
+            _CHART_CACHE.clear()
+        _CHART_CACHE[key] = (_time.time(), out)
+    return out
 
 
 def _chart_candles_local(db: Session, user: User, symbol: str, day: str = '', tf: str = '5m') -> dict:

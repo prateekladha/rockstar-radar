@@ -35,6 +35,12 @@ _CALL_TIMEOUT = float(os.getenv('FYERS_CALL_TIMEOUT', '8'))
 _MAX_BACKOFF = float(os.getenv('FYERS_MAX_BACKOFF', '3'))
 _FUNDS_TTL = float(os.getenv('FYERS_FUNDS_TTL', '20'))   # cache the balance this long (quota hygiene)
 _EXEC = ThreadPoolExecutor(max_workers=8, thread_name_prefix='fyers')
+# Market-DATA calls (chart candles) run on their OWN workers with their OWN breaker and pacer. A slow or
+# failing data host - or someone leaving a chart open - must never use up the workers, or open the
+# breaker, that placing, closing, cancelling and modifying ORDERS depend on.
+_DATA_EXEC = ThreadPoolExecutor(max_workers=4, thread_name_prefix='fyers-data')
+_DATA_PER_SEC = int(os.getenv('FYERS_DATA_PER_SEC', '2'))
+_DATA_PER_MIN = int(os.getenv('FYERS_DATA_PER_MIN', '30'))
 
 
 class OrderError(RuntimeError):
@@ -70,6 +76,17 @@ class _Governor:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._hits: deque[float] = deque()
+
+    def try_acquire(self) -> bool:
+        """Take one slot if the allowance has room; never waits. For calls that can simply be skipped."""
+        with self._lock:
+            now = time.monotonic()
+            while self._hits and now - self._hits[0] > 60:
+                self._hits.popleft()
+            if sum(1 for t in self._hits if now - t < 1.0) < self.PER_SEC and len(self._hits) < self.PER_MIN:
+                self._hits.append(now)
+                return True
+            return False
 
     def acquire(self) -> None:
         while True:
@@ -134,17 +151,27 @@ def _valkey_client():
 class _ValkeyGovernor:
     """Cross-pod pacer backed by a shared Valkey counter, keyed per app_id. Falls back to an in-process
     governor on any Valkey error so a cache outage can never stall or block trading."""
+    PER_SEC, PER_MIN = _Governor.PER_SEC, _Governor.PER_MIN   # per-instance limits (the data pacer lowers them)
+
     def __init__(self, client, app_id: str) -> None:
         self._c = client
         self._ks = 'rl:{%s}:s' % app_id   # hash-tag keeps the pair on one slot if Valkey is clustered
         self._km = 'rl:{%s}:m' % app_id
         self._fallback = _Governor()
 
+    def try_acquire(self) -> bool:
+        """Take one slot if the shared allowance has room; never waits (the script only counts a granted call)."""
+        try:
+            wait_ms = self._c.eval(_RL_LUA, 2, self._ks, self._km, self.PER_SEC, self.PER_MIN)
+        except Exception:
+            return self._fallback.try_acquire()
+        return not wait_ms or int(wait_ms) <= 0
+
     def acquire(self) -> None:
         for _ in range(300):   # bounded wait
             try:
                 wait_ms = self._c.eval(_RL_LUA, 2, self._ks, self._km,
-                                       _Governor.PER_SEC, _Governor.PER_MIN)
+                                       self.PER_SEC, self.PER_MIN)
             except Exception:
                 return self._fallback.acquire()   # Valkey down -> never block trading
             if not wait_ms or int(wait_ms) <= 0:
@@ -204,6 +231,13 @@ def _gov(app_id: str):
         if g is None:
             client = _valkey_client()
             g = _GOVS[app_id] = _ValkeyGovernor(client, app_id) if client is not None else _Governor()
+            if app_id.endswith(':data'):
+                # Chart traffic gets a SMALL allowance of its own. FYERS may count every call of an app
+                # against one limit, so data + orders together must stay under it: 170 + 30 per minute is
+                # still inside the 200 cap, and going over that more than a few times blocks the app for the day.
+                for pacer in (g, getattr(g, '_fallback', None)):     # the Valkey pacer and its in-process fallback
+                    if pacer is not None:
+                        pacer.PER_SEC, pacer.PER_MIN = _DATA_PER_SEC, _DATA_PER_MIN
         return g
 
 
@@ -235,7 +269,7 @@ def _rate_limited(resp) -> bool:
 
 
 def _call(label: str, app_id: str, fn, *, retries: int = 2, sends_order: bool = False,
-          protective: bool = False):
+          protective: bool = False, data: bool = False):
     """Route one broker SDK call through the per-app governor + timeout + breaker + 429 backoff.
     Returns the parsed response (the caller still checks `s == 'ok'`).
 
@@ -250,13 +284,20 @@ def _call(label: str, app_id: str, fn, *, retries: int = 2, sends_order: bool = 
 
     Raises BrokerUnavailable (nothing sent), BrokerUncertain (may have been sent), RateLimited, or
     OrderError."""
-    br = _breaker(app_id)
+    key = f'{app_id}:data' if data else app_id     # data=True: separate breaker, pacer and workers
+    br = _breaker(key)
     if not protective:
         br.before()
     attempt = 0
     while True:
-        _gov(app_id).acquire()
-        fut = _EXEC.submit(fn)
+        if data:
+            # A chart can wait for its next refresh; a web request must not sit in a pacer queue. No room in
+            # the data allowance -> say so at once (the caller keeps showing the candles it already has).
+            if not _gov(key).try_acquire():
+                raise RateLimited(f'{label}: chart data allowance used for this minute; retrying shortly')
+        else:
+            _gov(key).acquire()
+        fut = (_DATA_EXEC if data else _EXEC).submit(fn)
         try:
             resp = fut.result(timeout=_CALL_TIMEOUT)
         except _FTimeout:
@@ -531,6 +572,30 @@ def modify_live_order(app_id: str, access_token: str, broker_order_id: str, *, o
     resp = _call('modify_order', app_id, lambda: fy.modify_order(data=data), protective=True)
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'Broker rejected the modify'))[:160])
+
+
+def fetch_intraday_candles(app_id: str, access_token: str, *, symbol: str, day: str, minutes: int) -> list:
+    """Real exchange candles for ONE session from the FYERS history API: [(epoch_utc, o, h, l, c, v), ...]
+    at the requested bar size (1, 5 or 15 minutes), 09:15-15:30 IST only. Read-only market data; works for
+    any NSE symbol and any day in the last year, whether or not the scanner was watching it."""
+    from datetime import datetime, timedelta, timezone
+    fy = _model(app_id, access_token)
+    data = {'symbol': symbol, 'resolution': str(int(minutes)), 'date_format': '1',
+            'range_from': day, 'range_to': day, 'cont_flag': '1'}
+    resp = _call('history', app_id, lambda: fy.history(data=data), retries=0, data=True)
+    if not isinstance(resp, dict) or resp.get('s') not in ('ok', 'no_data'):
+        raise OrderError(str((resp or {}).get('message', 'history failed'))[:160])
+    ist = timezone(timedelta(hours=5, minutes=30))
+    out = []
+    for c in (resp.get('candles') or []):
+        try:
+            at = datetime.fromtimestamp(int(c[0]), ist)
+        except (TypeError, ValueError, OSError):
+            continue
+        hm = at.hour * 60 + at.minute
+        if at.date().isoformat() == day and 9 * 60 + 15 <= hm < 15 * 60 + 30:
+            out.append((int(c[0]), float(c[1]), float(c[2]), float(c[3]), float(c[4]), int(c[5])))
+    return sorted(out)
 
 
 def fetch_orderbook(app_id: str, access_token: str) -> dict:

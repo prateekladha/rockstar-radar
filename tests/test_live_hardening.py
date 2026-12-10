@@ -266,3 +266,69 @@ class FlatPriceSymbolTest(_Db):
         self.assertEqual(oe._flat_exit_price(self.db, a, net), (103.0, 'approx'))      # two trades: average is a blend
         self.db.delete(b); self.db.commit()
         self.assertEqual(oe._flat_exit_price(self.db, a, net), (98.5, 'exact'))        # only trade: average is exact
+
+
+class AutoUniverseTest(unittest.TestCase):
+    def test_only_the_most_traded_names_are_auto_traded(self):
+        rows = [{'symbol': f'NSE:S{i}-EQ', 'turnover_cr': 1000 - i} for i in range(100)]
+        top = oe._auto_universe(rows, {'orb_auto_top_n': 25})
+        self.assertEqual(len(top), 25)
+        self.assertIn('S0', top); self.assertIn('S24', top); self.assertNotIn('S25', top)
+
+    def test_a_stock_the_user_pinned_stays_auto_tradable(self):
+        rows = [{'symbol': f'NSE:S{i}-EQ', 'turnover_cr': 1000 - i} for i in range(100)]
+        rows[80]['source'] = 'MORNING'
+        top = oe._auto_universe(rows, {'orb_auto_top_n': 25})
+        self.assertIn('S80', top); self.assertNotIn('S81', top)
+
+    def test_limit_off_or_no_turnover_data_means_no_restriction(self):
+        rows = [{'symbol': 'NSE:A-EQ', 'turnover_cr': 5}]
+        self.assertIsNone(oe._auto_universe(rows, {'orb_auto_top_n': 0}))
+        self.assertIsNone(oe._auto_universe([{'symbol': 'NSE:A-EQ'}], {'orb_auto_top_n': 25}))
+        self.assertEqual(__import__('json').load(open('config.json'))['orb_auto_top_n'], 25)
+
+
+class StopTargetEditTest(_Db):
+    """A stop/target edit is checked against the CURRENT price for an open position."""
+    def setUp(self):
+        super().setUp()
+        self.user = User(email='u@x', name='U', trading_mode='paper', household_id=1)
+        self.db.add(self.user); self.db.commit()
+        self.o = Order(user_id=self.user.id, symbol='TITAN', side='LONG', qty=39, entry=4838, fill_price=4838,
+                       stop=4764, status='open', mode='paper', source='auto')
+        self.db.add(self.o); self.db.commit()
+
+    def edit(self, kind, value, price):
+        req = Mock(); req.json = Mock(side_effect=lambda: asyncio.sleep(0, result={kind: value}))
+        fn = trading.update_stop if kind == 'stop' else trading.update_target
+        with patch.object(oe, '_price_map', return_value={'TITAN': price} if price else {}):
+            return asyncio.run(fn(self.o.id, req, self.user, self.db))
+
+    def test_stop_already_through_the_market_is_refused(self):
+        r = self.edit('stop', 4830, 4812)                 # the real case: long, price 4812, stop moved to 4830
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('use Close', r.body.decode())
+        self.db.refresh(self.o); self.assertEqual(self.o.stop, 4764)       # unchanged, position still open
+
+    def test_stop_can_be_moved_past_entry_to_lock_in_profit(self):
+        r = self.edit('stop', 4850, 4900)                 # in profit: stop above entry but below the market
+        self.assertEqual(r['stop'], 4850)
+
+    def test_ordinary_stop_below_the_market_is_accepted(self):
+        self.assertEqual(self.edit('stop', 4800, 4812)['stop'], 4800)
+
+    def test_target_already_passed_is_refused_and_a_real_one_accepted(self):
+        self.assertEqual(self.edit('target', 4850, 4900).status_code, 400)
+        self.assertEqual(self.edit('target', 4950, 4900)['target'], 4950)
+
+    def test_open_paper_position_without_a_live_price_cannot_be_edited(self):
+        # During a feed gap we cannot tell whether the level was already passed; paper would book the exit
+        # AT that level, so the edit is refused until a price is available.
+        r = self.edit('stop', 4830, None)
+        self.assertEqual(r.status_code, 409)
+        self.db.refresh(self.o); self.assertEqual(self.o.stop, 4764)
+
+    def test_working_order_uses_its_entry_as_the_reference(self):
+        self.o.status = 'pending'; self.o.fill_price = None; self.db.commit()
+        self.assertEqual(self.edit('stop', 4850, None).status_code, 400)       # above a long's entry
+        self.assertEqual(self.edit('stop', 4800, None)['stop'], 4800)

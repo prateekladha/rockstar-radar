@@ -456,6 +456,52 @@ def broker_health_status(user: User = Depends(require_user), db: Session = Depen
     return broker_health(own.app_id)
 
 
+def _check_level_side(db: Session, user: User, o: Order, kind: str, level: float):
+    """A stop must sit on the LOSING side of the price it is measured against, a target on the WINNING side.
+
+    For an OPEN position that price is the CURRENT MARKET PRICE, not the entry:
+      * a stop already through the market (a long's stop above the last price) is not a stop at all - it is
+        an immediate exit. Paper used to book that exit AT THE STOP PRICE, better than any real fill
+        (TITAN 2026-12-10: stop moved to 4830 with the price at 4812, booked at 4827.59). It is refused, and
+        the user is pointed to Close, which exits at the market;
+      * a stop may be moved PAST the entry once the trade is in profit (a long's stop above its entry but
+        below the market) - that is how a profit is locked in, and the old entry-based check blocked it.
+    For a working (unfilled) order, or when no live price is available, the entry is the reference.
+    Returns an error response, or None when the level is acceptable."""
+    from ..order_engine import _price_map
+    ref, what = None, ''
+    if o.status == 'open':
+        try:
+            ref = _price_map(db, user).get(_bare(o.symbol))
+        except Exception:
+            ref = None
+        what = 'current price'
+    if not ref and o.status == 'open' and o.mode != 'live':
+        # No live price (feed gap): we cannot tell whether the new level has already been passed, and a
+        # paper position would then be booked at that level - better than any real fill. Refuse rather
+        # than guess. (A LIVE order is safe either way: the broker itself rejects a stop through the market.)
+        return JSONResponse({'error': f'There is no live price for {_bare(o.symbol)} right now (the feed is down, or '
+                             f"this stock is not in today's scan), so the {kind} cannot be checked against the "
+                             'market. Use Close to exit.'}, status_code=409)
+    if not ref:
+        ref = o.fill_price if o.fill_price is not None else o.entry
+        what = 'entry'
+    if ref is None:
+        return None
+    long = o.side == 'LONG'
+    want_below = (kind == 'stop') == long            # long stop / short target sit BELOW the reference
+    if (level >= ref) if want_below else (level <= ref):
+        side_word = 'below' if want_below else 'above'
+        hint = ''
+        if kind == 'stop' and what == 'current price':
+            hint = ' The price has already passed that level, so it would exit at once - use Close to exit at the market.'
+        elif kind == 'target' and what == 'current price':
+            hint = ' The price is already beyond that level - use Close to take the profit at the market.'
+        return JSONResponse({'error': f"A {o.side} {kind} must be {side_word} the {what} ({round(float(ref), 2)}).{hint}"},
+                            status_code=400)
+    return None
+
+
 @router.post('/orders/{oid}/target')
 async def update_target(oid: int, request: Request, user: User = Depends(require_user),
                         db: Session = Depends(get_db)):
@@ -474,12 +520,9 @@ async def update_target(oid: int, request: Request, user: User = Depends(require
         return JSONResponse({'error': 'Target must be a number.'}, status_code=400)
     if target <= 0:
         return JSONResponse({'error': 'Target must be greater than zero.'}, status_code=400)
-    ref = o.fill_price if o.fill_price is not None else o.entry
-    if ref is not None:
-        if o.side == 'LONG' and target <= ref:
-            return JSONResponse({'error': f'A LONG target must be above the entry ({ref}).'}, status_code=400)
-        if o.side == 'SHORT' and target >= ref:
-            return JSONResponse({'error': f'A SHORT target must be below the entry ({ref}).'}, status_code=400)
+    err = _check_level_side(db, user, o, 'target', target)
+    if err is not None:
+        return err
     err = _modify_live_leg(db, user, o, kind='target', price=target)   # move the real broker leg first
     if err is not None:
         return err
@@ -507,12 +550,9 @@ async def update_stop(oid: int, request: Request, user: User = Depends(require_u
         return JSONResponse({'error': 'Stop must be a number.'}, status_code=400)
     if stop <= 0:
         return JSONResponse({'error': 'Stop must be greater than zero.'}, status_code=400)
-    ref = o.fill_price if o.fill_price is not None else o.entry
-    if ref is not None:
-        if o.side == 'LONG' and stop >= ref:
-            return JSONResponse({'error': f'A LONG stop must be below the entry ({ref}).'}, status_code=400)
-        if o.side == 'SHORT' and stop <= ref:
-            return JSONResponse({'error': f'A SHORT stop must be above the entry ({ref}).'}, status_code=400)
+    err = _check_level_side(db, user, o, 'stop', stop)
+    if err is not None:
+        return err
     err = _modify_live_leg(db, user, o, kind='stop', price=stop)   # move the real broker leg first
     if err is not None:
         return err

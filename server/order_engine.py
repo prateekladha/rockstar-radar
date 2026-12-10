@@ -201,6 +201,24 @@ def _parity_ctx(db: Session, user: User, cfg: dict):
     return app_id, token, committed, blocked_manual
 
 
+def _auto_universe(rows: list, cfg: dict):
+    """The stocks ORB may AUTO-trade today: the `orb_auto_top_n` most heavily traded names in the scan
+    (ranked by median daily turnover, which is what the scanner's own selection score is built on).
+    Returns None when the limit is off (0) or the scan carries no turnover figures.
+
+    Why: over the full-year backtest the engine's results were steadier in the most liquid names - a far
+    smaller drawdown for a similar return - because their costs and slippage are lowest. The radar still
+    shows every scanned stock; this only limits what the engine enters by itself."""
+    n = int(cfg.get('orb_auto_top_n', 0) or 0)
+    ranked = sorted(((float(r.get('turnover_cr') or 0), watchpins.bare(r['symbol'])) for r in rows if r.get('symbol')),
+                    reverse=True)
+    if n <= 0 or not ranked or ranked[0][0] <= 0:
+        return None
+    # A stock the user pinned to today's watchlist is their own deliberate pick: always allowed.
+    pinned = {watchpins.bare(r['symbol']) for r in rows if r.get('symbol') and str(r.get('source') or '').upper() == 'MORNING'}
+    return {sym for _, sym in ranked[:n]} | pinned
+
+
 def _cap_qty(qty: int, entry: float, capital: float, cfg: dict) -> int:
     """Cap one position's NOTIONAL at `max_position_notional_mult` x capital. Risk-based sizing (qty =
     max_risk / per-share-risk) blows up when the stop is tight: a tiny per-share risk sizes to a huge
@@ -768,6 +786,7 @@ def _auto_trade(db: Session) -> int:
         sim_closed = bool(u.sim_enabled and st.get('session_closed'))
         rows = st.get('all') or []
         price_map = {watchpins.bare(r['symbol']): r.get('price') for r in rows if r.get('symbol')}
+        auto_ok = _auto_universe(rows, cfg)   # the most heavily traded names of today's scan
         open_auto = {watchpins.bare(o.symbol): o for o in db.query(Order)
                      .filter_by(user_id=u.id, source='auto', status='open').all()}
         pending_auto = {watchpins.bare(o.symbol) for o in db.query(Order)
@@ -876,6 +895,8 @@ def _auto_trade(db: Session) -> int:
                 continue
             if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
                 continue
+            if auto_ok is not None and sym not in auto_ok and not u.sim_enabled:
+                continue   # outside the auto-trade list: the signal still shows on the radar for a manual trade
             # ORB EXIT RULE: no profit target. The signal's target was used only to qualify the setup (the
             # scanner's reward:risk gate); the trade itself ends at its stop or at the close-everything time.
             # Net of costs this beat every fixed-target variant in BOTH halves of the 48-session backtest
