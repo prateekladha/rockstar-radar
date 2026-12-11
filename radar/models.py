@@ -113,6 +113,9 @@ class SymbolState:
     confirm_provisional: bool = False  # the confirmation is live-provisional, pending REST
     retest_provisional: bool = False   # the RETEST_READY/RISK_FAIL is live-provisional, pending REST
     retest_bar_ts: int = 0             # ts of the signal bar that produced the retest outcome
+    retest_withdrawn: bool = False     # a provisional retest was withdrawn: the breakout entry is not re-offered
+    pre_retest_score: int = 0          # the score before a retest raised it (restored on withdrawal)
+    state_changed_at: Optional[datetime] = None   # wall clock of the last state change (not the bar's time)
 
 
 # SMC (Smart Money Concepts) models

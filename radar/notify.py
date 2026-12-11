@@ -15,7 +15,7 @@ from typing import Optional
 from .risk import position_size
 
 # Signal states worth a push (skip noisy WATCH/READY/NONE).
-ALERT_STATES = {'RETEST_READY', 'CONFIRMED', 'RETRACTED'}
+ALERT_STATES = {'RETEST_READY', 'CONFIRMED', 'RETRACTED', 'RETEST_WITHDRAWN'}
 
 
 def telegram_creds() -> tuple[str, str]:
@@ -107,7 +107,8 @@ def format_ticket(sig, config: dict, simulated: bool = False) -> str:
     prov = ' ⚠️<b>PROVISIONAL</b> (live, pending confirm)' if getattr(sig, 'provisional', False) else ''
     header = {'RETEST_READY': f'🎯 <b>{bare}</b> {sig.side} — RETEST READY',
               'CONFIRMED': f'✅ <b>{bare}</b> {sig.side} — breakout confirmed',
-              'RETRACTED': f'🛑 <b>{bare}</b> — signal RETRACTED (stand down)'}.get(
+              'RETRACTED': f'🛑 <b>{bare}</b> — signal RETRACTED (stand down)',
+              'RETEST_WITHDRAWN': f'↩️ <b>{bare}</b> — retest signal WITHDRAWN (not confirmed; still watching)'}.get(
                   sig.state, f'<b>{bare}</b> {sig.side} — {sig.state}')
     lines = []
     if simulated:

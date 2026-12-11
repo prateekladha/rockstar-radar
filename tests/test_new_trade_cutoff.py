@@ -67,5 +67,20 @@ class EntriesCutOffTest(unittest.TestCase):
             self.assertFalse(_entries_cut_off({}, {}, sim=False))
 
 
+class RetestEntryWindowTest(unittest.TestCase):
+    """A RETEST_READY opens a new position only while it is fresh (the radar's 5-minute entry window)."""
+    def test_fresh_retest_is_entered_and_an_old_one_is_not(self):
+        from server.order_engine import _retest_too_old
+        self.assertFalse(_retest_too_old({'state': 'RETEST_READY', 'signal_age_sec': 40}, 300, sim=False))
+        self.assertFalse(_retest_too_old({'state': 'RETEST_READY', 'signal_age_sec': 300}, 300, sim=False))
+        self.assertTrue(_retest_too_old({'state': 'RETEST_READY', 'signal_age_sec': 2700}, 300, sim=False))
+
+    def test_unknown_age_practice_mode_and_other_states_are_not_blocked_here(self):
+        from server.order_engine import _retest_too_old
+        self.assertFalse(_retest_too_old({'state': 'RETEST_READY'}, 300, sim=False))
+        self.assertFalse(_retest_too_old({'state': 'RETEST_READY', 'signal_age_sec': 2700}, 300, sim=True))
+        self.assertFalse(_retest_too_old({'state': 'CONFIRMED', 'signal_age_sec': 2700}, 300, sim=False))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -56,7 +56,10 @@ def get_alerts(user: User = Depends(require_user), db: Session = Depends(get_db)
             'channels': c.channels or {}, 'telegram_chat_id': c.telegram_chat_id or '',
             'has_telegram_token': bool(c.telegram_token_enc),
             'quiet_from': c.quiet_from or '', 'quiet_to': c.quiet_to or '',
-            'recent': [{'symbol': d.symbol, 'side': d.side, 'state': d.state, 'ok': bool(d.ok),
+            # retired records carry a time suffix ('RETEST_READY@113512'); show the plain name
+            'recent': [{'symbol': d.symbol, 'side': d.side,
+                        'state': {'STAND_DOWN': 'WITHDRAWN'}.get((d.state or '').split('@')[0], (d.state or '').split('@')[0]),
+                        'ok': bool(d.ok),
                         'detail': d.detail or '', 'at': _ist(d.sent_at)}
                        for d in recent]}
 

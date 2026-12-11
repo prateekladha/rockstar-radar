@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 // Human labels for enums (code/CSS keep the enum key; the UI shows these).
 const LABELS = {
   RETEST_READY: 'Retest ready', CONFIRMED: 'Confirmed', BREAKOUT_PENDING: 'Breakout pending',
+  RETEST_WITHDRAWN: 'Retest withdrawn', WITHDRAWN: 'Withdrawn',
   WATCH: 'Watch', READY: 'Ready', RETEST_CANDIDATE: 'Retest candidate', RISK_FAIL: 'Risk rejected',
   FAILED: 'Failed', EXPIRED: 'Expired', RETRACTED: 'Retracted', NONE: 'No setup',
   WAIT_OR: 'Waiting for range', NO_SETUP: 'No setup', WAIT_VOLUME: 'Low volume',

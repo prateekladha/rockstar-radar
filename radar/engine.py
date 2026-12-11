@@ -120,6 +120,9 @@ class RadarEngine:
             return
         st.last_event_key = key
         st.last_signal_time = when
+        # REAL wall clock - not now_ist(), which is the accelerated clock inside a practice simulation:
+        # this is only ever compared with real-clock database times (when an alert was sent).
+        st.state_changed_at = datetime.now(IST)
         actual = now_ist() if self.mode == 'LIVE' else when
         lag_sec = max(0.0, (actual - when).total_seconds())
         sig = Signal(time=when.astimezone(IST).strftime('%Y-%m-%d %H:%M:%S'),
@@ -227,9 +230,10 @@ class RadarEngine:
                             bar_volume=(candle.volume or 0.0), today_cum=today_cum)
 
     @staticmethod
-    def _candle_vwap(st: SymbolState):
+    def _candle_vwap(st: SymbolState, upto: datetime | None = None):
         # OHLC typical-price approximation; price is approximate, not quote-level true VWAP.
-        bars = sorted(st.completed.values(), key=lambda x: x.at)
+        # `upto`: the VWAP as it stood when that bar closed (bars after it are left out).
+        bars = sorted((c for c in st.completed.values() if upto is None or c.at <= upto), key=lambda x: x.at)
         denominator = sum(c.volume for c in bars)
         return (sum(((c.high + c.low + c.close) / 3) * c.volume for c in bars)
                 / denominator) if denominator else None
@@ -440,6 +444,7 @@ class RadarEngine:
         st.confirmed_low, st.confirmed_high = candle.low, candle.high
         st.confirm_bar_ts = ts
         st.confirm_provisional = provisional
+        st.retest_withdrawn = False
         st.score = max(st.score, 65)
         st.reason = (('PROVISIONAL (live) — ' if provisional else '') +
                      f'Completed {self.bar_minutes}m close beyond OR + RVOL + VWAP; '
@@ -464,33 +469,103 @@ class RadarEngine:
         st.entry = st.stop = st.target = st.net_rr = None
         self._event(st, 'RETRACTED', candle.at + self.bar_delta, reason, level or 0)
 
+    def _withdraw_retest(self, st: SymbolState, candle: Candle, announce: bool = True):
+        """The authoritative bar shows a live-provisional retest was NOT a retest. The setup is still alive
+        (breakout confirmed, waiting for a real retest), so this is not a RETRACTED:
+          - the ticket is blanked: the provisional retest's levels are void, and the breakout's own entry
+            belonged to the breakout bar's close, long past - a row whose retest was just withdrawn offers
+            nothing until a real retest prices a new ticket;
+          - the signal clock goes back to the breakout, so nothing looks freshly signalled;
+          - the event de-dup is re-armed, so the NEXT real retest is announced (it shares the withdrawn
+            one's key and would otherwise be dropped silently);
+          - the user, who was alerted to the provisional retest, is told it was withdrawn."""
+        st.entry = st.stop = st.target = st.net_rr = None
+        st.retest_bar_ts = 0
+        st.retest_withdrawn = True
+        st.reason = 'Provisional retest not confirmed by authoritative data; still waiting for a retest'
+        st.score = min(st.score, st.pre_retest_score or 65)   # back to the breakout's score, not the retest's 80
+        when = candle.at + self.bar_delta
+        st.last_event_key = f'{when.date()}:{st.side}:CONFIRMED'
+        st.last_signal_time = st.confirmed_at
+        st.state_changed_at = datetime.now(IST)
+        if not announce:                               # nothing was announced, so nothing to take back
+            return
+        actual = now_ist() if self.mode == 'LIVE' else when
+        sig = Signal(time=when.astimezone(IST).strftime('%Y-%m-%d %H:%M:%S'),
+                     symbol=st.info.symbol, side=st.side, state='RETEST_WITHDRAWN',
+                     score=st.score, price=round(st.last_tick.price if st.last_tick else 0, 2),
+                     rvol=round(st.rvol, 2) if st.rvol is not None else None,
+                     note=st.reason, level=round((st.opening.high if st.side == 'LONG' else st.opening.low)
+                                                 if st.opening else 0, 2),
+                     entry=None, stop=None, target=None, net_rr=None,
+                     delivered_time_ist=actual.astimezone(IST).strftime('%Y-%m-%d %H:%M:%S'),
+                     detection_lag_seconds=round(max(0.0, (actual - when).total_seconds()), 1), provisional=False)
+        self.events.append(sig)
+        if self.on_signal:
+            self.on_signal(sig)
+
     def _reconcile(self, st: SymbolState, candle: Candle, ts: int, prev, wall: datetime):
         """Authoritative candle replacing a provisional bar: validate or retract."""
-        st.rvol = self._rvol(st, candle)
+        # The symbol's RVOL is that of its latest bar (a breakout bar being validated below is judged on its
+        # own figures, computed there).
+        # A late authoritative copy of an OLD bar must not overwrite it (the radar would show the 09:25
+        # bar's RVOL on a breakout that happened at 11:35).
+        if ts >= max(st.completed, default=ts):
+            st.rvol = self._rvol(st, candle)
         st.vwap = self._candle_vwap(st)
         if ts == st.confirm_bar_ts and st.confirm_provisional:
+            # Judge the breakout bar against the RVOL and VWAP of ITS OWN moment. REST can deliver this
+            # copy long after the bar closed; the day's VWAP has moved since (it rises behind a breakout
+            # that worked), and measured against today's VWAP a perfectly good breakout looked "not
+            # aligned" and was retracted.
+            shown = (st.rvol, st.vwap)
+            st.rvol, st.vwap = self._rvol(st, candle), self._candle_vwap(st, upto=candle.at)
             side, level, extension, ok, reason = self._confirm_test(st, prev, candle)
+            if ts < max(st.completed, default=ts):         # not the latest bar: the row keeps its current figures
+                st.rvol, st.vwap = shown
             if ok and side == st.confirmed_side:
                 st.confirm_provisional = False
-                st.reason = (f'Breakout validated by authoritative FYERS {self.bar_minutes}m '
-                             'candle; waiting for retest')
                 # Re-price the breakout ticket off the authoritative bar: only now (non-provisional)
                 # will trigger=CONFIRMED actually enter, so the entry/stop must reflect real data.
-                self._attach_breakout_ticket(st, st.confirmed_side, candle)
+                # Only while still waiting for the retest: REST can lag the live stream, and if the
+                # retest has already happened its ticket must not be replaced by the breakout's.
+                if st.state == 'CONFIRMED' and not st.retest_withdrawn:
+                    st.reason = (f'Breakout validated by authoritative FYERS {self.bar_minutes}m '
+                                 'candle; waiting for retest')
+                    self._attach_breakout_ticket(st, st.confirmed_side, candle)
                 return
             self._retract(st, candle,
                           'Provisional breakout not confirmed by authoritative data: ' + reason)
             return
         if ts == st.retest_bar_ts and st.retest_provisional and st.confirmed_at:
             # Re-run the retest on the authoritative bar; it may validate or overturn it.
+            was_ready = st.state == 'RETEST_READY'          # a provisional retest the user may have been sent
+            # the live bar produced a verdict (announced, rejected on reward:risk, failed or expired)
+            had_verdict = st.state in ('RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED')
             st.state = 'CONFIRMED'
             st.retest_provisional = False
-            self._evaluate_retest(st, candle, wall, provisional=False)
+            # Only a retest that was already TRADEABLE live is exempt from the lateness rule (its official
+            # copy merely validates it). Anything else that a late official copy would turn INTO a tradeable
+            # retest - a live "not a retest", a live RISK_FAIL, a live FAILED - is a first sighting.
+            self._evaluate_retest(st, candle, wall, provisional=False, first_seen=not was_ready)
+            if st.state == 'CONFIRMED' and had_verdict:
+                # The live bar produced a verdict and the authoritative bar says it was not a retest at all:
+                # the row goes back to plain "waiting for a retest" (levels, reason, clock, score and event
+                # de-dup all reset). Only an ANNOUNCED retest is announced as withdrawn. An ordinary bar that
+                # neither copy called a retest - the normal case, on every bar after a breakout - falls
+                # through and changes nothing.
+                self._withdraw_retest(st, candle, announce=was_ready)
+            elif was_ready and st.state in ('FAILED', 'EXPIRED'):
+                # Overturned outright: the provisional retest's levels must not stay on a dead row.
+                st.entry = st.stop = st.target = st.net_rr = None
             return
         if st.confirmed_at and st.state == 'RETEST_READY':
-            self._check_retest_runaway(st, candle)       # invalidate a RETEST_READY that ran past entry
-            if st.state == 'RETEST_READY':               # still ready? check the opposite failure
-                self._check_retest_reversal(st, candle)  # ...reversed back past its own stop (breakout failed)
+            # Only bars AFTER the retest can invalidate it. A late authoritative copy of an older bar
+            # (REST lagging the live stream) says nothing about what price did since.
+            if st.retest_bar_ts is not None and ts > st.retest_bar_ts:
+                self._check_retest_runaway(st, candle)       # invalidate a RETEST_READY that ran past entry
+                if st.state == 'RETEST_READY':               # still ready? check the opposite failure
+                    self._check_retest_reversal(st, candle)  # ...reversed back past its own stop (breakout failed)
         elif st.confirmed_at and st.state not in (
                 'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED'):
             self._evaluate_retest(st, candle, wall, provisional=False)
@@ -556,6 +631,10 @@ class RadarEngine:
                         (wall - st.last_tick.time).total_seconds() >
                         self.config['market_feed_stale_seconds']):
                     st.reason = 'FYERS market feed stale; defer reconciliation'
+                    # DEFER, not drop: keep the bar marked as awaiting reconciliation, or the next delivery
+                    # of this same bar is ignored as "already stored" and its provisional signal is never
+                    # validated (and REST keeps re-fetching the symbol for the rest of the day).
+                    st.provisional_ts.add(ts)
                     return
                 self._reconcile(st, candle, ts, prev, wall)
                 return
@@ -612,7 +691,9 @@ class RadarEngine:
         if beyond > runaway:
             st.reason = f'Price ran {beyond:.2f}% past the retest entry — no longer a clean entry'
             st.state = 'EXPIRED'
+            st.retest_provisional = False
             self._event(st, 'EXPIRED', candle.at + self.bar_delta, st.reason, st.entry)
+            st.entry = st.stop = st.target = st.net_rr = None   # a dead row offers no levels
 
     def _check_retest_reversal(self, st: SymbolState, candle: Candle):
         """Invalidate a RETEST_READY whose price has REVERSED back past its own stop — the breakout failed
@@ -630,11 +711,20 @@ class RadarEngine:
         if reversed_past_stop:
             st.reason = 'Breakout reversed — price closed past the stop; retest no longer valid'
             st.state = 'RETRACTED'
+            st.retest_provisional = False
             self._event(st, 'RETRACTED', candle.at + self.bar_delta, st.reason, st.stop)
+            st.entry = st.stop = st.target = st.net_rr = None   # a dead row offers no levels
 
     def _evaluate_retest(self, st: SymbolState, c: Candle, now: datetime,
-                         provisional: bool = False):
+                         provisional: bool = False, first_seen: bool = True):
+        """`first_seen=False`: the authoritative re-run of a bar that was already judged live. It only
+        validates or overturns that verdict; how long the authoritative copy took to arrive is irrelevant."""
         if st.state in ('RETEST_READY', 'FAILED', 'EXPIRED', 'RISK_FAIL'):
+            return
+        # A retest comes AFTER the breakout. REST history can lag the live stream by minutes or hours, so
+        # authoritative copies of bars from before the breakout bar closed may arrive once it is confirmed;
+        # read as a "retest" they produced a RETEST_READY stamped hours in the past (BEL, 2026-12-11).
+        if st.confirmed_at is not None and c.at < st.confirmed_at:
             return
         op = st.opening
         assert op is not None
@@ -644,6 +734,7 @@ class RadarEngine:
         age = (c.at + self.bar_delta - st.confirmed_at).total_seconds() / 60
         if age > self.config['retest_expiry_minutes']:
             st.state, st.reason = 'EXPIRED', 'No clean retest in allowed window'
+            st.entry = st.stop = st.target = st.net_rr = None
             self._event(st, 'EXPIRED', c.at + self.bar_delta, st.reason,
                         op.high if st.confirmed_side == 'LONG' else op.low,
                         provisional=provisional)
@@ -652,6 +743,7 @@ class RadarEngine:
         if st.confirmed_side == 'LONG':
             if c.close < op.high * (1 - tol):
                 st.state, st.reason = 'FAILED', 'Retest candle closed below ORH support'
+                st.entry = st.stop = st.target = st.net_rr = None
                 self._event(st, 'FAILED', c.at + self.bar_delta, st.reason, op.high,
                             provisional=provisional)
                 return
@@ -659,12 +751,26 @@ class RadarEngine:
         else:
             if c.close > op.low * (1 + tol):
                 st.state, st.reason = 'FAILED', 'Retest candle closed above ORL resistance'
+                st.entry = st.stop = st.target = st.net_rr = None
                 self._event(st, 'FAILED', c.at + self.bar_delta, st.reason, op.low,
                             provisional=provisional)
                 return
             retest_ok = c.high >= op.low * (1 - tol) and c.close <= op.low
         if not retest_ok:
             return
+        # A retest is only tradeable when it is seen as it happens. If REST delivered this bar long after
+        # it closed, and it was never judged live (`first_seen`), entering now would be at a price from the past: the
+        # setup is spent, the same as a retest that never came.
+        if self.mode == 'LIVE' and not provisional and first_seen:
+            late = (now - (c.at + self.bar_delta)).total_seconds()
+            if late > float(self.config.get('auto_trade_fresh_seconds', 300) or 300):
+                st.state = 'EXPIRED'
+                st.reason = (f"Retest at {(c.at + self.bar_delta).strftime('%H:%M')} was only seen "
+                             f'{int(late // 60)} min later — too late to enter')
+                st.entry = st.stop = st.target = st.net_rr = None
+                self._event(st, 'EXPIRED', c.at + self.bar_delta, st.reason,
+                            op.high if st.confirmed_side == 'LONG' else op.low)
+                return
         entry = c.close
         # Retest enters at the OR level; stop / nearest prior-session target / net-R:R are priced by the
         # shared helper (orb_stop_mode honoured) — the identical math the aggressive CONFIRMED entry uses.
@@ -688,6 +794,7 @@ class RadarEngine:
             st.reason = (prov_tag + f'Price retested OR, nearest prior-session target supports '
                          f'net {rr:.2f}:1 (ESTIMATE ONLY). Check MIS, spreads, resistance.')
         st.side = st.confirmed_side
+        st.pre_retest_score = st.score
         st.score = max(st.score, 80 if st.state == 'RETEST_READY' else 40)
         self._event(st, st.state, c.at + self.bar_delta, st.reason,
                     op.high if st.side == 'LONG' else op.low, provisional=provisional)
@@ -724,7 +831,7 @@ class RadarEngine:
                 return False
             if st.confirm_provisional or st.retest_provisional:
                 return True                                  # a fired provisional awaiting validation
-            if st.confirmed_at and st.state not in ('RETEST_READY', 'FAILED', 'EXPIRED', 'RISK_FAIL'):
+            if st.confirmed_at and st.state not in ('RETEST_READY', 'FAILED', 'EXPIRED', 'RISK_FAIL', 'RETRACTED'):
                 return True                                  # confirmed, tracking toward the retest
             return False
 
@@ -883,6 +990,11 @@ class RadarEngine:
                     # correct in both LIVE and accelerated SIMULATION time). Lets the alert dispatcher
                     # skip a stale CONFIRMED that has sat on the radar for hours.
                     'signal_age_sec': signal_age_sec,
+                    # a live retest was announced and then withdrawn by the official candle (alerts stand down)
+                    'retest_withdrawn': bool(st.retest_withdrawn),
+                    # wall-clock time of the row's last state change. A late official candle stamps its event
+                    # with the BAR's time (maybe hours ago); this says when the change actually happened.
+                    'state_changed_at': st.state_changed_at.isoformat() if st.state_changed_at else None,
                     # Entry status for smart display: 'fresh' (0-2m), 'aging' (2-5m), 'aged' (>5m), or None
                     'entry_status': entry_status,
                     'decision': self._decision(st),   # P3: structured "why this state / what's blocking"

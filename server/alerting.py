@@ -9,6 +9,7 @@ Every send is recorded in AlertDelivery, which doubles as the dedup key: the swe
 radar state every few seconds, and a symbol sits in RETEST_READY for many minutes.
 """
 from __future__ import annotations
+from datetime import timedelta
 from types import SimpleNamespace
 
 from sqlalchemy.exc import IntegrityError
@@ -21,6 +22,14 @@ from .crypto import decrypt
 from .models import AlertConfig, AlertDelivery, User
 
 DEFAULT_STATES = ['CONFIRMED', 'RETEST_READY']
+# What a stock's row says after a RETEST READY alert stopped being true, and what to tell the user.
+_STAND_DOWN = {
+    'CONFIRMED': 'The official candle did not confirm the retest. Still watching for a real one.',
+    'FAILED': 'The retest failed — price closed back inside the opening range. Stand down.',
+    'RETRACTED': 'The breakout did not hold. Stand down.',
+    'RISK_FAIL': 'On the official candle the reward no longer justifies the risk. Stand down.',
+    'EXPIRED': 'The entry is no longer clean (price moved away, or the window passed). Stand down.',
+}
 # A signal only alerts while it is FRESH. RETEST_READY already ages out of the radar (-> SIGNAL_AGED
 # after 5 min), but CONFIRMED can sit in `all` for hours — without this gate, the first sweep after a
 # user enables alerts mid-session (empty dedup) would blast a Telegram for every already-confirmed
@@ -119,6 +128,36 @@ def _format_smc_alert(opp: dict, simulated: bool = False) -> str:
     return msg
 
 
+def _sent_at_ist(d):
+    """When a delivery was recorded, as an aware IST time (the column is naive UTC)."""
+    from datetime import timezone
+    return d.sent_at.replace(tzinfo=timezone.utc).astimezone(now_ist().tzinfo) if d.sent_at else None
+
+
+def _changed_at(row: dict):
+    """Wall-clock time of a radar row's last state change (aware), or None if the feed does not say."""
+    from datetime import datetime
+    try:
+        v = datetime.fromisoformat(row.get('state_changed_at') or '')
+    except (TypeError, ValueError):
+        return None
+    return v if v.tzinfo else None
+
+
+def _retire(db: Session, d) -> bool:
+    """Retire a RETEST_READY delivery by renaming it (history kept, key freed). The conditional UPDATE is
+    the claim: of two sweeps racing on one record only one changes a row. The suffix is the record's own
+    id, so the new name can never collide with another."""
+    try:
+        n = (db.query(AlertDelivery).filter(AlertDelivery.id == d.id, AlertDelivery.state == 'RETEST_READY')
+             .update({'state': f'RETEST_READY@{d.id}'}, synchronize_session=False))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return False
+    return n == 1
+
+
 def dispatch(db: Session, user: User, state: dict) -> int:
     """Send alerts for any newly-reached state in this user's radar. Returns messages sent."""
     cfg = db.query(AlertConfig).filter_by(user_id=user.id).first()
@@ -155,7 +194,18 @@ def dispatch(db: Session, user: User, state: dict) -> int:
         if age is None or age > _FRESH_SEC:
             continue
         key = (row.get('symbol'), row.get('side'), st)
-        if not key[0] or key in already:
+        if not key[0]:
+            continue
+        if key in already and st == 'RETEST_READY':
+            # Already alerted today - unless THIS retest became ready after that alert went out: the
+            # earlier one was withdrawn and a real one took its place between two sweeps. Retire the old
+            # record and announce the new signal.
+            prev = (db.query(AlertDelivery)
+                    .filter_by(user_id=user.id, day=day, symbol=key[0], side=key[1], state=st).first())
+            sent_at, changed = (_sent_at_ist(prev) if prev is not None else None), _changed_at(row)
+            if sent_at and changed and changed > sent_at + timedelta(seconds=1) and _retire(db, prev):
+                already.discard(key)
+        if key in already:
             continue
         # Claim the key BEFORE sending. If the send hangs or the process dies mid-flight we would
         # far rather lose one alert than re-announce the same setup on every sweep.
@@ -172,6 +222,47 @@ def dispatch(db: Session, user: User, state: dict) -> int:
                             token=token, chat_id=chat)
         row_rec.ok = 1 if res.get('ok') else 0
         row_rec.detail = (res.get('message') or '')[:300]
+        db.commit()
+        if res.get('ok'):
+            sent += 1
+
+    # === STAND-DOWN ===
+    # A RETEST READY alert that was sent and has since stopped being true FOR THAT SAME SETUP: tell the
+    # user, and retire the delivery so a real retest later the same day is announced. "Same setup" matters:
+    # the row can also come from a different feed (own scanner / household scanner / practice) or a reset.
+    #   - the row must have CHANGED after the alert went out (wall clock, `state_changed_at`: a late
+    #     official candle stamps its event with the bar's time, which can be hours before the alert);
+    #   - same side; and back-to-CONFIRMED only counts when the engine says it withdrew a retest.
+    rows_by_symbol = {r.get('symbol'): r for r in (state.get('all') or []) if r.get('symbol')}
+    for d in db.query(AlertDelivery).filter_by(user_id=user.id, day=day, state='RETEST_READY').all():
+        row = rows_by_symbol.get(d.symbol) or {}
+        now_state = row.get('underlying_state') or row.get('state')
+        if now_state not in _STAND_DOWN or row.get('side') != d.side:
+            continue
+        if now_state == 'CONFIRMED' and not row.get('retest_withdrawn'):
+            continue
+        alerted_at, changed = _sent_at_ist(d), _changed_at(row)
+        if not (alerted_at and changed and changed > alerted_at - timedelta(seconds=2)):
+            continue                     # that row's last change predates the alert: not this setup
+        was_sent = bool(d.ok)
+        if not _retire(db, d):
+            continue                     # another sweep got there first
+        if not was_sent:
+            continue
+        note = AlertDelivery(user_id=user.id, day=day, symbol=d.symbol, side=d.side, state=f'STAND_DOWN@{d.id}')
+        db.add(note)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            continue
+        bare = (d.symbol or '').replace('NSE:', '').replace('-EQ', '')
+        banner = '🧪 <b>PRACTICE MODE</b> — ' if simulated else ''
+        res = send_telegram(f"{banner}↩️ <b>{bare}</b> {d.side} — RETEST READY withdrawn\n{_STAND_DOWN[now_state]}\n"
+                            '<i>This is about new entries only; an open position keeps its own stop.</i>',
+                            token=token, chat_id=chat)
+        note.ok = 1 if res.get('ok') else 0
+        note.detail = (res.get('message') or '')[:300]
         db.commit()
         if res.get('ok'):
             sent += 1

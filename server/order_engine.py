@@ -201,6 +201,14 @@ def _parity_ctx(db: Session, user: User, cfg: dict):
     return app_id, token, committed, blocked_manual
 
 
+def _retest_too_old(row: dict, fresh_sec: int, sim: bool) -> bool:
+    """True when a RETEST_READY signal is past its entry window and must not open a NEW position."""
+    if sim or row.get('state') != 'RETEST_READY':
+        return False
+    age = row.get('signal_age_sec')
+    return age is not None and age > fresh_sec
+
+
 def _auto_universe(rows: list, cfg: dict):
     """The stocks ORB may AUTO-trade today: the `orb_auto_top_n` most heavily traded names in the scan
     (ranked by median daily turnover, which is what the scanner's own selection score is built on).
@@ -885,6 +893,12 @@ def _auto_trade(db: Session) -> int:
             # (default 14:30). Exits above (reversal) and the stop/target/square-off passes are
             # unaffected — only fresh entries are blocked.
             if entries_off:
+                continue
+            # A signal is entered when it appears, not hours later at a price from the past: the same
+            # 5-minute window the radar shows ("entry window closed") and the same thing the backtest
+            # assumes (entry on the signal bar). Practice simulation runs on an accelerated clock and
+            # re-enters by design, so it is exempt. An unknown age (no timestamp) is not blocked.
+            if _retest_too_old(r, fresh_sec, sim=bool(u.sim_enabled)):
                 continue
             # No open position: don't double-enter. Real trading = one entry per symbol/day; the
             # simulation may re-enter each cycle (after the prior position closed) so trades keep
