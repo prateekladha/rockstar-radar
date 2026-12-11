@@ -82,5 +82,44 @@ class RetestEntryWindowTest(unittest.TestCase):
         self.assertFalse(_retest_too_old({'state': 'CONFIRMED', 'signal_age_sec': 2700}, 300, sim=False))
 
 
+class SkippedTooOldLogTest(unittest.TestCase):
+    ROW = {'symbol': 'NSE:BEL-EQ', 'side': 'LONG', 'state': 'RETEST_READY', 'signal_age_sec': 2700,
+           'entry': 419.5, 'stop': 416.4}
+
+    def setUp(self):
+        from server import order_engine
+        order_engine._SKIPPED_OLD.update(day=None, seen=set())
+
+    def test_logged_once_per_user_stock_side_and_day_with_the_facts_needed_to_judge_it(self):
+        import io
+        from contextlib import redirect_stdout
+        from server.order_engine import _log_skipped_old
+        out = io.StringIO()
+        with redirect_stdout(out):
+            from server.order_engine import _skip_already_logged
+            self.assertFalse(_skip_already_logged(1, self.ROW, '2026-12-14'))
+            self.assertTrue(_log_skipped_old(1, self.ROW, 300, 421.6, '2026-12-14'))
+            self.assertTrue(_skip_already_logged(1, self.ROW, '2026-12-14'))
+            self.assertFalse(_skip_already_logged(1, self.ROW, '2026-12-15'))
+            self.assertFalse(_log_skipped_old(1, self.ROW, 300, 422.0, '2026-12-14'))        # same signal, next pass
+            self.assertTrue(_log_skipped_old(2, self.ROW, 300, 421.6, '2026-12-14'))         # another user
+            self.assertTrue(_log_skipped_old(1, {**self.ROW, 'side': 'SHORT'}, 300, 421.6, '2026-12-14'))
+            self.assertTrue(_log_skipped_old(1, self.ROW, 300, 421.6, '2026-12-15'))         # a new day
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 4)
+        for part in ('SKIPPED signal too old', 'user=1', 'NSE:BEL-EQ LONG', 'age 2700s (window 300s)',
+                     'signal entry 419.5 stop 416.4', 'price now 421.6', '+0.50%'):
+            self.assertIn(part, lines[0])
+
+    def test_missing_price_does_not_break_the_line(self):
+        import io
+        from contextlib import redirect_stdout
+        from server.order_engine import _log_skipped_old
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertTrue(_log_skipped_old(1, self.ROW, 300, None, '2026-12-14'))
+        self.assertIn('price now None', out.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

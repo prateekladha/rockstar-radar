@@ -201,6 +201,39 @@ def _parity_ctx(db: Session, user: User, cfg: dict):
     return app_id, token, committed, blocked_manual
 
 
+_SKIPPED_OLD: dict = {'day': None, 'seen': set()}
+
+
+def _skip_already_logged(user_id: int, row: dict, day) -> bool:
+    return _SKIPPED_OLD['day'] == day and (user_id, row.get('symbol'), row.get('side')) in _SKIPPED_OLD['seen']
+
+
+def _log_skipped_old(user_id: int, row: dict, fresh_sec: int, price, day) -> bool:
+    """One log line per user, stock, side and day when a RETEST_READY is not entered because it is past its
+    entry window. The engine re-reads the same signal every few seconds, so without the once-a-day guard
+    this would print thousands of lines. Returns True when a line was written.
+
+    The line carries what is needed to judge the window later: how old the signal was when first skipped
+    (just over the window = something held the entry back; much older = the signal was first seen late), the
+    signal's own entry and stop, and the price at the moment of the skip."""
+    if _SKIPPED_OLD['day'] != day:
+        _SKIPPED_OLD['day'], _SKIPPED_OLD['seen'] = day, set()
+    key = (user_id, row.get('symbol'), row.get('side'))
+    if key in _SKIPPED_OLD['seen']:
+        return False
+    _SKIPPED_OLD['seen'].add(key)
+    age = row.get('signal_age_sec') or 0
+    entry, stop = row.get('entry'), row.get('stop')
+    move = ''
+    if price and entry:
+        pct = (float(price) - float(entry)) / float(entry) * 100 * (1 if row.get('side') == 'LONG' else -1)
+        move = f' ({pct:+.2f}% from the signal entry, in the trade direction)'
+    print(f"[order-engine] SKIPPED signal too old: user={user_id} {row.get('symbol')} {row.get('side')} "
+          f"RETEST_READY age {int(age)}s (window {int(fresh_sec)}s) | signal entry {entry} stop {stop} "
+          f"| price now {price}{move}")
+    return True
+
+
 def _retest_too_old(row: dict, fresh_sec: int, sim: bool) -> bool:
     """True when a RETEST_READY signal is past its entry window and must not open a NEW position."""
     if sim or row.get('state') != 'RETEST_READY':
@@ -899,6 +932,13 @@ def _auto_trade(db: Session) -> int:
             # assumes (entry on the signal bar). Practice simulation runs on an accelerated clock and
             # re-enters by design, so it is exempt. An unknown age (no timestamp) is not blocked.
             if _retest_too_old(r, fresh_sec, sim=bool(u.sim_enabled)):
+                # Only a signal that was otherwise still enterable AND never traded is worth a line: one we
+                # already tried, already traded today, or may not trade anyway was not "skipped for age".
+                if not (_skip_already_logged(u.id, r, today)       # cheap check first: no query once logged
+                        or sym in pending_auto or sym in blocked_manual or sym in stopped_today
+                        or (auto_ok is not None and sym not in auto_ok)
+                        or _trades_today(db, u.id, sym, today) > 0):
+                    _log_skipped_old(u.id, r, fresh_sec, price_map.get(sym), today)
                 continue
             # No open position: don't double-enter. Real trading = one entry per symbol/day; the
             # simulation may re-enter each cycle (after the prior position closed) so trades keep
