@@ -65,9 +65,12 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title='Rockstar Radar', lifespan=lifespan)
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site='lax', https_only=False)
 
-from .routers import (alerts, brokers, charts, family, insights,  # noqa: E402
+from .routers import (alerts, brokers, charts, family, health, insights,  # noqa: E402
                       simulation, stream, support, symbols, trading, watchlist)
 from .routers import swing as swing_router  # noqa: E402
+# Public, unauthenticated uptime probe (GET /api/health) — included first, before any other
+# route and long before the SPA catch-all below, so nothing can shadow it.
+app.include_router(health.router)
 app.include_router(stream.router)
 app.include_router(brokers.router)
 app.include_router(alerts.router)
