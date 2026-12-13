@@ -67,6 +67,10 @@ spec:
             - { name: RADAR_STATE_SNAPSHOT, value: "1" }
             - { name: RADAR_STATE_SNAPSHOT_SECONDS, value: {{ .Values.stateSnapshot.everySeconds | default 300 | quote }} }
             {{- end }}
+            {{- if (.Values.replayRestore).enabled }}
+            # P2 boot cutover: resume the session from the tick log + candle journal on restart.
+            - { name: RADAR_REPLAY_RESTORE, value: "1" }
+            {{- end }}
             {{- if .Values.tickRollup.enabled }}
             # Durable off-node archive: roll the daily tick log up to OCI via a bucket-scoped PAR URL
             # (plain HTTPS; no oci SDK). PAR is a bearer secret in rockstar-secrets. Default OFF.

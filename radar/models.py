@@ -109,6 +109,7 @@ class SymbolState:
     stale: bool = True
     # --- realtime provisional / reconciliation bookkeeping ---
     provisional_ts: set = field(default_factory=set)  # bar ts whose stored candle is live-provisional
+    gap_ts: set = field(default_factory=set)  # bar ts missed while the process was down (set by a resume only)
     confirm_bar_ts: int = 0            # ts of the signal bar that produced CONFIRMED
     confirm_provisional: bool = False  # the confirmation is live-provisional, pending REST
     retest_provisional: bool = False   # the RETEST_READY/RISK_FAIL is live-provisional, pending REST

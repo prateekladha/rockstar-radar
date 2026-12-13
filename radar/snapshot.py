@@ -48,20 +48,27 @@ def snapshot_dir(root, day) -> Path:
     return Path(root) / 'snapshots' / str(day)
 
 
-def write_snapshot(root, day: str, at: datetime, snap: dict) -> Path:
-    """Atomic write to <root>/snapshots/<day>/<HHMMSS>.json."""
+def write_snapshot(root, day: str, at: datetime, snap: dict, scanner_id: str = '') -> Path:
+    """Atomic write to <root>/snapshots/<day>/<HHMMSS>[_<scanner id>].json. The scanner id keeps each
+    owner's snapshots apart: every scanner process shares this folder, and without it two of them wrote
+    files a couple of seconds apart that could not be told from one another."""
     d = snapshot_dir(root, day)
     d.mkdir(parents=True, exist_ok=True)
-    p = d / (at.strftime('%H%M%S') + '.json')
+    p = d / (at.strftime('%H%M%S') + (f'_{scanner_id}' if scanner_id else '') + '.json')
     tmp = p.with_suffix('.json.tmp')
     tmp.write_text(json.dumps(snap))
     os.replace(tmp, p)
     return p
 
 
-def list_snapshots(root, day: str) -> list:
+def list_snapshots(root, day: str, scanner_id: str | None = None) -> list:
+    """The day's snapshots, oldest first. With `scanner_id`, only that scanner's (files written before ids
+    were added carry none and are returned only when no id is asked for)."""
     d = snapshot_dir(root, day)
-    return sorted(d.glob('*.json')) if d.exists() else []
+    files = sorted(d.glob('*.json')) if d.exists() else []
+    if scanner_id is None:
+        return files
+    return [p for p in files if p.stem.endswith(f'_{scanner_id}')]
 
 
 def read_snapshot(path) -> dict:

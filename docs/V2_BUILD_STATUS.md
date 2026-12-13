@@ -1,4 +1,102 @@
-# V2 Build Status — overnight 2026-12-01 → 02
+# V2 Build Status
+
+Last updated: **2026-12-13**. The newest section is first; the original overnight hand-off follows it.
+
+## Status 2026-12-13 — P2 boot cutover built (flag OFF)
+
+| Phase | State |
+|---|---|
+| **P1** capture + store | **Live.** A full tick log every session since 2026-12-02 (~470 MB/day on the scanner PVC, rolled up to object storage). |
+| **P2** replay-to-now | **Resume built and verified on real data; flag OFF** (`replayRestore.enabled`). Waiting for one clean gate run on a live session with the fixed engine. |
+| **P3** observability | Not started (deferred). The P2 gate doubles as the daily "did live follow the rule" check. |
+| **P4** separate order engine | Helm written and validated, not deployed (`orderEngine.enabled: false`). |
+| **P5** CronJobs / scan Jobs | Task runner and controller tested; `KubeJobManager.create_scan_job` unfinished; flags off. |
+
+### What changed in P2 and why
+The first real run of the state-to-state gate (2026-12-11) showed that **ticks alone cannot rebuild the
+engine**: a bar built from websocket ticks is an estimate, and the opening range rebuilt that way differed
+from the official one by up to 0.5%. The live engine takes its opening range and its confirmations from
+FYERS's official candles, so a faithful resume has to as well.
+
+`radar/resume.py` therefore re-runs the session's **three** live inputs, all of which are on disk, through
+the same code the live path uses, on a virtual clock that follows the ticks:
+
+1. every websocket tick (tick log) -> `engine.update_tick` + `LiveCandleBuilder`;
+2. the one-second bar-close timer -> `builder.flush_completed`;
+3. each official candle **at the time it arrived** (candle journal) -> the reconcile loop's own rule.
+
+To make (3) exact, the candle journal now records `ingested_at_ist` for every official candle.
+
+Nothing is announced while replaying; afterwards every signal keeps its original time, so the 5-minute
+entry window and the alert freshness rule treat an old signal as old.
+
+What a real restart adds (the process was down, so some of the session is simply unknown):
+
+- **The replay stops at this scanner's last moment alive**, not at "now". The tick log is shared by every
+  scanner process, so each scanner stamps `<tickstore>/alive/<day>_<id>` every 5 seconds and the resume
+  ignores ticks logged after its own last stamp. No stamp for the day -> no resume (old restore).
+- **The bar in progress at the crash is never closed**, and the replay's candle builder is thrown away:
+  the live feed starts a fresh one, whose first bar can only under-count volume (fails closed).
+- **The gap's bars are kept for reconciliation** on stocks that were waiting for a retest
+  (`SymbolState.gap_ts`): their official candles are judged properly when they arrive - a close back
+  inside the range during the downtime still fails the setup - and no live bar is read as a retest while
+  they are outstanding. Bars that close while the replay itself runs are gap bars too.
+- **Journal cross-check:** any stock with a signal on record today that the replay did not reconstruct is
+  parked for the day, as the old restore would have parked it.
+- **Fallbacks:** any exception wipes the half-replayed engine and runs the old restore (with its SMC
+  re-seeding). A resume that was killed part-way leaves a marker (`<tickstore>/resume/<day>_<id>.state`)
+  and is not attempted again that day.
+
+### Evidence
+- `tests/test_resume.py`: resuming at any moment and carrying on gives the same engine as never stopping
+  (random sessions, official candles arriving up to an hour late), against an independent model of the
+  live service.
+- Real data, 2026-12-11 (5.2M ticks, 934 official candles), with that day's engine code and the candles'
+  arrival times reconstructed from the journal's order: the replay's decisions (state, side, entry, stop,
+  target, opening range) were **identical to the live engine's on all 76 snapshots** of the day, for all
+  100 stocks. The only differences were momentary tick-path states (WATCH / BREAKOUT_PENDING) on a few
+  stocks. Simulated crashes at 10:39, 11:49 and 13:59 resumed to 100, 100 and 98 of 100 exact.
+- The same replay with today's (fixed) engine differs from Friday's live engine on up to 28 stocks by the
+  close: that is the late-candle bug, seen from the outside.
+- A whole-day resume takes about 75 s on a laptop including the SMC engine. Feeding the SMC engine every
+  tick took 11 minutes, so the resume passes it only the ticks that can change its state (each bar's first
+  tick and every tick that extends the bar's range); on real data that gives the identical SMC state and
+  ORB levels on all 100 stocks.
+- After real downtime the replay stops at the last logged tick, never closes the bar that was in progress,
+  hands the live feed a fresh candle builder, and marks the gap's bars for reconciliation on stocks that
+  were waiting for a retest. A resume that was killed part-way is not attempted again that day.
+
+### Also fixed along the way
+- Snapshots from two scanner processes were written into one folder with indistinguishable names; they now
+  carry the scanner id.
+- The day's stock selection is archived beside the tick store (the selection file is overwritten each
+  morning, and the gate needs the same instruments).
+- `server/fidelity_state.py` now replays through `radar/resume.py` and checks every snapshot in one pass.
+
+### Review
+Four independent review passes. Final verdicts: **flag off - safe to deploy, live behaviour unchanged**;
+**flag on - no known code defect, but not yet proven for a live session** (evidence missing, below).
+
+### Order of work from here
+1. **Deploy with the flag OFF.** From that session on, the journal carries arrival times, snapshots are
+   per scanner and the alive stamps exist. **Do not switch the flag on the same day this first ships.**
+2. **After that session's close:** `python -m server.fidelity_state <day> all <scanner id>` in the scanner
+   pod. Clean = the resume lands where live was, and live followed the rule.
+3. **A kill-and-restart rehearsal on the pod, off-market,** with the SMC engine attached: measure replay
+   time and peak memory, and compare the bars after the restart with an uninterrupted engine. The snapshot
+   gate proves the replay up to a moment; only this proves the handover on the real infrastructure.
+4. **If both are clean:** set `replayRestore.enabled: true`, roll the scanner off-market, then test one
+   mid-session restart.
+
+Known and accepted with the flag on: the first live bar after a restart is partial and can be judged as a
+provisional retest once the gap is reconciled; a stock already RETEST_READY at the crash gets no gap-bar
+checks (its ticket is old, so the 5-minute entry window blocks a new entry); the resume tests run without
+the SMC engine (the SMC short cut is verified on real data only).
+5. **P4, then P5**, one flag at a time, each rolled out and checked after a close - never before a session.
+
+---
+
+# Original hand-off — overnight 2026-12-01 → 02
 
 Handoff map. **Everything is uncommitted** (you do all git) and **OFF by default** (feature-flagged), so
 the live system is 100% unchanged until the flags are flipped. Order built: **P1 → P2 → P4 → P5**.

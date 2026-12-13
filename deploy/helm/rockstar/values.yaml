@@ -108,6 +108,13 @@ stateSnapshot:
   enabled: true
   everySeconds: 300
 
+# P2 boot cutover: on a mid-session scanner restart, RESUME the session by re-running today's tick log and
+# official candles (radar/resume.py) instead of parking every stock that had already signalled. OFF until
+# the state-to-state gate (python -m server.fidelity_state <day>) is clean on a live session. Needs
+# tickCapture on; falls back to the old restore by itself on any failure.
+replayRestore:
+  enabled: false
+
 # Durable off-node tick archive: roll the daily tick log (on the PVC) up to OCI Object Storage (gzipped,
 # ~50-90MB/day — fits OCI Always-Free) via a bucket-scoped Pre-Authenticated Request URL (plain HTTPS via
 # `requests` — no oci SDK, which conflicts with fyers-apiv3's aiohttp pin). The PAR URL is

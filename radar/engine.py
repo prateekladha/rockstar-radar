@@ -610,6 +610,12 @@ class RadarEngine:
                 st.provisional_ts.add(ts)
             else:
                 st.provisional_ts.discard(ts)
+                if st.gap_ts:
+                    # Official candles arrive oldest first. A restart-gap slot OLDER than this bar that
+                    # still has no candle is never going to get one (nothing traded): stop waiting for it.
+                    for g in [g for g in st.gap_ts if g < ts and g not in st.completed]:
+                        st.gap_ts.discard(g)
+                        st.provisional_ts.discard(g)
             if is_or:
                 st.or_bars[ts] = candle
                 opening = self._build_opening(st)
@@ -655,6 +661,17 @@ class RadarEngine:
                         (wall - st.last_tick.time).total_seconds() >
                         self.config['market_feed_stale_seconds']):
                     st.reason = 'FYERS market feed stale; refuse retest evaluation'
+                    if not provisional and ts in st.gap_ts:
+                        # A bar from the restart gap, delivered before this stock's first tick since the
+                        # restart. DEFER, not drop: keep it marked so its next delivery is evaluated -
+                        # otherwise a breakout that failed during the downtime would be forgotten.
+                        st.provisional_ts.add(ts)
+                    return
+                if provisional and st.gap_ts and any(g < ts and g in st.provisional_ts for g in st.gap_ts):
+                    # Bars from the restart gap are still waiting for their official candles. They come
+                    # first: a live bar must not be read as the retest of a breakout that may already have
+                    # failed while the process was down. This bar's own official copy re-runs the test.
+                    st.reason = 'Waiting for the restart gap to be reconciled before judging a retest'
                     return
                 self._evaluate_retest(st, candle, wall, provisional=provisional)
                 return

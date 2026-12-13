@@ -71,15 +71,19 @@ class SessionJournal:
                     ['symbol','ready_time_ist','delay_from_0920_seconds'],
                     [symbol, observed.isoformat(), delay])
 
-    def candle(self, symbol: str, bar: Candle):
+    def candle(self, symbol: str, bar: Candle, ingested_at: datetime | None = None):
         key = (symbol, bar.at)
         with self.lock:
             if key in self.bar_ids:
                 return
             self.bar_ids.add(key)
+        # `ingested_at_ist` (last column, added for the v2 resume): when the live loop took this official
+        # candle in. Readers go by column name, so the extra column is invisible to them; on a file started
+        # before this column existed the value simply lands past the header and is still found by resume.
         self._write(self._fn('fy_history_candles'),
-                    ['bar_start_ist','symbol','open','high','low','close','volume'],
-                    [bar.at.isoformat(),symbol,bar.open,bar.high,bar.low,bar.close,bar.volume])
+                    ['bar_start_ist','symbol','open','high','low','close','volume','ingested_at_ist'],
+                    [bar.at.isoformat(),symbol,bar.open,bar.high,bar.low,bar.close,bar.volume,
+                     (ingested_at or now_ist()).isoformat()])
 
 
 def cache_path(day: date, bar_minutes: int = 5):
@@ -536,6 +540,186 @@ def build_baselines(adapter: FyersAdapter, symbols: list[str], day: date,
     return stored
 
 
+def selection_archive_path(root, day, scanner_id: str = '') -> Path:
+    return Path(root) / 'selections' / f"{day}{('_' + scanner_id) if scanner_id else ''}.json"
+
+
+def _archive_selection(selection_path: Path, day: date, scanner_id: str = '') -> None:
+    """Keep a copy of the day's stock selection beside the tick store. The selection file itself is
+    overwritten every morning, and replaying a past day (the fidelity gate) needs the same instruments -
+    their prior-session levels decide every target. Only when snapshots are on; never raises."""
+    if os.environ.get('RADAR_STATE_SNAPSHOT') != '1':
+        return
+    try:
+        root = os.environ.get('RADAR_TICKSTORE_DIR') or str(
+            Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
+        dest = selection_archive_path(root, day, scanner_id)
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix('.json.tmp')
+            tmp.write_bytes(Path(selection_path).read_bytes())
+            os.replace(tmp, dest)
+    except Exception as e:
+        print(f'[snapshot] selection archive skipped (non-critical): {type(e).__name__}: {e}')
+
+
+def _restore_tick_file_from_archive(ts_dir: str, day) -> None:
+    """If today's tick log is missing locally but the off-node archive has it (the volume was lost with its
+    node), bring it back. No-op without a configured archive. Raises on failure; callers guard it.
+
+    The archive holds the day gzipped (`TickLog.roll_up`); an uncompressed object is accepted too. The file
+    is unpacked in pieces straight to disk: a full day is ~500 MB and this runs at boot in a small pod."""
+    import gzip
+    import io
+    import shutil
+    from .tickstore import make_object_store
+    if not os.environ.get('RADAR_TICKSTORE_PAR'):
+        return
+    path = Path(ts_dir) / 'ticks' / f'{day}.ndjson'
+    if path.exists() and path.stat().st_size > 0:
+        return
+    store = make_object_store(ts_dir)
+    blob, packed = store.get(f'ticks/{day}.ndjson.gz'), True
+    if not blob:
+        blob, packed = store.get(f'ticks/{day}.ndjson'), False
+    if not blob:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.ndjson.restore')
+    with tmp.open('wb') as out:
+        if packed:
+            with gzip.GzipFile(fileobj=io.BytesIO(blob)) as src:
+                shutil.copyfileobj(src, out, 1 << 20)
+        else:
+            out.write(blob)
+    os.replace(tmp, path)
+    print(f'[tickstore] boot-restore {day}: {path.stat().st_size} bytes from archive')
+
+
+def _alive_path(ts_dir: str, day, scanner_id: str = '') -> Path:
+    return Path(ts_dir) / 'alive' / f"{day}{('_' + scanner_id) if scanner_id else ''}"
+
+
+def _alive_loop(ts_dir: str, day, scanner_id: str, every: float = 5.0) -> None:
+    """Stamp "this scanner is alive" every few seconds. The tick log is shared by all scanner processes, so
+    after a restart it cannot say when THIS one stopped; this stamp can. Best-effort: never raises."""
+    path = _alive_path(ts_dir, day, scanner_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    tmp = path.with_name(path.name + '.tmp')
+    while now_ist().date() == day:
+        try:
+            tmp.write_text(now_ist().isoformat())
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        time.sleep(every)
+
+
+def _last_alive(ts_dir: str, day, scanner_id: str = '', every: float = 5.0):
+    """When this scanner was last known to be running today (its last stamp plus one interval), or None."""
+    try:
+        stamp = datetime.fromisoformat(_alive_path(ts_dir, day, scanner_id).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return stamp + timedelta(seconds=every)
+
+
+def _resume_marker(ts_dir: str, day, scanner_id: str = '') -> Path:
+    return Path(ts_dir) / 'resume' / f"{day}{('_' + scanner_id) if scanner_id else ''}.state"
+
+
+def _resume_or_fall_back(engine, smc_engine, journal, config: dict, scanner_id: str = '') -> tuple:
+    """Resume today's session from the tick log + candle journal (radar/resume.py).
+
+    Returns (0, when this scanner stopped) when the session was resumed. Otherwise the scanner is left
+    exactly where the old code would have left it - the old restore has run on a clean engine - and
+    (the number of candles IT restored, None) is returned, so the caller can do the SMC re-seeding that
+    goes with the old restore.
+
+    Four things send it to the old restore: no tick log for today (an ordinary morning start), no "alive"
+    stamp for this scanner (without it the shared tick log cannot say when THIS scanner stopped), any
+    exception, and an earlier attempt today that never finished. That last one matters because a resume
+    that is killed (out of memory) or hangs raises nothing: without the marker, every restart would walk
+    into the same wall."""
+    from .resume import _mark_gap_for_reconcile, load_event_history, park_unreflected, resume_session
+    now = now_ist()
+    tick_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(
+        Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
+    marker = _resume_marker(tick_dir, engine.session, scanner_id)
+
+    def old_restore(why: str) -> tuple:
+        print(f'[resume] {why}')
+        candles, _ = restore_today_from_local_logs(engine, journal)
+        return candles, None
+
+    try:
+        _restore_tick_file_from_archive(tick_dir, engine.session)
+    except Exception as e:
+        print(f'[tickstore] boot-restore skipped (non-critical): {type(e).__name__}: {e}')
+    tick_file = Path(tick_dir) / 'ticks' / f'{engine.session}.ndjson'
+    try:
+        has_ticks = tick_file.exists() and tick_file.stat().st_size > 0
+        earlier = marker.read_text().strip() if marker.exists() else ''
+    except OSError as e:
+        return old_restore(f'cannot read the tick store ({e}); plain restart restore.')
+    if not has_ticks:
+        return old_restore('no tick log for today yet: a normal start (nothing to resume).')
+    if earlier and not earlier.startswith('done'):
+        return old_restore(f'an earlier resume today did not finish ({earlier[:60]}); plain restart restore.')
+    alive = _last_alive(tick_dir, engine.session, scanner_id)
+    if alive is None:
+        return old_restore('no alive stamp for this scanner today; plain restart restore.')
+
+    started = time.monotonic()
+    baselines, health = dict(engine.baselines), engine.feed_health
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f'started {now.isoformat()}')
+        write_health(scanner_id, ok=True, warmup={'phase': 'resuming'})
+        history, started_today = load_event_history(engine, journal, now)
+        # The replay gets a candle builder of its own: after real downtime its bar in progress has a hole
+        # and its volume total is stale, so the live feed must not inherit it.
+        # Ticks logged after this scanner stopped belong to another scanner process sharing the log.
+        stats = resume_session(engine, smc_engine, journal, tick_dir, now,
+                               LiveCandleBuilder(bar_minutes=engine.bar_minutes), config, after_crash=True,
+                               ticks_until=min(now, alive))
+        crash = datetime.fromisoformat(stats['last_tick']) if stats.get('last_tick') else None
+        with engine.lock:
+            engine.events = history[-150:]       # the signals as they were really announced
+        parked = park_unreflected(engine, started_today)
+        if parked:
+            print(f'[resume] {len(parked)} stock(s) had a signal on record that the replay did not '
+                  f'reconstruct - parked for the day: {", ".join(parked[:12])}')
+        if crash is not None:
+            # The replay itself took time: bars that closed while it ran (and the one open right now) are
+            # gap bars too. Re-mark on the real clock.
+            stats['gap_slots'] = stats.get('gap_slots', 0) + _mark_gap_for_reconcile(
+                engine, crash, now_ist(), include_open=True)
+        took = time.monotonic() - started
+        ready = sum(1 for st in engine.states.values() if st.opening)
+        marker.write_text(f'done {now.isoformat()} in {took:.0f}s')
+        print(f"[resume] session resumed to its last tick ({str(stats.get('last_tick'))[11:19]}) in {took:.0f}s: "
+              f"{stats['ticks']} ticks, {stats['official_ingested']} official candles ingested "
+              f"(+{stats['official_stored']} stored), {stats['provisional_bars']} live bars, "
+              f"{stats.get('gap_slots', 0)} gap bars left for reconciliation, "
+              f"opening range ready for {ready}/{len(engine.states)}.")
+        return 0, crash
+    except Exception as e:
+        try:
+            marker.write_text(f'failed {now.isoformat()} {type(e).__name__}')
+        except OSError:
+            pass
+        with engine.lock:
+            engine.reset()
+            engine.baselines = baselines
+            engine.feed_health = health
+        journal.bar_ids.clear(); journal.anchor_ids.clear()
+        return old_restore(f'FAILED ({type(e).__name__}: {e}); falling back to the plain restart restore.')
+
+
 def start_live(config: dict, selection_path: Path, port: int):
     # Selection already succeeded (it made FYERS calls), so the token is valid as the feed launches.
     # The web process reads this to show a real "live" vs a Reconnect CTA.
@@ -550,6 +734,7 @@ def start_live(config: dict, selection_path: Path, port: int):
         h = holiday(today)
         raise ValueError(f'Market closed today ({h or "weekend"} in IST). Live scanning disabled.')
     journal = SessionJournal(today)
+    _archive_selection(selection_path, today, _scanner_id)
     def on_signal(sig):
         journal.event(sig)                 # always persist to CSV
         try:
@@ -567,7 +752,16 @@ def start_live(config: dict, selection_path: Path, port: int):
             return [], []
         return list(s.order_blocks or []), list(s.fair_value_gaps or [])
     engine.smc_provider = _smc_levels
-    restored_candles, restored_events = restore_today_from_local_logs(engine, journal)
+    # v2 P2 boot cutover (RADAR_REPLAY_RESTORE=1, OFF by default): instead of parking every stock that
+    # already signalled, RESUME the session by re-running its ticks and official candles (radar/resume.py)
+    # once warm-up is done, further down. Past the discovery cutoff the dashboard is review-only and the
+    # old restore is what fills it, so that case is unchanged.
+    _past_cutoff = now_ist() >= market_dt(today, config['new_signals_stop']) + timedelta(
+        minutes=config['retest_expiry_minutes'])
+    _resume = os.environ.get('RADAR_REPLAY_RESTORE') == '1' and not _past_cutoff
+    restored_candles = restored_events = 0
+    if not _resume:
+        restored_candles, restored_events = restore_today_from_local_logs(engine, journal)
     if restored_candles or restored_events:
         print(f'Restored {restored_candles} prior completed candles and '
               f'{restored_events} historical events from local files. '
@@ -660,30 +854,35 @@ def start_live(config: dict, selection_path: Path, port: int):
         bar_minutes=engine.bar_minutes,
         on_bar=on_bar_completed)
 
+    _resume_crash = None
+    if _resume:
+        _fell_back, _resume_crash = _resume_or_fall_back(engine, smc_engine, journal, config, _scanner_id)
+        if _fell_back:
+            # The old restore ran after all, so do what goes with it (it was skipped above): fold today's
+            # restored bars into the SMC engine, then re-check that every stock has enough history.
+            try:
+                seed_smc_with_restored_today(engine, smc_engine)
+                topup_smc_seed(engine, smc_engine, today, config)
+            except Exception as e:
+                print(f'SMC restart-seed after fallback failed (non-critical): {type(e).__name__}: {e}')
+
     # v2 P1 (Scanner Architecture v2): optionally capture every raw tick to the append-only store.
     # NON-BLOCKING and best-effort — it can never stall or alter the live engine path. OFF by default
     # (RADAR_TICK_CAPTURE=1 to enable) until verified against a live session.
     _tick_log = None
     if os.environ.get('RADAR_TICK_CAPTURE') == '1':
         try:
-            from .tickstore import TickLog, make_object_store
+            from .tickstore import TickLog
             _ts_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(
                 Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
             # Boot-restore (only when a durable archive is configured): the PVC normally persists the log
             # across restarts, but a node/AZ loss can take the RWO volume with it. If the local file is
             # gone but the archive has today's, recover it BEFORE the writer opens it so capture resumes
             # by appending. No-op when RADAR_TICKSTORE_PAR is unset (local/dev).
-            if os.environ.get('RADAR_TICKSTORE_PAR'):
-                try:
-                    _p = Path(_ts_dir) / 'ticks' / f'{today}.ndjson'
-                    if not _p.exists() or _p.stat().st_size == 0:
-                        _blob = make_object_store(_ts_dir).get(f'ticks/{today}.ndjson')
-                        if _blob:
-                            _p.parent.mkdir(parents=True, exist_ok=True)
-                            _p.write_bytes(_blob)
-                            print(f'[tickstore] boot-restore {today}: {len(_blob)} bytes from archive')
-                except Exception as e:
-                    print(f'[tickstore] boot-restore skipped (non-critical): {type(e).__name__}: {e}')
+            try:
+                _restore_tick_file_from_archive(_ts_dir, today)
+            except Exception as e:
+                print(f'[tickstore] boot-restore skipped (non-critical): {type(e).__name__}: {e}')
             _tick_log = TickLog(_ts_dir)
             print(f'[tickstore] tick capture ON -> {_ts_dir}')
         except Exception as e:
@@ -741,8 +940,17 @@ def start_live(config: dict, selection_path: Path, port: int):
             time.sleep(1)
 
     write_health(_scanner_id, ok=True, warmup={'done': good, 'total': len(info), 'phase': 'connecting'})
+    if _resume and _resume_crash is not None:
+        try:      # the time between the resume and the feed starting is part of the gap as well
+            from .resume import _mark_gap_for_reconcile
+            _mark_gap_for_reconcile(engine, _resume_crash, now_ist(), include_open=True)
+        except Exception as e:
+            print(f'[resume] final gap marking skipped: {type(e).__name__}: {e}')
     threading.Thread(target=run_socket, daemon=True, name='fyers-data-socket').start()
     threading.Thread(target=flush_loop, daemon=True, name='live-candle-flush').start()
+    if _tick_log is not None:
+        threading.Thread(target=_alive_loop, args=(_ts_dir, today, _scanner_id), daemon=True,
+                         name='scanner-alive-stamp').start()
     threading.Thread(target=reconcile_history, args=(adapter, engine, journal, _scanner_id),
                      daemon=True, name='history-candle-reconciliation').start()
     # Start the OCI archive daemon only when BOTH the switch is on AND a PAR is actually configured, so
@@ -786,7 +994,7 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
         if _snap_on and (_snap_last is None or (now - _snap_last).total_seconds() >= _snap_every):
             try:
                 from .snapshot import snapshot_engine, write_snapshot
-                write_snapshot(_snap_dir, journal.day, now, snapshot_engine(engine, now))
+                write_snapshot(_snap_dir, journal.day, now, snapshot_engine(engine, now), scanner_id)
                 _snap_last = now
             except Exception as e:
                 print(f'[snapshot] failed (non-critical): {type(e).__name__}: {e}')
@@ -859,7 +1067,7 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
                     with engine.lock:
                         st = engine.states[symbol]
                         st.completed.setdefault(bar_ts, bar)
-                    journal.candle(symbol, bar)
+                    journal.candle(symbol, bar, now)
                     continue
                 # Authoritative ingest: confirms live candidates and reconciles (validates
                 # or retracts) any provisional signal built from this bar.
@@ -868,7 +1076,7 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
                 # anchor the moment `opening` is actually set rather than on the first bar.
                 if (or_start <= bar.at < or_end) and engine.states[symbol].opening:
                     journal.anchor(symbol, now)
-                journal.candle(symbol, bar)
+                journal.candle(symbol, bar, now)
             checked[symbol] = target_epoch
             failures_in_a_row = 0
             if symbol in missing_anchors and not engine.states[symbol].opening:
