@@ -1,4 +1,7 @@
 {{- if .Values.cronJobs.enabled }}
+{{- if not .Values.cronJobs.acknowledgeScannersWillNotStart }}
+{{- fail "cronJobs.enabled is not safe: it turns off the scanner's in-process scheduler, and nothing else starts or supervises the scanners (see values.yaml). P5 is parked - leave cronJobs.enabled: false." }}
+{{- end }}
 # P5 (Scanner Architecture v2) — the in-process scheduler's STATELESS periodic tasks as Kubernetes
 # CronJobs (IST-scheduled; the task itself guards NSE holidays via radar.utils.is_market_day). Each runs
 # `python -m server.tasks <name>` — the exact same functions server/scheduler.py calls. When enabled, the

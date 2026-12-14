@@ -1196,7 +1196,8 @@ class SMCEngine:
             weak_low=state.swing_low.level if state.swing_low and not state.swing_low.is_strong else None,
             bullish_order_blocks=[ob for ob in state.order_blocks if ob.bias == 'BULLISH'][-3:],
             bearish_order_blocks=[ob for ob in state.order_blocks if ob.bias == 'BEARISH'][-3:],
-            recent_structure=state.structures[-1] if state.structures else None,
+            # the LATEST break by candle time (the list holds swing and internal breaks in the order found)
+            recent_structure=max(state.structures, key=lambda x: x.time) if state.structures else None,
             time=now_ist(),
             note=self._generate_note(state, current_zone)
         )

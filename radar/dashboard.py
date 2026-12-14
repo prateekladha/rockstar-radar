@@ -81,6 +81,14 @@ def serve(engine: RadarEngine, port: int = 8765, mode: str = 'LIVE', smc_engine:
                             'bullish_order_blocks': len(opp.bullish_order_blocks),
                             'bearish_order_blocks': len(opp.bearish_order_blocks),
                             'recent_structure': opp.recent_structure.structure_type if opp.recent_structure else None,
+                            # The last structure break in full (BOS/CHoCH, direction, the candle it happened
+                            # on). SMC auto-trading only acts after a break in the trade's direction.
+                            'structure_break': ({'type': opp.recent_structure.structure_type,
+                                                 'bias': opp.recent_structure.bias,
+                                                 'level': opp.recent_structure.level,
+                                                 'time': opp.recent_structure.time.isoformat(),
+                                                 'internal': bool(opp.recent_structure.internal)}
+                                                if opp.recent_structure else None),
                             'trade': opp.trade,  # derived auto-trade plan (side/entry/stop/target/rr) or None
                             'confluence': opp.confluence,  # decision-support stack for the trader
                         }

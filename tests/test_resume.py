@@ -194,6 +194,23 @@ class ResumeMatchesLiveTest(unittest.TestCase):
         self.assertTrue(seen & {'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED'}, seen)
 
 
+class CarryOnTest(unittest.TestCase):
+    def test_carrying_on_with_start_after_equals_one_uninterrupted_replay(self):
+        # resume to a moment, then let the same function carry on from there: same as one run to the end
+        for seed in range(6):
+            ticks, officials = make_session(seed)
+            mid, end = OPEN + timedelta(minutes=37, seconds=11), OPEN + timedelta(minutes=74)
+            with tempfile.TemporaryDirectory() as root:
+                j = write_inputs(root, [t for t in ticks if t.time <= end], [o for o in officials if o[0] <= end])
+                one, b1 = new_engine(), LiveCandleBuilder(5)
+                resume_session(one, None, j, root, end, b1, CFG)
+                two, b2 = new_engine(), LiveCandleBuilder(5)
+                resume_session(two, None, j, root, mid, b2, CFG)
+                resume_session(two, None, j, root, end, b2, CFG, start_after=mid,
+                               officials=[o for o in officials if o[0] <= end])
+                self.assertEqual(fingerprint(two, b2), fingerprint(one, b1), f'seed {seed}')
+
+
 class ResumeDetailsTest(unittest.TestCase):
     def test_signals_keep_their_own_time_and_are_not_announced(self):
         ticks, officials = make_session(3)
@@ -307,8 +324,9 @@ class AfterCrashTest(unittest.TestCase):
                                  (r.state, r.side, r.confirmed_side, r.entry, r.stop, r.target, r.confirmed_at),
                                  f'seed {seed} {s}')
 
-    def test_gap_bars_of_a_stock_waiting_for_its_retest_are_left_for_reconciliation(self):
-        seen = 0
+    def test_gap_bars_are_left_for_reconciliation_for_every_stock_whose_setup_is_still_open(self):
+        from radar.resume import _SETUP_OVER
+        open_seen = over_seen = 0
         for seed in range(30):
             for crash_minutes in (18, 28, 43, 58):
                 ticks, officials, crash, now, ref, ref_b, eng, stats = self._crash(seed, crash_minutes, 12)
@@ -316,15 +334,18 @@ class AfterCrashTest(unittest.TestCase):
                 gap = {first, first + 300, first + 600}             # the bar in progress and the two after it
                 self.assertLessEqual(datetime.fromtimestamp(first + 600, IST) + timedelta(minutes=5), now)
                 for s, st in eng.states.items():
-                    where = f'seed {seed}, crash {crash.time()}, {s}'
-                    if st.state == 'CONFIRMED':
-                        seen += 1
+                    where = f'seed {seed}, crash {crash.time()}, {s} ({st.state})'
+                    if st.opening is not None and st.state not in _SETUP_OVER:
+                        open_seen += 1                               # not broken out yet, or waiting for a retest
                         self.assertTrue(gap <= st.provisional_ts, where)
                         self.assertFalse(gap & set(st.completed), where)
                         self.assertNotIn(first + 900, st.provisional_ts, where)   # a bar still open at `now`
+                        self.assertTrue(eng.gap_pending(s) and eng.pending_reconcile(s), where)   # so it IS fetched
                     else:
+                        over_seen += 1
                         self.assertFalse(gap & st.provisional_ts, where)
-        self.assertGreater(seen, 0)                                  # the case really occurs
+                        self.assertFalse(eng.gap_pending(s), where)
+        self.assertGreater(open_seen, 0); self.assertGreater(over_seen, 0)       # both cases really occur
 
     def test_a_fresh_builder_after_the_gap_never_overcounts_volume(self):
         # The live feed starts a NEW candle builder after a resume. Its first bar can only under-count.
@@ -461,12 +482,53 @@ class GapMarkingTest(unittest.TestCase):
         e.ingest_closed_bar(g.S, failed, observed_at=feed_up + timedelta(seconds=31))
         self.assertEqual(st.state, 'FAILED')
 
-    def test_only_stocks_waiting_for_a_retest_are_marked(self):
+    def test_a_breakout_that_happened_during_the_downtime_is_caught_up_and_its_retest_is_tradeable(self):
+        # The stock had NOT broken out when the scanner died at 09:26. It broke out on the 09:25 bar, during
+        # the downtime. Back at 09:37: the official candles of the gap confirm the breakout (no trade on a
+        # breakout), and the live retest that follows is a normal, tradeable signal.
+        from radar.resume import _mark_gap_for_reconcile
+        g = GapBarsAfterRestartTest()
+        e = new_engine()
+        for hhmm, vals in (('09:15', (100, 101, 99.5, 100.5, 20000)), ('09:20', (100.5, 100.9, 100.1, 100.7, 12000))):
+            b = g.bar(hhmm, *vals); obs = b.at + timedelta(minutes=5, seconds=5)
+            g.tick(e, obs - timedelta(seconds=3), b.close)
+            e.ingest_closed_bar(g.S, b, observed_at=obs)
+        st = e.states[g.S]
+        self.assertNotEqual(st.state, 'CONFIRMED')
+        back = market_dt(DAY, '09:37')
+        self.assertEqual(_mark_gap_for_reconcile(e, market_dt(DAY, '09:26'), back, include_open=True), 3)   # 09:25, 09:30, 09:35
+        self.assertTrue(e.pending_reconcile(g.S))
+        breakout = g.bar('09:25', 100.8, 101.4, 100.7, 101.3, 30000)
+        # delivered before the stock's first tick since the restart: deferred, not lost
+        e.ingest_closed_bar(g.S, breakout, observed_at=back + timedelta(seconds=2))
+        self.assertNotEqual(st.state, 'CONFIRMED'); self.assertTrue(e.gap_pending(g.S))
+        g.tick(e, back + timedelta(seconds=20), 101.5)
+        e.ingest_closed_bar(g.S, breakout, observed_at=back + timedelta(seconds=22))
+        self.assertEqual(st.state, 'CONFIRMED')                                   # caught up
+        self.assertEqual(st.confirmed_at, market_dt(DAY, '09:30'))                # stamped with its own time
+        # the next gap bar stays well above the range: neither a retest nor a failure
+        e.ingest_closed_bar(g.S, g.bar('09:30', 101.5, 101.9, 101.5, 101.8), observed_at=back + timedelta(seconds=22))
+        self.assertEqual(st.state, 'CONFIRMED')
+        # the live feed then brings the retest
+        retest = g.bar('09:35', 101.8, 101.85, 101.0, 101.2)
+        obs = market_dt(DAY, '09:40') + timedelta(seconds=2)
+        g.tick(e, obs - timedelta(seconds=1), 101.2)
+        e.ingest_live_bar(g.S, retest, observed_at=obs)
+        self.assertEqual(st.state, 'RETEST_READY')
+        self.assertTrue(st.entry and st.stop)
+        self.assertTrue(e.gap_pending(g.S))                                       # until its official copy is in
+        g.tick(e, obs + timedelta(seconds=8), 101.2)
+        e.ingest_closed_bar(g.S, retest, observed_at=obs + timedelta(seconds=9))
+        self.assertEqual(st.state, 'RETEST_READY')                                # validated
+        self.assertFalse(e.gap_pending(g.S))
+
+    def test_stocks_whose_setup_is_over_are_not_marked(self):
         from radar.resume import _mark_gap_for_reconcile
         e, st = self._confirmed()
-        _mark_gap_for_reconcile(e, market_dt(DAY, '09:41'), market_dt(DAY, '09:51'), include_open=True)
-        for s in SYMS[1:]:
-            self.assertFalse(e.states[s].gap_ts)
+        st.state = 'FAILED'
+        e.states[SYMS[1]].opening = None                                              # no opening range yet
+        self.assertEqual(_mark_gap_for_reconcile(e, market_dt(DAY, '09:41'), market_dt(DAY, '09:51'), include_open=True), 0)
+        self.assertFalse(e.pending_reconcile(SYMS[0]))
 
     def test_park_unreflected(self):
         from radar.resume import park_unreflected

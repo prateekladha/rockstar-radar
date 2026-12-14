@@ -569,7 +569,7 @@ def api_smc_radar(user: User = Depends(require_user), db: Session = Depends(get_
     closed = _smc_market_closed()
     # Mode-aware: local scanner subprocess (single container / scanner pod) OR a proxy to the scanner
     # pod (web pod). Returns 'offline': True when no live scanner, else the SMC state + opportunities.
-    state = scanners.smc_state(db, user)
+    state = scanners.smc_state_for_ui(db, user)
     if not state or state.get('offline'):
         return closed or {'offline': True, 'reason': 'Scanner not running', 'opportunities': []}
 

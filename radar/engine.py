@@ -537,6 +537,29 @@ class RadarEngine:
             self._retract(st, candle,
                           'Provisional breakout not confirmed by authoritative data: ' + reason)
             return
+        if ts in st.gap_ts and not st.confirmed_at:
+            # A bar from the restart gap, for a stock that has not broken out: its first delivery came
+            # before the stock had ticked again and was deferred. Give it the breakout test the normal
+            # path would have given it, on the figures of its own moment.
+            st.gap_ts.discard(ts)
+            if not (market_dt(self.session, self.config['watch_start']) <= candle.at <
+                    market_dt(self.session, self.config['new_signals_stop'])):
+                return                                   # outside the signal window, as on the normal path
+            if prev is None or st.state in ('RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED',
+                                            'SESSION_CONSUMED'):
+                return
+            shown = (st.rvol, st.vwap)
+            st.rvol, st.vwap = self._rvol(st, candle), self._candle_vwap(st, upto=candle.at)
+            side, level, extension, ok, reason = self._confirm_test(st, prev, candle)
+            if ts < max(st.completed, default=ts):
+                st.rvol, st.vwap = shown
+            if side is not None:
+                st.side = side
+                st.distance_pct = -round(extension, 3)
+                st.reason = reason
+                if ok:
+                    self._apply_confirmation(st, side, level, candle, ts, False)
+            return
         if ts == st.retest_bar_ts and st.retest_provisional and st.confirmed_at:
             # Re-run the retest on the authoritative bar; it may validate or overturn it.
             was_ready = st.state == 'RETEST_READY'          # a provisional retest the user may have been sent
@@ -683,6 +706,10 @@ class RadarEngine:
                     (wall - st.last_tick.time).total_seconds() >
                     self.config['market_feed_stale_seconds']):
                 st.reason = 'FYERS market feed stale; refuse new confirmation'
+                if not provisional and ts in st.gap_ts:
+                    # A bar from the restart gap, delivered before this stock's first tick since the
+                    # restart: keep it marked so its next delivery is judged (defer, not drop).
+                    st.provisional_ts.add(ts)
                 return
             side, level, extension, ok, reason = self._confirm_test(st, prev, candle)
             if side is None:
@@ -805,7 +832,7 @@ class RadarEngine:
         if rr is None or rr < self.config['min_net_reward_risk']:
             st.state = 'RISK_FAIL'
             st.reason = (prov_tag + ('No known prior-session target above/below entry'
-                         if rr is None else f'Nearest-target net R:R {rr:.2f} < 2.0'))
+                         if rr is None else f"Nearest-target net R:R {rr:.2f} < {self.config['min_net_reward_risk']:g}"))
         else:
             st.state = 'RETEST_READY'
             st.reason = (prov_tag + f'Price retested OR, nearest prior-session target supports '
@@ -831,6 +858,20 @@ class RadarEngine:
             return ((abs(p - st.opening.high) / st.opening.high <= buf) or
                     (abs(p - st.opening.low) / st.opening.low <= buf))
 
+    def gap_pending(self, symbol: str, upto: int = None) -> bool:
+        """True while this stock still has bars from a restart gap waiting for their official candles
+        (`upto`: only bars that started at or before this epoch, i.e. bars that have closed)."""
+        with self.lock:
+            st = self.states.get(symbol)
+            return bool(st and st.gap_ts and any(g in st.provisional_ts and (upto is None or g <= upto)
+                                                 for g in st.gap_ts))
+
+    def signal_pending(self, symbol: str) -> bool:
+        """True while a fired provisional signal on this stock awaits its official candle."""
+        with self.lock:
+            st = self.states.get(symbol)
+            return bool(st and (st.confirm_provisional or st.retest_provisional))
+
     def pending_reconcile(self, symbol: str) -> bool:
         """Symbols REST reconciliation must re-fetch this cycle: those with a FIRED-but-unvalidated
         provisional breakout/retest signal, or a confirmed setup still tracking toward its retest.
@@ -848,6 +889,8 @@ class RadarEngine:
                 return False
             if st.confirm_provisional or st.retest_provisional:
                 return True                                  # a fired provisional awaiting validation
+            if st.gap_ts and any(g in st.provisional_ts for g in st.gap_ts):
+                return True                                  # bars missed while the scanner was down
             if st.confirmed_at and st.state not in ('RETEST_READY', 'FAILED', 'EXPIRED', 'RISK_FAIL', 'RETRACTED'):
                 return True                                  # confirmed, tracking toward the retest
             return False

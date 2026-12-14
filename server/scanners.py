@@ -564,6 +564,45 @@ def _enrich_with_position_context(db: Session, user: User, state: dict) -> dict:
     return state
 
 
+def auto_verdicts(db: Session, user: User, strategy: str) -> dict:
+    """Today's "why was / wasn't this auto-traded" notes for a user: {bare symbol: {side, code, reason}}.
+    Written by the order engine (server/order_engine.py); read here for the radar. Never raises."""
+    try:
+        from .models import AutoVerdict
+        day = now_ist().date().isoformat()
+        return {v.symbol: {'side': v.side, 'code': v.code, 'reason': v.reason}
+                for v in db.query(AutoVerdict).filter_by(user_id=user.id, day=day, strategy=strategy).all()}
+    except Exception:
+        return {}
+
+
+def _with_auto_verdicts(db: Session, user: User, state: dict) -> dict:
+    """Attach the order engine's verdict to each radar row that carries a signal of the same side."""
+    rows = state.get('all') or []
+    if not any(r.get('state') in ('RETEST_READY', 'CONFIRMED') for r in rows):
+        return state
+    notes = auto_verdicts(db, user, 'orb')
+    for r in rows:
+        v = notes.get(watchpins.bare(r.get('symbol') or ''))
+        if v and r.get('state') in ('RETEST_READY', 'CONFIRMED') and (not v.get('side') or v['side'] == r.get('side')):
+            r['auto_verdict'] = v
+    return state
+
+
+def smc_state_for_ui(db: Session, user: User) -> dict:
+    """`smc_state` plus, on each opportunity, the order engine's verdict on auto-trading it."""
+    state = smc_state(db, user)
+    opps = (state or {}).get('opportunities') or []
+    if opps:
+        notes = auto_verdicts(db, user, 'smc')
+        for o in opps:
+            v = notes.get(watchpins.bare(o.get('symbol') or ''))
+            side = (o.get('trade') or {}).get('side')
+            if v and (not v.get('side') or not side or v['side'] == side):   # a note about the other side is another setup
+                o['auto_verdict'] = v
+    return state
+
+
 def _feed_for(db, conn, user, source, idx) -> tuple[str, dict]:
     """Try one broker's feed. Returns (status, state) where status is:
        'live'/'starting' → usable (return as-is); 'need_login' → prompt reconnect; 'down' → feed
@@ -646,7 +685,7 @@ def _feed_for(db, conn, user, source, idx) -> tuple[str, dict]:
                'universe': label, 'broker': conn.broker})
 
     # Enrich with position-aware context for smart signal aging
-    st = _enrich_with_position_context(db, user, st)
+    st = _with_auto_verdicts(db, user, _enrich_with_position_context(db, user, st))
 
     return 'live', st
 
@@ -916,7 +955,7 @@ def _radar_state_local(db: Session, user: User) -> dict:
         st.update({'source': 'sim', 'sim': True, 'universe': 'Simulation', 'broker': 'sim',
                    'sim_start': user.sim_start or '09:15', 'sim_end': user.sim_end or '15:30'})
         # Enrich with position-aware context for smart signal aging
-        st = _enrich_with_position_context(db, user, st)
+        st = _with_auto_verdicts(db, user, _enrich_with_position_context(db, user, st))
         return st
     # Non-trading day (NSE holiday / weekend, unless a special Muhurat session): show a clean
     # "market closed" state and do NOT start a scanner — the broker has no data, so running one just

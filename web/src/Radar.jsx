@@ -217,6 +217,10 @@ const Ticket = ({ r, onChart, onReplay, onTrade }) => (
       <div className="c"><div className="k">Target</div><div className="v up">{fmt(r.target)}</div></div></div>
     <div className="meta"><span>{label(r.side)}</span><span>R:R <b>{r.net_rr != null ? r.net_rr.toFixed(2) : '—'}</b></span>
       <span>Qty <b>{r.qty ?? '—'}</b></span><span>Risk <b>{r.risk_amount != null ? '₹' + Math.round(r.risk_amount) : '—'}</b></span></div>
+    {r.auto_verdict && (
+      <div className="autonote" title="What the auto-trader did with this signal, and why">
+        <b>Auto-trade:</b> {r.auto_verdict.reason}
+      </div>)}
     <div className="row" style={{ marginTop: 12, gap: 8 }}>
       <button className="btn primary" style={{ flex: 1, justifyContent: 'center' }} onClick={onTrade}>Trade</button>
       <button className="btn" style={{ flex: 1, justifyContent: 'center' }} onClick={onReplay}>Replay</button>

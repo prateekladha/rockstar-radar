@@ -91,7 +91,7 @@ def diff_snapshot(replayed_states: dict, snap_states: dict) -> dict:
             continue
         fd = {f: [r.get(f), l.get(f)] for f in DIFF_FIELDS if r.get(f) != l.get(f)}
         if fd:
-            diffs.append({'symbol': s, 'fields': fd})
+            diffs.append({'symbol': s, 'fields': fd, 'state': l.get('state')})   # state: the live one, for context
         else:
             exact += 1
     total = len(syms)

@@ -368,6 +368,23 @@ class EngineLease(Base):
     expires_at = Column(DateTime)
 
 
+class AutoVerdict(Base):
+    """Why the order engine did or did not auto-trade a signal (P3 observability). One row per user, day,
+    strategy and stock, rewritten when the answer changes - so "why was there no trade on X?" can be read
+    off the radar instead of out of the logs."""
+    __tablename__ = 'auto_verdicts'
+    id = Column(Integer, Identity(), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), index=True, nullable=False)
+    day = Column(String(10), index=True)            # YYYY-MM-DD (IST trading day)
+    strategy = Column(String(8))                    # orb | smc
+    symbol = Column(String(40))                     # bare symbol, e.g. JIOFIN
+    side = Column(String(8))
+    code = Column(String(24))                       # short machine-readable reason
+    reason = Column(Text)                           # the sentence shown to the user
+    updated_at = Column(DateTime, default=_now, onupdate=_now)
+    __table_args__ = (UniqueConstraint('user_id', 'day', 'strategy', 'symbol', name='uq_auto_verdict'),)
+
+
 class SwingBars(Base):
     """Daily bars for one symbol, kept for the swing (multi-day) momentum list. `bars` is a JSON list of
     [day, open, high, low, close, volume] rows, oldest first (about a year)."""

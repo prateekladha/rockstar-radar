@@ -1,6 +1,61 @@
 # V2 Build Status
 
-Last updated: **2026-12-13**. The newest section is first; the original overnight hand-off follows it.
+Last updated: **2026-12-14**. The newest section is first; the original overnight hand-off follows it.
+
+## Status 2026-12-14 — where every phase stands
+
+| Phase | State | What is left |
+|---|---|---|
+| **P1** capture + store | **Live** since 2026-12-02 | nothing |
+| **P2** resume after a restart | **Built, proven on a live session, flag OFF** (`replayRestore.enabled`) | switch the flag on; watch the first real mid-session restart |
+| **P3** observability | **First piece built:** the order engine records why each signal was or was not auto-traded, shown on the radar | per-stock drill-down page; pipeline health alerts |
+| **P4** separate order engine | **Ready to switch on** (`orderEngine.enabled`), image pinned like the scanner's | switch on after a close and verify on the cluster |
+| **P5** CronJobs / per-owner scan Jobs | **Parked** (decision below) | not planned |
+
+### P2 evidence since the build
+- **Gate on a live session, fixed engine (2026-12-14):** `python -m server.fidelity_state 2026-12-14 all u1`
+  in the scanner pod - **72 of 72 snapshots clean, zero decision differences**; 293 s for the whole day
+  including the SMC engine, 356 MB.
+- **Restart rehearsals on that session** (`python -m server.resume_rehearsal`, the real boot function on a
+  pinned clock, then the rest of the recorded day through a fresh candle builder):
+
+  | Crash -> back | Resume took | After the restart |
+  |---|---|---|
+  | 09:43:20 -> 09:49:20 | 10 s | identical to live except two breakouts that happened DURING the downtime (never seen, so never signalled); the retest that fell in the gap was judged correctly |
+  | 09:52 -> 09:59 | 11 s | 65 of 65 later snapshots identical |
+  | 11:02 -> 11:07 | 20 s | identical except one breakout during the downtime |
+  | 13:33 -> 13:42 | 44 s | identical except one breakout during the downtime |
+
+  (laptop timings; the pod is roughly 4x slower.) A breakout that happens while the scanner is down is
+  missed - by design, as before: no signal is raised late on a price from the past. No false signal
+  appeared in any rehearsal.
+- Still unproven: a real process kill in the pod during market hours. The rehearsal models the clock and
+  the first history fetch after the restart; everything else is the real code and the real data.
+
+### P3 - what exists
+`server/order_engine.py` records a verdict at every gate that turns a tradeable signal away (not in the
+auto-trade list, outside entry hours, signal too old, already in a position, stopped out today, margin,
+size, account block, manual mode - and for SMC: reward-to-risk, no structure break) and when a trade is
+placed. Stored in `auto_verdicts` (one row per user, day, strategy, stock; rewritten only when it changes)
+and shown on the ORB ticket and the SMC radar row as "Auto-trade: ...". Recording never changes what is
+traded.
+
+### P4 - how to switch it on
+See the header of `deploy/helm/rockstar/templates/order-engine.yaml`. In short: set `orderEngine.enabled:
+true`, push (the pod starts as a standby - the DB engine lease allows only one engine to act), then run the
+deploy workflow with `deploy_scanner=true` off-market (the scanner gives the engine up, the new pod takes
+the lease). To switch off, set it false AND roll the scanner in the same workflow run.
+
+### P5 - parked, and why
+P5 was two things: the scheduler as Kubernetes CronJobs, and each owner's scanner as its own Job.
+- The CronJob set covers only the stateless tasks. Starting the scanners at the open, restarting a crashed
+  one, the end-of-day stop and the swing refresh act on processes inside the scanner pod; with the flag on
+  nothing would start the scanners. The chart now refuses to render with `cronJobs.enabled: true`.
+- Per-owner Jobs need the tick store, journals and snapshots - all on one ReadWriteOnce volume - to be
+  shared between pods, plus a Job controller that was never finished.
+- What P5 was FOR - a restart or deploy that does not wipe the session - is delivered by P2 at a fraction
+  of the risk. With two scanners in one pod there is no scaling problem to solve.
+Revisit only if the number of broker accounts grows beyond what one pod can run.
 
 ## Status 2026-12-13 — P2 boot cutover built (flag OFF)
 

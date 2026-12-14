@@ -966,6 +966,8 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
                       scanner_id: str = ''):
     """REST history verifies OR and full close; never confirms using incomplete websocket ticks."""
     checked = {}  # symbol -> most recent completed candle timestamp queried
+    gap_retries = {}  # symbol -> extra fetches made for bars missed during a restart
+    recheck = {}      # symbol -> monotonic time of its next extra fetch
     anchor_attempts = {}  # prevent one invalid symbol from starving the other 99
     failures_in_a_row = 0
     last_heartbeat = 0.0
@@ -1039,7 +1041,11 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
                    else engine.needs_verification)
         active = [sym for sym in engine.states
                   if sym not in missing_anchors and _verify(sym)
-                  and checked.get(sym, 0) < target_epoch]
+                  and (checked.get(sym, 0) < target_epoch or recheck.get(sym, mono + 1) <= mono)]
+        # A fired signal waiting for its official candle goes first; an extra look at a restart gap last.
+        # Then stocks waiting for a retest (the only ones a trade can come from), then the rest.
+        active.sort(key=lambda sym: (not engine.signal_pending(sym), engine.states[sym].state != 'CONFIRMED',
+                                     recheck.get(sym, 0)))       # extra looks: oldest due first
         # Unconfirmed ticks crossing/approaching boundary can enter the priority pool.
         queue = (active[:25] if active else []) + missing_anchors
         # Mark no candidate fetch outside the 25 per-cycle cap. This is an intentional free-API tradeoff.
@@ -1077,7 +1083,17 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
                 if (or_start <= bar.at < or_end) and engine.states[symbol].opening:
                     journal.anchor(symbol, now)
                 journal.candle(symbol, bar, now)
+            # Bars missed while the scanner was down (a resume marks them) may arrive before the stock's first
+            # tick and be deferred: look again on the next pass rather than after the next bar - but only a
+            # few times, so a stock that never ticks cannot eat the request budget.
+            # Only a CLOSED gap bar counts (the bar still in progress has no official candle yet), and the
+            # stock goes to the back of the queue for 10 seconds so the others are served first.
             checked[symbol] = target_epoch
+            if engine.gap_pending(symbol, upto=target_epoch) and gap_retries.get(symbol, 0) < 6:
+                gap_retries[symbol] = gap_retries.get(symbol, 0) + 1
+                recheck[symbol] = time.monotonic() + 10
+            else:
+                recheck.pop(symbol, None)
             failures_in_a_row = 0
             if symbol in missing_anchors and not engine.states[symbol].opening:
                 anchor_attempts[symbol] = now

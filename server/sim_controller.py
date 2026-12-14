@@ -392,6 +392,9 @@ class SimulationController:
             'zone': opp.zone.zone_type if opp.zone else None,
             'trade': opp.trade,     # {side, entry, stop, target, rr, in_fresh_ob} or None
             'confluence': opp.confluence,
+            'structure_break': ({'type': opp.recent_structure.structure_type, 'bias': opp.recent_structure.bias,
+                                 'level': opp.recent_structure.level, 'time': opp.recent_structure.time.isoformat(),
+                                 'internal': bool(opp.recent_structure.internal)} if opp.recent_structure else None),
         }
 
     def _record_opportunities_smc(self, opps: list):
@@ -450,7 +453,7 @@ class SimulationController:
             min_score = int(self.config.get('auto_trade_smc_min_score', 80) or 80)
         except (TypeError, ValueError):
             min_score = 80
-        min_rr = float(self.config.get('min_net_reward_risk', 2.0) or 2.0)
+        min_rr = float(self.config.get('smc_min_net_reward_risk', 2.0) or 2.0)    # as production
         enforce_rr = bool(self.config.get('smc_enforce_min_rr', True))
         runner = bool(self.config.get('smc_runner_target', False))
         capital = self.config.get('capital_inr', 100000)
@@ -475,6 +478,11 @@ class SimulationController:
             if side not in ('LONG', 'SHORT') or not entry or not stop or (not target and not runner):
                 continue
             if enforce_rr and (rr is None or rr < min_rr):
+                continue
+            from .order_engine import _SMC_OPEN_SETTLE, _smc_after_structure_break    # the same rules production applies
+            if (self.current_time + self._bar_delta).strftime('%H:%M') < _SMC_OPEN_SETTLE:
+                continue                                             # no SMC entry before 10:00
+            if not _smc_after_structure_break(o, side, self.current_time.date().isoformat(), sim=False):
                 continue
             symbol = o.get('symbol')
             if not symbol or symbol in self.open_orders or symbol in self.traded_symbols:

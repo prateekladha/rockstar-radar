@@ -90,7 +90,8 @@ def read_journal_candles(path, symbols, day, bar_minutes: int, upto: datetime) -
 
 def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builder, config: dict,
                    store=None, on_bar=None, smc_every_tick: bool = False, checkpoints=None,
-                   after_crash: bool = False, ticks_until: datetime | None = None) -> dict:
+                   after_crash: bool = False, ticks_until: datetime | None = None,
+                   start_after: datetime | None = None, officials: list | None = None) -> dict:
     """Bring `engine` (and `smc_engine`) to the state the live session had reached at `now`.
 
     `builder` is the LiveCandleBuilder the live feed will go on using; it is fed here so it comes out
@@ -121,6 +122,10 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
         and so fails closed.
     Without it (the gate, the tests) the replay runs to `now` exactly as the live service would have.
 
+    `start_after` / `officials` (rehearsals and tests only): carry ON from an engine that is already at
+    `start_after` - only later ticks and candles are fed - and take the official candles from the given
+    [(arrived_at, symbol, Candle)] list, not the journal. Together they model the live feed taking over.
+
     `ticks_until`: ignore logged ticks after this moment. The tick log is shared by every scanner process
     on the machine; if another one kept logging while this one was down, "the last logged tick" would be
     its, not ours. The caller passes the moment this scanner was last known to be alive.
@@ -146,7 +151,10 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
     builder.on_bar = lambda sym, candle: on_bar(sym, candle, clock['now'])
     engine.on_signal = None                             # replaying announces nothing
 
-    official = read_journal_candles(journal.candles_path, symbols, day, engine.bar_minutes, now)
+    official = (sorted(officials, key=lambda x: (x[0], x[1], x[2].at)) if officials is not None
+                else read_journal_candles(journal.candles_path, symbols, day, engine.bar_minutes, now))
+    if start_after is not None:
+        official = [o for o in official if o[0] > start_after]
     heap = [(ing, i, sym, c) for i, (ing, sym, c) in enumerate(official)]
     heapq.heapify(heap)
     seq = len(heap)
@@ -222,6 +230,8 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
                 continue
             if ticks_until is not None and t.time > ticks_until:
                 continue
+            if start_after is not None and t.time <= start_after:
+                continue
             if marks and marks[0][0] < t.time:
                 reach_marks(t.time - timedelta(microseconds=1))
             advance(t.time)
@@ -279,10 +289,15 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
 
 
 def _mark_gap_for_reconcile(engine, crash: datetime, now: datetime, include_open: bool = False) -> int:
-    """For every stock waiting for its retest, mark the bars it has no candle for - from the one in progress
-    at the crash up to `now` - as awaiting reconciliation. The live loop then ingests their official candles
-    through the normal path (a failed or expired retest is recorded; one first seen more than five minutes
-    late can never become tradeable) rather than storing them unseen.
+    """For every stock whose setup is still open, mark the bars it has no candle for - from the one in
+    progress at the crash up to `now` - as awaiting reconciliation. The live loop then fetches their
+    official candles and runs them through the normal path, in order, instead of filing them unseen:
+      * a stock that had not broken out yet: a breakout that happened DURING the downtime is confirmed
+        from its official candle (a breakout places no trade - the trade is the retest - so recognising
+        it a few minutes late costs nothing, and the retest that follows is then tradeable as usual);
+      * a stock waiting for its retest: a close back inside the range still fails the setup, and a retest
+        first seen more than five minutes late can never become tradeable.
+    Stocks whose setup is over for the day (failed, expired, retracted, already retest-ready) need nothing.
 
     `include_open` also marks the bar still in progress at `now`. The caller uses it AFTER the replay, on
     the real clock: the replay takes minutes, and a bar that closes while it runs is as unseen as any
@@ -293,7 +308,7 @@ def _mark_gap_for_reconcile(engine, crash: datetime, now: datetime, include_open
     marked = 0
     with engine.lock:
         for st in engine.states.values():
-            if st.state != 'CONFIRMED' or st.confirmed_at is None:
+            if st.opening is None or st.state in _SETUP_OVER:
                 continue
             ts = first
             while True:
@@ -307,6 +322,10 @@ def _mark_gap_for_reconcile(engine, crash: datetime, now: datetime, include_open
                 ts += step
     return marked
 
+
+# States in which nothing more can happen to a stock's ORB setup today.
+_SETUP_OVER = frozenset({'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED', 'SESSION_CONSUMED', 'SESSION_CLOSED',
+                         'FILTERED', 'HALTED'})
 
 # Signals that mean a stock's setup for the day has started (the old restore parks exactly these).
 STARTED_STATES = ('CONFIRMED', 'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED')

@@ -116,13 +116,41 @@ def _orb_dyn_target(side, entry, day_bars_upto, prev_ohlc):
     return max(cands) if cands else None
 
 
+def _instrument_for(sym, by_day, day, fallback_atr):
+    """The instrument the live selection would hand the engine on `day`: built from the DAILY bars of the
+    sessions before it (here aggregated from the intraday history), exactly as the scanner does each
+    morning. None when there are fewer than 15 earlier sessions: the caller skips such a day, so a run
+    never mixes days judged with levels and days judged without."""
+    from datetime import datetime, time
+    from radar.models import Candle
+    from radar.selecting import compute_daily_profile
+    daily = []
+    for dd in sorted(by_day):
+        if dd >= day:
+            break
+        bars = by_day[dd]
+        if not bars:
+            continue
+        daily.append(Candle(at=datetime.combine(dd, time(0, 0), tzinfo=bars[0].at.tzinfo), open=bars[0].open,
+                            high=max(b.high for b in bars), low=min(b.low for b in bars), close=bars[-1].close,
+                            volume=sum(b.volume for b in bars)))
+    return compute_daily_profile(sym, 'Unclassified', daily, day) if len(daily) >= 15 else None
+
+
 def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
             baseline_len=20, use_exit_engine=False, daily_adx_min=0.0, target_mode='plan',
             ema_filter=False, structure_exit=False, averaging=False, avg_pullback_frac=0.5,
             pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0,
-            dynamic_target='off', midday_skip=False, hold_to_close=False) -> list:
+            dynamic_target='off', midday_skip=False, hold_to_close=False, live_levels=True) -> list:
     """Replay each symbol day-by-day through a fresh ORB engine; return a list of trade dicts shaped like
-    backtest.run() (symbol, side, day, at, pnl, result_r, reason, qty)."""
+    backtest.run() (symbol, side, day, at, pnl, result_r, reason, qty).
+
+    `live_levels` (default on): give each day's engine the instrument the LIVE morning selection would have
+    built - prior-session high/low/close, the last 20 sessions' highs and lows as resistance/support, last
+    week's and month's range (radar.selecting.compute_daily_profile, from sessions strictly before the day).
+    Those levels decide the retest's target and so its reward-to-risk test. Without them (the old harness:
+    a bare instrument) the replay could not see most targets and judged breakouts differently from live -
+    on 2026-12-14 it disagreed with the live engine on 10 of 18 breakouts and missed the day's one trade."""
     trades = []
     _MID_START = str(cfg.get('orb_no_entry_start', '12:00') or '12:00')
     _MID_END = str(cfg.get('orb_no_entry_end', '13:00') or '13:00')
@@ -140,7 +168,10 @@ def run_orb(history, cfg, max_risk, min_rr=2.0, adx_min=0.0, adx_period=14,
                 dax = _daily_adx_upto(daily, d)
                 if dax is None or dax['adx'] < daily_adx_min:
                     continue
-            eng = RadarEngine([Instrument(symbol=sym, daily_atr_pct=datr)], cfg, d, mode='REPLAY')
+            inst = _instrument_for(sym, by_day, d, datr) if live_levels else Instrument(symbol=sym, daily_atr_pct=datr)
+            if inst is None:
+                continue   # too little history to build the live levels for this day
+            eng = RadarEngine([inst], cfg, d, mode='REPLAY')
             eng.set_baseline(sym, bl)
             st = eng.states[sym]
             day_bars = by_day[d]

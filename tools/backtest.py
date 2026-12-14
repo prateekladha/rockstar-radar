@@ -18,7 +18,7 @@ import json
 import os
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import floor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -254,7 +254,7 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
         target_mode='plan', min_rr=MIN_RR, stop_mode='plan', tight_mult=0.5, regime=False, reg_thr=0.005,
         adx_min=0.0, adx_period=14, averaging=False, avg_frac=0.5, dynamic_target='off',
         ema_filter=False, daily_adx_min=0.0, midday_skip=False, structure_exit=False,
-        pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0) -> list:
+        pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0, structure_break=True) -> list:
     trades = []
     max_tps = int(cfg.get('max_trades_per_symbol', 4) or 4)
     mid_start = str(cfg.get('orb_no_entry_start', '12:00') or '12:00')
@@ -369,6 +369,15 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                         continue
                     side, e, s, t, rr = (pl.get('side'), pl.get('entry'), pl.get('stop'),
                                          pl.get('target'), pl.get('rr'))
+                    if structure_break and side in ('LONG', 'SHORT'):
+                        # Production's rule (order_engine._smc_after_structure_break): only after a BOS/CHoCH in the
+                        # trade's direction, today, from a candle at or after 09:30.
+                        if (bar.at + timedelta(minutes=5)).strftime('%H:%M') < '10:00':
+                            continue                          # production opens no SMC trade before 10:00
+                        rs = opp.recent_structure
+                        if not (rs is not None and rs.bias == ('BULLISH' if side == 'LONG' else 'BEARISH')
+                                and rs.time.date() == bar.at.date() and rs.time.strftime('%H:%M') >= '09:30'):
+                            continue
                     if side in ('LONG', 'SHORT') and e and s and t:
                         if ema_filter:                        # trade only WITH the EMA 5/20 trend
                             cl = [c.close for c in candles[i - slots[i]:i + 1]]

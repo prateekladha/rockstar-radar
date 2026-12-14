@@ -47,7 +47,9 @@ resourceQuota:
   # Raised 3Gi -> 4Gi for the sim-worker pod (768Mi limit) while preserving web HPA headroom:
   # web(512)x2 + scanner(1536) + sim-worker(768) = 3328Mi. Nodes have ~13.6Gi allocatable each and are
   # <55% used, so this stays well within the shared cluster and keeps fencing dt-telekom.
-  limitsMemory: 4Gi
+  # Raised 4Gi -> 5Gi with the order-engine pod (512Mi): scanner 1536 + sim-worker 768 + valkey 96 +
+  # order-engine 512 + web 512 x (2 replicas + 1 surge during a rollout) = 4448Mi.
+  limitsMemory: 5Gi
 
 # web: stateless, horizontally scalable, serves the SPA/API and proxies to the scanner.
 web:
@@ -84,14 +86,25 @@ simWorker:
 # scanner. OFF by default = unchanged (the scanner runs the order engine, as today). Enable only after
 # the controlled rollout — when true, scanner.yaml sets RADAR_ORDER_ENGINE=0 so exactly one runs.
 orderEngine:
-  enabled: false
+  enabled: true     # switched on 2026-12-14 (owner's decision); see templates/order-engine.yaml to switch off
+  # imageTag is set by the deploy workflow: pinned to the running build on a routine deploy, moved to the
+  # new one only with deploy_scanner=true (see templates/order-engine.yaml for the switch-on/off steps).
+  # 512Mi: the engine is a small loop (no feed, no candles). With it the namespace's memory limits come to
+  # 3424Mi of the 4Gi quota - fine at rest, but a web rollout at 2 replicas needs 4448Mi. So switching this
+  # on REQUIRES raising resourceQuota.limitsMemory (e.g. 5Gi) in the same change; the chart refuses to
+  # render otherwise. Check `kubectl top pod` after the first session and adjust.
   resources:
-    requests: { cpu: 100m, memory: 256Mi }
-    limits:   { memory: 768Mi }
+    requests: { cpu: 100m, memory: 192Mi }
+    limits:   { memory: 512Mi }
 
 # P5 (Scanner Architecture v2): run the scheduler's stateless periodic tasks as CronJobs instead of the
 # in-process loop. OFF by default = unchanged (the scanner runs the in-process scheduler). When true,
 # scanner.yaml sets RADAR_SCHED=0 so the schedule isn't driven twice.
+# NOT READY - DO NOT ENABLE (2026-12-14). With this on, the scanner stops its in-process scheduler, but the
+# CronJobs below cover only the stateless tasks. Starting the scanners at the open, restarting a crashed
+# one, the end-of-day stop and the swing refresh all act on processes INSIDE the scanner pod and have no
+# CronJob - so nothing would start the scanners. The chart refuses to render with this on (see
+# templates/cronjobs.yaml). Decision recorded in docs/V2_BUILD_STATUS.md: P5 is parked, not in progress.
 cronJobs:
   enabled: false
 
@@ -113,7 +126,7 @@ stateSnapshot:
 # the state-to-state gate (python -m server.fidelity_state <day>) is clean on a live session. Needs
 # tickCapture on; falls back to the old restore by itself on any failure.
 replayRestore:
-  enabled: false
+  enabled: true     # switched on 2026-12-14 after a clean gate (72/72) and four rehearsals on that session
 
 # Durable off-node tick archive: roll the daily tick log (on the PVC) up to OCI Object Storage (gzipped,
 # ~50-90MB/day — fits OCI Always-Free) via a bucket-scoped Pre-Authenticated Request URL (plain HTTPS via

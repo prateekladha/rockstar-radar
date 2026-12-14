@@ -1,10 +1,40 @@
+{{- /* P4 (Scanner Architecture v2) - the order engine (paper AND live) as its OWN Deployment.
+
+It reads radar/SMC state from the scanner via SCANNER_HOST (the proxy path the web pod uses) and writes
+Orders to the DB. A continuous loop, not a CronJob: stops and targets must be prompt. Order state lives
+in the database, so an eviction is harmless - on restart it resumes from there. When this is enabled,
+scanner.yaml stops running the engine (RADAR_ORDER_ENGINE=0 there).
+
+EXACTLY ONE engine acts at any time, and that is guaranteed by the DB engine lease
+(order_engine._hold_lease), not by this chart: while both pods exist, only the lease holder acts.
+
+What it buys: a scanner crash or eviction no longer stops trading, and broker order sync keeps running
+while the scanner is down. What it does NOT buy: a deliberate deploy_scanner=true run still rolls BOTH
+(the workflow moves both images together), because order-engine code has always needed an off-market roll.
+
+The image is PINNED like the scanner's (orderEngine.imageTag, set by the deploy workflow), so a routine
+web deploy never restarts trading.
+
+SWITCHING ON - do both steps in ONE off-market window:
+  0. raise resourceQuota.limitsMemory (the chart refuses to render otherwise - see below);
+  1. set orderEngine.enabled: true and push. The new pod starts; during market hours the scanner holds
+     the lease and the new pod only waits. (Off-market nobody holds it - at the next 09:00 either pod may
+     take it, which is safe but is why step 2 should follow at once.)
+  2. run the deploy workflow with deploy_scanner=true. The scanner restarts without the engine.
+SWITCHING OFF - also off-market: set it false, push (the chart REFUSES this routine deploy on purpose),
+  then run the workflow with deploy_scanner=true, which removes this pod and gives the scanner the
+  engine back in one step.
+
+Known limits: no volume, so after a mid-day restart with the exchange's symbol file unreachable there is
+no cached tick-size table and LIVE entries pause for the day (exits are unaffected). */}}
+{{- $oe := lookup "apps/v1" "Deployment" .Release.Namespace "order-engine" }}
+{{- if and (not .Values.orderEngine.enabled) $oe (not .Values.scanner.deployScanner) }}
+{{- fail "orderEngine.enabled is false but an order-engine Deployment is running. A routine deploy would delete it while the scanner still has the order engine switched off - leaving NO order engine (no stops, no square-off). Run the deploy workflow with deploy_scanner=true (off-market): that removes the pod and gives the scanner the engine back in one step." }}
+{{- end }}
 {{- if .Values.orderEngine.enabled }}
-# P4 (Scanner Architecture v2) — the paper order engine as its OWN Deployment, decoupled from the
-# scanner. A scanner roll no longer restarts trading, and vice versa. It reads radar/SMC state from the
-# scanner via SCANNER_HOST (same proxy path the web pod uses) and writes Orders to the DB. Continuous
-# loop (NOT a CronJob — stop/target enforcement must be prompt). Order state lives in Oracle (Orders),
-# so eviction is harmless: on restart it resumes from the DB. When this is enabled, scanner.yaml stops
-# running the order engine (RADAR_ORDER_ENGINE=0 there) so exactly one instance runs.
+{{- if eq (toString .Values.resourceQuota.limitsMemory) "4Gi" }}
+{{- fail "orderEngine.enabled needs more memory quota: with this pod the namespace's limits come to 3424Mi of 4Gi, and a web rollout at 2 replicas (or a 3rd web replica) no longer fits - the deploy would hang. Raise resourceQuota.limitsMemory (e.g. 5Gi) in the same change." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,11 +56,11 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
         - name: order-engine
-          image: {{ .Values.image.repository }}:{{ .Values.image.tag }}
+          image: {{ .Values.image.repository }}:{{ .Values.orderEngine.imageTag | default .Values.image.tag }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             {{- include "rockstar.commonEnv" . | nindent 12 }}
-            - { name: RADAR_ORDER_ENGINE, value: "1" }   # owns the paper order engine loop
+            - { name: RADAR_ORDER_ENGINE, value: "1" }   # owns the order engine loop
             - { name: RADAR_SCHED, value: "0" }          # not the scheduler (scanner owns it)
             - { name: RADAR_SIM_WORKER, value: "0" }     # not the sim worker
             - { name: SCANNER_HOST, value: "scanner" }   # read radar/SMC state from the scanner Service

@@ -26,7 +26,8 @@ DEFAULT_ROOT = '/app/data/tickstore'
 # States the tick path flips between from one tick to the next. A snapshot and a replay that stop a
 # fraction of a second apart can legitimately disagree on these; the first live tick after a restart
 # recomputes them. They are reported, but do not make the gate dirty.
-TICK_STATES = frozenset({'NONE', 'NO_SETUP', 'WAIT_OR', 'WATCH', 'READY', 'BREAKOUT_PENDING'})
+# RECOVERING is the tick path's own "no completed candle in the last 10 minutes" hold after a restart.
+TICK_STATES = frozenset({'NONE', 'NO_SETUP', 'WAIT_OR', 'WATCH', 'READY', 'BREAKOUT_PENDING', 'RECOVERING'})
 
 
 def _decision_diff(diff: dict) -> bool:
@@ -34,10 +35,13 @@ def _decision_diff(diff: dict) -> bool:
     fields = diff.get('fields')
     if fields is None:
         return True
-    rest = {k: v for k, v in fields.items() if k != 'state'}
+    # `side` is the tick path's too until a breakout confirms (after that it is `confirmed_side`), so a
+    # difference in state and/or side alone is momentary when BOTH engines are in a tick-path state. The
+    # diff only lists fields that differ, so the state itself has to be passed in when it is the same.
+    rest = {k: v for k, v in fields.items() if k not in ('state', 'side')}
     if rest:
         return True
-    a, b = fields.get('state', (None, None))
+    a, b = fields.get('state') or (diff.get('state'), diff.get('state'))
     return not (a in TICK_STATES and b in TICK_STATES)
 
 

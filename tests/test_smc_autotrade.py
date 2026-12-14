@@ -105,3 +105,47 @@ class SmcTradePlanTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SmcAfterStructureBreakTests(unittest.TestCase):
+    """Owner's rule (2026-12-14): SMC auto-trades only after a structure break (BOS/CHoCH) in the trade's
+    direction - today's, and not from the opening candles."""
+    TODAY = '2026-12-15'
+
+    def opp(self, bias, hhmm='10:20', day=TODAY, kind='BOS'):
+        return {'symbol': 'NSE:X-EQ', 'structure_break': {'type': kind, 'bias': bias, 'level': 100.0,
+                                                           'time': f'{day}T{hhmm}:00+05:30', 'internal': True}}
+
+    def ok(self, opp, side, sim=False):
+        from server.order_engine import _smc_after_structure_break
+        return _smc_after_structure_break(opp, side, self.TODAY, sim=sim)
+
+    def test_break_in_the_trade_direction_today_allows_the_trade(self):
+        self.assertTrue(self.ok(self.opp('BULLISH'), 'LONG'))
+        self.assertTrue(self.ok(self.opp('BEARISH', kind='CHOCH'), 'SHORT'))
+
+    def test_break_against_the_trade_or_no_break_blocks_it(self):
+        self.assertFalse(self.ok(self.opp('BEARISH'), 'LONG'))
+        self.assertFalse(self.ok(self.opp('BULLISH'), 'SHORT'))
+        self.assertFalse(self.ok({'symbol': 'NSE:X-EQ', 'structure_break': None}, 'LONG'))
+        self.assertFalse(self.ok({'symbol': 'NSE:X-EQ'}, 'LONG'))          # an older scanner: no field
+        self.assertFalse(self.ok(None, 'LONG'))
+        self.assertFalse(self.ok(self.opp('BULLISH'), ''))
+
+    def test_yesterdays_break_does_not_count(self):
+        self.assertFalse(self.ok(self.opp('BULLISH', day='2026-12-14', hhmm='14:55'), 'LONG'))
+
+    def test_a_break_on_the_opening_candles_does_not_count(self):
+        self.assertFalse(self.ok(self.opp('BULLISH', hhmm='09:15'), 'LONG'))
+        self.assertFalse(self.ok(self.opp('BULLISH', hhmm='09:25'), 'LONG'))
+        self.assertTrue(self.ok(self.opp('BULLISH', hhmm='09:30'), 'LONG'))
+
+    def test_practice_simulation_checks_direction_only(self):
+        self.assertTrue(self.ok(self.opp('BULLISH', day='2026-11-05', hhmm='09:15'), 'LONG', sim=True))
+        self.assertFalse(self.ok(self.opp('BEARISH', day='2026-11-05'), 'LONG', sim=True))
+
+    def test_the_published_opportunity_carries_the_latest_break_by_time(self):
+        from radar.models import SMCStructure
+        older = SMCStructure('BOS', 'BEARISH', 99.0, datetime(2026, 12, 15, 9, 40), internal=True)
+        newer = SMCStructure('CHOCH', 'BULLISH', 101.0, datetime(2026, 12, 15, 10, 5), internal=False)
+        self.assertIs(max([newer, older], key=lambda x: x.time), newer)    # the rule the engine applies

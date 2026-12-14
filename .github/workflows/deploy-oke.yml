@@ -75,7 +75,7 @@ jobs:
           # Keep the scanner pinned to its CURRENTLY-deployed image on a routine (web-only) deploy, so
           # its pod template is unchanged and the stateful scanner is NOT restarted. Only bump it when
           # deploy_scanner=true (or on the very first install, where there's nothing running yet).
-          CUR=$(kubectl -n rockstar-radar get deploy scanner -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://')
+          CUR=$(kubectl -n rockstar-radar get deploy scanner -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://' || true)
           # deployScanner=true renders (and therefore may roll) the stateful scanner. We do that ONLY
           # on a deliberate manual run (deploy_scanner=true) or the first install (no scanner yet). On
           # a routine auto PR-merge push it stays false: the scanner Deployment is omitted from the
@@ -85,12 +85,22 @@ jobs:
           else
             SCANNER_TAG="$CUR"; DEPLOY_SCANNER=false
           fi
-          echo "web tag=$SHA  scanner tag=$SCANNER_TAG  deployScanner=$DEPLOY_SCANNER"
+          # The order-engine Deployment (P4, only when orderEngine.enabled) is pinned the same way: a
+          # routine deploy must never restart trading. It follows the scanner - new build on a deliberate
+          # deploy_scanner=true run or when it does not exist yet, otherwise whatever it runs now.
+          OE_CUR=$(kubectl -n rockstar-radar get deploy order-engine -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://' || true)
+          if [ "${{ github.event.inputs.deploy_scanner }}" = "true" ] || [ -z "$OE_CUR" ]; then
+            OE_TAG="$SHA"
+          else
+            OE_TAG="$OE_CUR"
+          fi
+          echo "web tag=$SHA  scanner tag=$SCANNER_TAG  deployScanner=$DEPLOY_SCANNER  order-engine tag=$OE_TAG"
           $HELM upgrade --install rockstar deploy/helm/rockstar -n rockstar-radar \
             -f deploy/helm/values-shared.yaml \
             --set image.repository="$REGISTRY/app" --set image.tag="$SHA" \
             --set scanner.imageTag="$SCANNER_TAG" \
             --set scanner.deployScanner=$DEPLOY_SCANNER \
+            --set orderEngine.imageTag="$OE_TAG" \
             --set oci.region="${{ vars.OCI_REGION }}" \
             --set oci.vaultId="${{ vars.OCI_VAULT_ID }}" \
             --set oci.compartmentId="${{ vars.OCI_COMPARTMENT_ID }}" \

@@ -227,3 +227,64 @@ a positive-skew day.
 
 Also enabled `smc_stop_mode=structure` and `smc_enforce_min_rr=false` (the trader's requested flags) —
 reversible; **tomorrow's paper run is their evaluation** (the honest-path learn-from-real-trades loop).
+
+## 2026-12-14 — The backtest now sees the same price levels as live, and what that changes
+
+**What was wrong.** The ORB research harness built each stock as a bare instrument. The live scanner gives
+every stock its prior-session levels each morning (previous high/low/close, the last 20 sessions' highs and
+lows as resistance/support, last week's and month's range). Those levels set the retest's target, and so
+its reward-to-risk test. Without them the harness could not see most targets: on 2026-12-14 it judged 10 of
+the day's 18 breakouts differently from the live engine and missed the one trade live would have taken.
+`tools/backtest_orb.py` now builds the same instrument (`live_levels=True`, from sessions strictly before
+the day). Rebuilt levels matched the live selection's exactly for about 70% of stocks and within one level
+for the rest (official daily candle vs. 5-minute aggregate).
+
+**Earlier numbers in this file from the old harness understate both trade count and drawdown.** Full year
+(225 sessions, 496 stocks, scanner's top-100 list rebuilt each day), deployed rule (far-side stop, hold to
+square-off, RVOL >= 2.5), ₹10,00,000, 1.5% risk, 12 positions, entries before 14:30, 1.5 bps slippage:
+
+| Auto-trade list | Reward-to-risk test | Trades | Per week | Net | % of capital | Max drawdown | Worst day | Months + |
+|---|---|---|---|---|---|---|---|---|
+| Top 100 | old harness, >= 2.0 | 406 | 9.0 | ₹4,12,926 | 41.3% | −₹1,70,633 | −₹46,597 | 9/12 |
+| Top 100 | **live levels, >= 2.0 (deployed)** | 860 | 19.1 | ₹3,53,470 | 35.3% | −₹3,70,130 | −₹53,100 | 6/12 |
+| Top 100 | live levels, >= 1.5 | 1,026 | 22.8 | ₹5,45,401 | 54.5% | −₹3,08,120 | −₹80,175 | 7/12 |
+| Top 100 | live levels, >= 1.0 | 1,297 | 28.8 | ₹7,41,635 | 74.2% | −₹1,86,075 | −₹70,674 | 8/12 |
+| Top 100 | live levels, >= 0.5 | 1,722 | 38.3 | ₹9,67,539 | 96.8% | −₹1,98,924 | −₹80,126 | 10/12 |
+| Top 100 | live levels, any target | 2,206 | 49.0 | ₹13,96,391 | 139.6% | −₹2,63,420 | −₹1,22,503 | 9/12 |
+| Top 25 | old harness, >= 2.0 | 107 | 2.4 | ₹3,12,907 | 31.3% | −₹62,233 | −₹15,589 | 6/12 |
+| Top 25 | **live levels, >= 2.0** | 235 | 5.2 | ₹2,25,366 | 22.5% | −₹1,83,119 | −₹26,826 | 7/12 |
+| Top 25 | live levels, >= 1.0 | 357 | 7.9 | ₹3,24,480 | 32.4% | −₹1,82,830 | −₹35,949 | 8/12 |
+
+**Readings.**
+- The reward-to-risk test at 2.0 does not earn its keep in this data: every lower threshold made more, and
+  1.0 and 0.5 did so with a SMALLER drawdown. It rejects about 85% of retests, and the rejected ones are no
+  worse than the accepted ones. The trade has no profit target (it is held to the square-off), so "is the
+  nearest level two risks away" was only ever a filter - and not a useful one here.
+- The edge per trade is small: about +0.02 to +0.03 R after costs, and not statistically firm in any one
+  reward-to-risk bucket (t about 1.3-1.5). More trades multiply a thin edge; they also multiply the
+  swings. The result is sensitive to the cost assumptions.
+- "Top 25 has a small drawdown" (said on 2026-12-11) was an artefact of the old harness: with live levels
+  its drawdown is −18% of capital, the same order as top 100 at a threshold of 1.0.
+- Not modelled: the account's daily loss limit (3%), which would cap the worst days shown.
+
+Scripts (git-ignored): `data/history_5m/scripts/rrstudy.py`, `rr_analyse.py`, `selstats.py`.
+
+## 2026-12-14 — SMC with the structure-break rule
+
+Owner's rule: an SMC auto-trade only after a structure break (BOS/CHoCH) in the trade's direction, today,
+from a candle at or after 09:30. Event study (54,042 setups, 125 stocks, one year; move in the trade's
+direction to the close, measured from the setup bar's close; costs about 10 bps a round trip):
+
+| Setups | Count | Move to close | After ~10 bps cost |
+|---|---|---|---|
+| All | 54,042 | −1.4 bps | −11.4 |
+| Last break AGAINST the trade | 37,380 | −3.4 | −13.4 |
+| Last break with the trade, from an earlier day | 2,139 | −2.7 | −12.7 |
+| Last break with the trade, today, 09:15-09:25 candles | 2,764 | +2.4 | −7.6 |
+| **The rule: with the trade, today, from 09:30** | 11,759 | **+4.3** (every quarter positive) | −5.7 |
+| The rule + reward-to-risk >= 2 (what auto-trade needs) | 1,155 | +3.3 | −6.7 |
+| The rule + with VWAP | 7,552 | +6.9 (every quarter positive) | −3.1 |
+
+The rule picks the right setups - it is the best single filter found, and both of its conditions (today,
+not the opening candles) matter - but on this measure it still does not clear costs. Paper-trade it before
+any real money. Script: `data/history_5m/scripts/smc_events.py` (now records the break's time).

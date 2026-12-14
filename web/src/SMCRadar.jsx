@@ -246,11 +246,17 @@ const OpportunityRow = ({ opp, onChart, onReplay, onTrade }) => (
     <td className="num">{opp.weak_high ? fmt(opp.weak_high) : '—'}</td>
     <td className="num">{opp.weak_low ? fmt(opp.weak_low) : '—'}</td>
     <td style={{ fontSize: 11 }}>
-      {opp.recent_structure || '—'}
+      {opp.structure_break
+        ? `${opp.structure_break.type} ${String(opp.structure_break.bias || '').toLowerCase()} ${String(opp.structure_break.time || '').slice(11, 16)}`
+        : (opp.recent_structure || '—')}
     </td>
     <ConfluenceCell c={opp.confluence} />
     <td style={{ fontSize: 11, color: '#93a0b6', maxWidth: 300 }}>
       {opp.note || '—'}
+      {opp.auto_verdict && (
+        <div style={{ marginTop: 4, color: '#c5cfdf' }} title="What the auto-trader did with this setup, and why">
+          <b>Auto-trade:</b> {opp.auto_verdict.reason}
+        </div>)}
     </td>
     <td className="num">
       <div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>

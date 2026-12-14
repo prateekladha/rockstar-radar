@@ -44,7 +44,7 @@ def _snapshot(channel: str, user_id: int, params: dict) -> dict:
         if channel == 'radar':
             return scanners.radar_state(db, u)           # ORB radar (replaces the 3s /api/radar poll)
         if channel == 'smc':
-            return scanners.smc_state(db, u)             # SMC radar (replaces the 3s /api/smc-radar poll)
+            return scanners.smc_state_for_ui(db, u)      # SMC radar (replaces the 3s /api/smc-radar poll)
         if channel == 'alerts':
             from .alerts import get_alerts
             return get_alerts(user=u, db=db)             # 15s /api/alerts
