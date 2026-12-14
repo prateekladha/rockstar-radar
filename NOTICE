@@ -1,0 +1,38 @@
+Rockstar Radar
+Copyright (C) 2026 Prateek Ladha
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU
+Affero General Public License, version 3, as published by the Free Software Foundation.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General
+Public License (the LICENSE file) for more details.
+
+If you run a modified version of this program as a network service, the AGPL requires you to offer the
+users of that service the source code of your modified version.
+
+Not investment advice
+---------------------
+This is trading software. It can lose money. Nothing in this repository is investment advice, and it
+comes with no warranty of any kind (see sections 15 and 16 of the LICENSE).
+
+Third-party material
+--------------------
+radar/smc_luxalgo.py is a Python port of the "Smart Money Concepts [LuxAlgo]" TradingView indicator,
+(C) LuxAlgo. LuxAlgo publishes that script under its own terms; they continue to apply to that file and
+anything derived from it, and may be more restrictive than the AGPL (in particular, they may not permit
+commercial use). Check the licence header in the original script before reusing that file. It is NOT
+covered by the grant above except to the extent LuxAlgo's terms allow.
+
+The web app bundles TradingView Lightweight Charts (Apache License 2.0, (C) TradingView, Inc.,
+https://www.tradingview.com/). Its other JavaScript dependencies (React, React Router, PostHog JS) are
+MIT-licensed.
+
+The server depends on, but does not include, these packages, each under its own licence: fyers-apiv3
+(MIT), FastAPI (MIT), SQLAlchemy (MIT), truststore (MIT), Uvicorn (BSD-3-Clause), Authlib (BSD-3-Clause),
+HTTPX (BSD-3-Clause), Jinja2 (BSD), itsdangerous (BSD), cryptography (Apache-2.0 or BSD-3-Clause),
+requests (Apache-2.0), python-multipart (Apache-2.0), python-oracledb (Apache-2.0 or UPL-1.0),
+psycopg (LGPL-3.0), redis-py (MIT).
+
+FYERS, NSE, TradingView and LuxAlgo are trademarks of their respective owners. This project is not
+affiliated with or endorsed by any of them.

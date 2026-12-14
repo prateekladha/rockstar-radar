@@ -4,6 +4,10 @@ Goal: the auto-system sees the SAME structure / order blocks / gaps / equal-leve
 the LuxAlgo chart — so "what I see = what it trades". These replicate the Pine logic rather than
 approximate it. Pure and deterministic (no I/O). Candles are chronological (oldest first).
 
+LICENSING: this file is derived from the "Smart Money Concepts [LuxAlgo]" TradingView indicator,
+(C) LuxAlgo, and remains subject to LuxAlgo's licence terms for that script, which may be more restrictive
+than this repository's AGPL-3.0 (they may not permit commercial use). See the NOTICE file.
+
 Pine → Python mapping notes:
   - Pine indexes from the current bar backwards (`high[size]` = `size` bars ago). Here we index a
     chronological list from 0, and "current bar t" looks back.

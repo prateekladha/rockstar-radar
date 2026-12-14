@@ -97,3 +97,16 @@ the image); broker tokens are additionally Fernet-encrypted in the database.
 - The scanner is **read-only**: it never places real orders. Orders are **paper** by default and
   always require your confirmation.
 - Broker secrets and access tokens are encrypted at rest.
+
+
+## License
+
+Rockstar Radar is free software under the **GNU Affero General Public License v3.0** — see
+[`LICENSE`](LICENSE). You may use, study, change and share it. If you run a modified version as a
+network service, you must make the source of your version available to its users.
+
+Copyright (C) 2026 Prateek Ladha. Third-party material and its terms are listed in [`NOTICE`](NOTICE); note in
+particular that `radar/smc_luxalgo.py` is a port of a LuxAlgo indicator and stays under LuxAlgo's terms.
+
+This is trading software and can lose money. It is provided with **no warranty**, and nothing here is
+investment advice.
