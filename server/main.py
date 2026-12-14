@@ -672,6 +672,14 @@ def healthz():
     return {'ok': True}
 
 
+@app.get('/version')
+def version():
+    """App name + version as JSON. Public (no auth) and read-only, like /healthz — the single
+    source of the version is radar.__version__."""
+    import radar
+    return {'name': app.title, 'version': radar.__version__}
+
+
 @app.get('/readyz')
 def readyz():
     """Readiness: the web pod is ready only once it can reach the scanner pod; the scanner pod (or a
