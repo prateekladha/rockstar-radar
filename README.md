@@ -83,6 +83,15 @@ Open **http://127.0.0.1:8080** and click **"Continue as test user (dev)"**.
 .venv/bin/python -m pytest -q
 ```
 
+### Health checks
+
+The backend exposes **`GET /healthz`** for **liveness**; it returns HTTP `200` when the process is up.
+
+```bash
+curl -i http://127.0.0.1:8080/healthz
+# HTTP/1.1 200 OK
+```
+
 ---
 
 ## Production
