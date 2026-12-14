@@ -1,4 +1,11 @@
-// Thin API client. Returns {__unauth:true} on 401 so the app can show the login screen.
+// Thin API client.
+//
+// "Not signed in" (HTTP 401) is never handed to a page as if it were data. Pages put whatever a call
+// returns straight on screen, so a bare {__unauth:true} object used to be drawn as an empty state (the
+// radar's Feed tile said "Demo", lists went blank) until the app noticed the session was gone. Now:
+//   * the one call that ASKS who is signed in (/api/me) still gets {__unauth:true};
+//   * every other call throws - pages keep what they were showing - and tells the app to re-check the
+//     session at once ('rr-me-changed'), so the signed-in screens come down within one round trip.
 export async function api(path, opts = {}) {
   const init = { credentials: 'same-origin', ...opts }
   if (opts.body && typeof opts.body !== 'string') {
@@ -6,7 +13,13 @@ export async function api(path, opts = {}) {
     init.body = JSON.stringify(opts.body)
   }
   const r = await fetch(path, init)
-  if (r.status === 401) return { __unauth: true }
+  if (r.status === 401) {
+    if (String(path).split('?')[0] === '/api/me') return { __unauth: true }
+    try { window.dispatchEvent(new Event('rr-me-changed')) } catch { /* non-browser context */ }
+    const e = new Error('You are signed out. Please sign in again.')
+    e.unauth = true
+    throw e
+  }
   let j = {}
   try { j = await r.json() } catch (e) { /* no body */ }
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`)

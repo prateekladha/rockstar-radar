@@ -110,7 +110,7 @@ export default function Radar() {
         <Kpi label="Ready" val={off ? '—' : d.anchors_ready} sub="opening ranges set" cls="accent" />
         <Kpi label="Signals ready" val={off ? '—' : d.active_candidates} sub="setups to review" cls="live" />
         <Kpi label="Feed" cls={d.sim ? 'accent' : (d.data_mode === 'live' ? 'live' : '')}
-          val={off ? (d.warming ? 'Warming' : 'Off') : (d.sim ? 'Sim' : (d.data_mode === 'live' ? 'Live' : 'Demo'))}
+          val={off ? (d.warming ? 'Warming' : 'Off') : (d.sim ? 'Sim' : (d.data_mode === 'live' ? 'Live' : (d.data_mode === 'demo' ? 'Demo' : '—')))}
           sub={off ? (d.warming && d.warmup ? `${d.warmup.done}/${d.warmup.total} ready` : 'starting…') : (d.sim ? 'simulation' : ((d.shared ? 'Shared · ' : '') + (d.universe || feedLabel(d.feed_health))))} />
         {d.sim
           ? <Kpi label="Sim session" val={off ? '—' : (d.session_closed ? 'Complete' : 'Running')}

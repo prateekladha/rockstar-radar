@@ -40,9 +40,17 @@ const ACCOUNT_PATHS = ['/brokers', '/alerts', '/family', '/auto-trade', '/prefer
 export default function App() {
   const [user, setUser] = useState(undefined)
   const loadedOnce = useRef(false)   // have we ever gotten a definitive answer from /api/me?
+  // Logging out. While this is set, nothing may put a user back on screen: a /api/me reply that was
+  // already on its way when the session was cleared used to re-mount the signed-in app for a few seconds,
+  // on a session that no longer existed - every page then drew its "no data" state (the radar's said
+  // "Demo") until the next /api/me poll noticed.
+  const signingOutRef = useRef(false)
+  const [signingOut, setSigningOut] = useState(false)
   const loadMe = async () => {
+    if (signingOutRef.current) return
     try {
       const r = await api('/api/me')
+      if (signingOutRef.current) return      // logged out while this request was in flight: ignore it
       loadedOnce.current = true
       if (r.__unauth) { setUser(null); return }   // a real 401 — genuinely logged out
       setUser(r); identify(r)
@@ -63,6 +71,17 @@ export default function App() {
     return () => { clearInterval(t); window.removeEventListener('rr-me-changed', onChange) }
   }, [])
 
+  const logout = async () => {
+    signingOutRef.current = true
+    setSigningOut(true)                      // take the signed-in app off screen at once
+    try { await api('/auth/logout', { method: 'POST' }) } catch { /* the reload below settles it */ }
+    resetIdentity()
+    // A full reload, not a state change: it stops every poll, stream and in-flight reply of the signed-in
+    // app, so none of them can act on (or re-create) the session after it has been cleared.
+    window.location.replace('/')
+  }
+
+  if (signingOut) return <div className="center">Signing out…</div>
   if (user === undefined) return <div className="center">Loading…</div>
 
   return (
@@ -78,7 +97,7 @@ export default function App() {
       ) : !user.onboarded ? (
         <Onboarding onDone={loadMe} />
       ) : (
-        <Shell user={user} onLogout={async () => { await api('/auth/logout', { method: 'POST' }); resetIdentity(); setUser(null) }} />
+        <Shell user={user} onLogout={logout} />
       )}
     </BrowserRouter>
   )
