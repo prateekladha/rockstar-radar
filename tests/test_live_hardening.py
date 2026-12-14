@@ -285,7 +285,7 @@ class AutoUniverseTest(unittest.TestCase):
         rows = [{'symbol': 'NSE:A-EQ', 'turnover_cr': 5}]
         self.assertIsNone(oe._auto_universe(rows, {'orb_auto_top_n': 0}))
         self.assertIsNone(oe._auto_universe([{'symbol': 'NSE:A-EQ'}], {'orb_auto_top_n': 25}))
-        self.assertEqual(__import__('json').load(open('config.json'))['orb_auto_top_n'], 25)
+        self.assertEqual(__import__('json').load(open('config.json'))['orb_auto_top_n'], 100)   # owner's choice 2026-12-14: trade the whole scan list
 
 
 class StopTargetEditTest(_Db):

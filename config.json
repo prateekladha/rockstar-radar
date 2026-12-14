@@ -77,7 +77,7 @@
   "smc_runner_target": true,
   "smc_block_reentry_after_stop": true,
   "orb_block_reentry_after_stop": true,
-  "orb_auto_top_n": 25,
+  "orb_auto_top_n": 100,
   "exit_breakeven_at_r": 0,
   "exit_partial_frac": 0,
   "exit_partial_at_r": 1.0,
