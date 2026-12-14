@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
+from radar import __version__
 from radar.control import (ControlCenter, ControlError, EDITABLE_CONFIG, USER_EDITABLE,
                            validate_config_patch)
 from radar.selecting import SelectionError, normalize_morning_symbol
@@ -689,6 +690,12 @@ def readyz():
             pass
         return JSONResponse({'ready': False, 'reason': 'scanner unreachable'}, status_code=503)
     return {'ready': True}
+
+
+@app.get('/version')
+def version():
+    """App name + version (public, no auth). Read-only deploy metadata for ops probes/dashboards."""
+    return {'name': 'Rockstar Radar', 'version': __version__}
 
 
 @app.post('/api/debug-stock')
