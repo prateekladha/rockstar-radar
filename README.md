@@ -86,6 +86,8 @@ Open **http://127.0.0.1:8080** and click **"Continue as test user (dev)"**.
 ### Health checks
 
 The backend exposes **`GET /healthz`** for **liveness**; it returns HTTP `200` when the process is up.
+It needs **no authentication** — no session cookie or API token is required, so probes and uptime
+monitors can call it directly.
 
 ```bash
 curl -i http://127.0.0.1:8080/healthz
