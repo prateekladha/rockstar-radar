@@ -113,16 +113,20 @@ class FakeFyers:
     def positions(self) -> dict:
         if self.empty_positions:
             return {'s': 'ok', 'netPositions': []}
-        syms = sorted({o['symbol'] for o in self.orders.values() if o['filledQty']})
-        def avg(sym, side):
-            f = [(o['filledQty'], o['tradedPrice']) for o in self.orders.values()
-                 if o['symbol'] == sym and o['side'] == side and o['filledQty']]
+        # One row per (symbol, productType), in the order each first traded - as FYERS returns them.
+        keys = list(dict.fromkeys((o['symbol'], o.get('productType') or 'INTRADAY')
+                                  for o in self.orders.values() if o['filledQty']))
+        def mine(sym, prod):
+            return [o for o in self.orders.values()
+                    if o['symbol'] == sym and (o.get('productType') or 'INTRADAY') == prod and o['filledQty']]
+        def avg(sym, prod, side):
+            f = [(o['filledQty'], o['tradedPrice']) for o in mine(sym, prod) if o['side'] == side]
             q = sum(x for x, _ in f)
             return round(sum(x * p for x, p in f) / q, 2) if q else 0
         return {'s': 'ok', 'netPositions': [
-            {'symbol': s, 'netQty': self.net(s), 'ltp': self.ltp.get(s, self.default_ltp),
-             'buyAvg': avg(s, 1), 'sellAvg': avg(s, -1),
-             'realized_profit': 0.0, 'unrealized_profit': 0.0} for s in syms]}
+            {'symbol': s, 'productType': prod, 'netQty': sum(o['filledQty'] * o['side'] for o in mine(s, prod)),
+             'ltp': self.ltp.get(s, self.default_ltp), 'buyAvg': avg(s, prod, 1), 'sellAvg': avg(s, prod, -1),
+             'realized_profit': 0.0, 'unrealized_profit': 0.0} for s, prod in keys]}
 
     def funds(self) -> dict:
         return {'s': 'ok', 'fund_limit': [{'id': 10, 'title': 'Available Balance', 'equityAmount': 174000.0}]}

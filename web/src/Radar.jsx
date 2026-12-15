@@ -105,6 +105,7 @@ export default function Radar() {
           {'  '}Trading needs your own broker.
         </div>
       )}
+      {!d.sim && <PipelineHealth />}
       <div className="kpis">
         <Kpi label="Monitored" val={off ? '—' : d.monitored} sub="stocks tracked" />
         <Kpi label="Ready" val={off ? '—' : d.anchors_ready} sub="opening ranges set" cls="accent" />
@@ -204,6 +205,33 @@ function humanNote(e) {
   if (e.state === 'BREAKOUT_PENDING') return 'Pushing through the range — waiting for the candle to close.'
   if (e.state === 'RETRACTED') return 'Breakout faded — stand down.'
   return e.note || ''
+}
+// P3 pipeline health: one line per stage, worst first in the summary; expands to the full list.
+function PipelineHealth() {
+  const [h, setH] = useState(null)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    let dead = false
+    const load = () => api('/api/pipeline-health').then(x => { if (!dead) setH(x) }).catch(() => {})
+    load()
+    const id = setInterval(load, 60000)
+    return () => { dead = true; clearInterval(id) }
+  }, [])
+  if (!h) return null
+  const bad = h.items.filter(i => i.status !== 'ok')
+  const head = bad.length ? bad.map(i => i.label + ': ' + i.text).join(' · ') : 'All stages working.'
+  return (
+    <div className="pipe">
+      <div className="pipe-sum" onClick={() => setOpen(!open)} title="Click for every stage">
+        <span className={'pipe-dot ' + h.status} />
+        <b>Pipeline</b><span style={{ flex: 1, minWidth: 0, color: 'var(--dim)' }}>{head}</span>
+        <span className="faint" style={{ fontSize: 12 }}>{h.at} {open ? '▴' : '▾'}</span>
+      </div>
+      {open && <div className="pipe-list">{h.items.map(i => (
+        <div key={i.key} className="pipe-item"><span className={'pipe-dot ' + i.status} /><b>{i.label}</b><span>{i.text}</span></div>
+      ))}</div>}
+    </div>
+  )
 }
 const Kpi = ({ label, val, sub, cls }) => (
   <div className={'kpi ' + (cls || '')}><div className="label">{label}</div><div className="val">{val}</div><div className="sub">{sub}</div></div>

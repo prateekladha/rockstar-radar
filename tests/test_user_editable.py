@@ -21,9 +21,9 @@ class UserEditableTest(unittest.TestCase):
         with self.assertRaises(ControlError):
             validate_config_patch({'paper_slippage_bps': 3}, allowed_keys=USER_EDITABLE)
 
-    def test_exactly_eleven_user_settings_and_strategy_constants_are_not_among_them(self):
+    def test_exactly_thirteen_user_settings_and_strategy_constants_are_not_among_them(self):
         from radar.control import USER_SETTINGS
-        self.assertEqual(len(USER_SETTINGS), 11)
+        self.assertEqual(len(USER_SETTINGS), 13)   # 11 intraday + swing_share_pct + swing_exec_mode
         for k in ('max_trades_per_symbol', 'smc_block_reentry_after_stop', 'smc_enforce_min_rr'):
             self.assertNotIn(k, USER_EDITABLE)
             with self.assertRaises(ControlError):
@@ -67,6 +67,22 @@ class MultiChoicePatchTest(unittest.TestCase):
                                      'max_broker_capital_pct': 50, 'max_concurrent_positions': 2},
                                     allowed_keys=USER_EDITABLE)
         self.assertEqual((out['orb_exec_mode'], out['smc_exec_mode']), ('auto', 'manual'))
+
+    def test_swing_settings_validate(self):
+        from radar.control import ControlError, USER_EDITABLE, validate_config_patch
+        self.assertEqual(validate_config_patch({'swing_share_pct': '40', 'swing_exec_mode': 'semi'},
+                                               allowed_keys=USER_EDITABLE),
+                         {'swing_share_pct': 40.0, 'swing_exec_mode': 'semi'})
+        for bad in ({'swing_exec_mode': 'AUTO'}, {'swing_exec_mode': 'live'}, {'swing_share_pct': -1},
+                    {'swing_share_pct': 101}, {'swing_share_pct': 'lots'}, {'swing_capital_inr': 1000000}):
+            with self.assertRaises(ControlError):
+                validate_config_patch(bad, allowed_keys=USER_EDITABLE)
+
+    def test_swing_defaults_are_off_with_no_share_and_no_separate_capital(self):
+        from radar.utils import load_config
+        cfg = load_config()
+        self.assertEqual((cfg['swing_exec_mode'], cfg['swing_share_pct']), ('manual', 0))
+        self.assertNotIn('swing_capital_inr', cfg)                          # ONE account, ONE capital
 
     def test_bad_choice_still_rejected(self):
         from radar.control import ControlError, USER_EDITABLE, validate_config_patch

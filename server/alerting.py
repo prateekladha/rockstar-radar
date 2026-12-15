@@ -65,6 +65,22 @@ def _config_for(user: User) -> dict:
     for key in ('capital_inr', 'risk_pct'):
         if data.get(key) is not None:
             cfg[key] = data[key]
+    # Size the suggestion from the same intraday capital orders are sized from (server/capital.py).
+    try:
+        from sqlalchemy.orm import object_session
+        from radar.control import user_settings
+        from . import capital
+        from .order_engine import _effective_capital
+        sess = object_session(user)
+        if sess is None and capital.account_mode(user) == 'live':
+            cfg['capital_inr'] = 0.0             # live, figure unreadable here: suggest no size, never the paper one
+        if sess is not None:
+            intraday = capital.intraday_capital(sess, user, cfg)
+            # Live with no figure yet (or a 0 slice): no size is suggested rather than one from the paper setting.
+            cfg['capital_inr'] = (_effective_capital(sess, user, float(intraday),
+                                                     user_settings(data), cfg) if intraday else 0.0)
+    except Exception:
+        pass
     return cfg
 
 

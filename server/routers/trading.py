@@ -155,9 +155,9 @@ async def place_order(request: Request, user: User = Depends(require_user),
         if not stop:
             return JSONResponse({'error': 'A live order needs a stop. The app places it at the broker as '
                                  'soon as the entry fills.'}, status_code=400)
-        from ..order_engine import _account_gate, _price_map
+        from ..order_engine import _account_gate, _price_map, _trading_capital
         blocked, why, _ = _account_gate(db, user, sdata, cfg,
-                                        float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0),
+                                        _trading_capital(db, user, sdata, cfg, for_loss_limit=True),
                                         _price_map(db, user))
         if blocked:   # trading stopped, daily loss limit hit, or the book is full
             return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
@@ -174,17 +174,40 @@ async def place_order(request: Request, user: User = Depends(require_user),
             return JSONResponse({'error': f'Insufficient broker balance for this live trade. Needs '
                                  f'~₹{round(cost):,} but your available balance is ₹{round(capital):,}. '
                                  'Add funds or reduce the quantity.'}, status_code=400)
-        max_risk = capital * risk_pct / 100 if risk_pct else 0
+        # Risk ceiling: the SAME intraday capital the engine sizes from (server/capital.py: one account, one
+        # capital - FYERS cash this morning less the swing share, plus today's booked P&L).
+        from ..order_engine import _effective_capital
+        intraday = _trading_capital(db, user, sdata, cfg)
+        if not intraday:
+            return JSONResponse({'error': "Today's account figure has not been read from FYERS yet (it is taken "
+                                 'once you are logged in), or no intraday capital is left after the swing '
+                                 'share. No live order is placed.'}, status_code=409)
+        intraday = _effective_capital(db, user, float(intraday), sdata, cfg)
+        from ..order_engine import _cap_qty
+        if _cap_qty(qty, entry, intraday, cfg) < qty:       # the engine's own per-position notional cap
+            return JSONResponse({'error': f'This position (₹{round(entry * qty):,}) is larger than one position may '
+                                 f'be: {cfg.get("max_position_notional_mult", 1.0)}× your intraday capital '
+                                 f'₹{round(intraday):,}. Lower the quantity.'}, status_code=400)
+        max_risk = intraday * risk_pct / 100 if risk_pct else 0
         if stop and max_risk and abs(entry - stop) * qty > max_risk + 1e-6:
             return JSONResponse({'error': f'This trade risks ₹{round(abs(entry - stop) * qty):,} — '
-                                 f'over your limit of ₹{round(max_risk):,} ({risk_pct}% of your broker '
-                                 f'balance ₹{round(capital):,}). Lower the quantity or tighten the '
+                                 f'over your limit of ₹{round(max_risk):,} ({risk_pct}% of your intraday '
+                                 f'capital ₹{round(intraday):,}). Lower the quantity or tighten the '
                                  'stop.'}, status_code=400)
         # The broker call happens BELOW, after the row is saved: an order must never exist at the broker
         # without a local row that carries its tag.
     else:
-        # Paper risk ceiling uses the user's configured capital (Settings, else config).
-        capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
+        # Paper risk ceiling: the paper account's intraday slice (server/capital.py), as the engine uses.
+        from ..order_engine import _cap_qty, _effective_capital as _ec, _trading_capital as _tc
+        capital = float(_tc(db, user, sdata, cfg) or 0)
+        if capital <= 0:
+            return JSONResponse({'error': 'No intraday capital in your paper account (the swing share takes all of '
+                                 'it). Lower the swing share or raise the paper account capital.'}, status_code=409)
+        capital = _ec(db, user, capital, sdata, cfg)
+        if _cap_qty(qty, entry, capital, cfg) < qty:
+            return JSONResponse({'error': f'This position (₹{round(entry * qty):,}) is larger than one position may '
+                                 f'be: {cfg.get("max_position_notional_mult", 1.0)}× your intraday capital '
+                                 f'₹{round(capital):,}. Lower the quantity.'}, status_code=400)
         max_risk = capital * risk_pct / 100 if (capital and risk_pct) else 0
         if stop and max_risk and abs(entry - stop) * qty > max_risk + 1e-6:
             return JSONResponse({'error': f'This trade risks ₹{round(abs(entry - stop) * qty):,} — '
@@ -352,11 +375,11 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
     # The same account checks the engine applies to its own entries: a ticket prepared before a stop, a loss
     # limit breach or a full book must not be fired after it.
     from radar.utils import load_config
-    from ..order_engine import _account_gate, _price_map
+    from ..order_engine import _account_gate, _price_map, _trading_capital
     _cfg = load_config()
     _sd = user_settings(user.settings.data if user.settings else None)
     blocked, why, _ = _account_gate(db, user, _sd, _cfg,
-                                    float(_sd.get('capital_inr', _cfg.get('capital_inr', 0)) or 0),
+                                    _trading_capital(db, user, _sd, _cfg, for_loss_limit=True),
                                     _price_map(db, user))
     if blocked:
         return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
@@ -717,28 +740,34 @@ def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
 
 
 def _capital_today(db: Session, user: User, mode: str = ''):
-    """How much of today's PAPER trading capital the auto-trader has in use, and how much is free for the
-    next trade. The same figures the order engine funds against: capital (settings, plus today's booked
-    auto P&L) and the margin reserved by open and waiting auto orders. None for practice simulation and
-    for live trading (there the broker's own funds are the truth)."""
+    """Today's account capital (server/capital.py: one account, one capital) and how much of the INTRADAY
+    slice the auto-trader has in use. Read-only: live figures are the ones the order engine took this morning
+    from FYERS; no broker call here. None for practice simulation, or live before today's figure exists."""
     try:
         from radar.control import user_settings
         from radar.utils import load_config
-        from .. import order_engine as oe
-        live = (mode or getattr(user, 'trading_mode', 'paper') or 'paper') == 'live'
-        if user.sim_enabled or live:
+        from .. import capital as cap_mod, order_engine as oe
+        if user.sim_enabled:
             return None
+        live = cap_mod.account_mode(user) == 'live'
+        if mode and (mode == 'live') != live:
+            return None                     # the page is showing the other book
         cfg = load_config()
         sdata = user_settings(user.settings.data if user.settings else None)
-        base = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
-        if base <= 0:
+        snap = cap_mod.snapshot(db, user, cfg)
+        if snap is None or not snap.get('total'):
             return None
-        cap = oe._effective_capital(db, user, base, sdata, cfg)
+        intraday = oe._effective_capital(db, user, float(snap['intraday']), sdata, cfg)   # + today's booked P&L
         held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
-                                      Order.status.in_(('open', 'pending')), Order.mode == 'paper').all()
+                                      Order.status.in_(('open', 'pending')),
+                                      Order.mode == ('live' if live else 'paper')).all()
         used = sum((o.margin_used or 0.0) for o in held)
         slots = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
-        return {'capital': round(cap), 'used': round(used), 'free': round(max(0.0, cap - used)),
+        return {'capital': round(intraday), 'source': 'fyers' if live else 'settings',
+                'account_total': round(snap['total']), 'swing_share_pct': snap['swing_share_pct'],
+                'swing_target': round(snap['swing_target']), 'swing_value': round(snap['swing_value']),
+                'swing_reserved': round(snap['swing_reserved']),
+                'used': round(used), 'free': round(max(0.0, intraday - used)),
                 'positions': len(held), 'max_positions': slots or None}
     except Exception:
         return None

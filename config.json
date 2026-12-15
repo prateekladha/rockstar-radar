@@ -46,6 +46,8 @@
   "use_level_engine": true,
   "smc_faithful_detectors": true,
   "capital_inr": 100000,
+  "swing_share_pct": 0,
+  "swing_exec_mode": "manual",
   "max_position_notional_mult": 1.0,
   "risk_pct": 1.5,
   "smc_risk_pct": 0.5,

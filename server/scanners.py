@@ -576,6 +576,42 @@ def auto_verdicts(db: Session, user: User, strategy: str) -> dict:
         return {}
 
 
+def _with_user_sizing(db: Session, user: User, state: dict) -> dict:
+    """Re-size each radar ticket for THIS user: the scanner computes qty/risk from its own global config, but
+    a ticket (and the manual order it pre-fills) must use the user's intraday capital (server/capital.py, plus
+    today's booked P&L) and risk per trade - the same figures the order engine sizes from."""
+    rows = state.get('all') or []
+    if not rows:
+        return state
+    from math import floor
+    cap = budget = 0.0
+    cfg = {}
+    try:
+        from radar.control import user_settings
+        from radar.utils import load_config
+        from . import order_engine as oe
+        cfg = load_config()
+        sdata = user_settings(user.settings.data if user.settings else None)
+        base = oe._trading_capital(db, user, sdata, cfg)
+        cap = oe._effective_capital(db, user, float(base), sdata, cfg) if base else 0.0
+        risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
+        budget = cap * risk_pct / 100.0 if (cap and risk_pct) else 0.0
+    except Exception:
+        cap = budget = 0.0              # capital unreadable: no size is suggested (never the scanner's default)
+    for r in rows:
+        try:
+            e, s_ = r.get('entry'), r.get('stop')
+            rps = abs(float(e) - float(s_)) if (e and s_) else 0.0
+            qty = int(floor(budget / rps)) if (budget and rps) else 0
+            qty = oe._cap_qty(qty, float(e), cap, cfg) if qty else 0     # the engine's notional cap too
+        except Exception:
+            qty, rps = 0, 0.0
+        r['qty'] = qty or None
+        r['risk_budget'] = round(budget, 2) if budget else None
+        r['risk_amount'] = round(qty * rps, 2) if qty else None
+    return state
+
+
 def _with_auto_verdicts(db: Session, user: User, state: dict) -> dict:
     """Attach the order engine's verdict to each radar row that carries a signal of the same side."""
     rows = state.get('all') or []
@@ -685,7 +721,7 @@ def _feed_for(db, conn, user, source, idx) -> tuple[str, dict]:
                'universe': label, 'broker': conn.broker})
 
     # Enrich with position-aware context for smart signal aging
-    st = _with_auto_verdicts(db, user, _enrich_with_position_context(db, user, st))
+    st = _with_auto_verdicts(db, user, _with_user_sizing(db, user, _enrich_with_position_context(db, user, st)))
 
     return 'live', st
 
@@ -955,7 +991,7 @@ def _radar_state_local(db: Session, user: User) -> dict:
         st.update({'source': 'sim', 'sim': True, 'universe': 'Simulation', 'broker': 'sim',
                    'sim_start': user.sim_start or '09:15', 'sim_end': user.sim_end or '15:30'})
         # Enrich with position-aware context for smart signal aging
-        st = _with_auto_verdicts(db, user, _enrich_with_position_context(db, user, st))
+        st = _with_auto_verdicts(db, user, _with_user_sizing(db, user, _enrich_with_position_context(db, user, st)))
         return st
     # Non-trading day (NSE holiday / weekend, unless a special Muhurat session): show a clean
     # "market closed" state and do NOT start a scanner — the broker has no data, so running one just

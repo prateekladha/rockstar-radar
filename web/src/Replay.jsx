@@ -256,12 +256,42 @@ export default function Replay({ symbol, day, onClose }) {
                         </span>
                       </button>
                     )) : <div className="faint" style={{ fontSize: 12 }}>This stock never set up today.</div>}
+                    {!day && <DayStory symbol={symbol} />}
                   </div>
                 </div>
               </>
             )}
         </div>
       </div>
+    </div>
+  )
+}
+
+// P3 per-stock drill-down: what the auto-trader decided about this stock today, and the orders it placed.
+function DayStory({ symbol }) {
+  const [s, setS] = useState(null)
+  useEffect(() => {
+    let dead = false
+    const load = () => api('/api/stock-day/' + encodeURIComponent(symbol)).then(x => { if (!dead) setS(x) }).catch(() => {})
+    load()
+    const id = setInterval(load, 15000)
+    return () => { dead = true; clearInterval(id) }
+  }, [symbol])
+  if (!s) return null
+  return (
+    <div className="daystory">
+      <div className="ds-h">Today's decisions</div>
+      {s.verdicts.length ? s.verdicts.map((v, k) => (
+        <div key={k} className="ds-row"><b>{v.strategy} {label(v.side)}:</b> {v.reason}</div>
+      )) : <div className="faint" style={{ fontSize: 12 }}>The auto-trader has not judged this stock today.</div>}
+      {s.orders.length > 0 && <>
+        <div className="ds-h" style={{ marginTop: 12 }}>Orders today</div>
+        {s.orders.map(o => (
+          <div key={o.id} className="ds-row mono">
+            {label(o.side)} {o.qty} @ {fmt(o.fill_price ?? o.entry)} · stop {fmt(o.stop)}{o.target ? ' · target ' + fmt(o.target) : ''} · <b>{o.status}</b>
+            {o.pnl != null ? ` · ${o.pnl >= 0 ? '+' : '-'}₹${Math.abs(Math.round(o.pnl)).toLocaleString('en-IN')}` : ''}
+          </div>))}
+      </>}
     </div>
   )
 }

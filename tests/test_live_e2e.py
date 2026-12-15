@@ -171,6 +171,24 @@ class LiveE2E(unittest.TestCase):
         """Every exit order ever sent for this position (each attempt has its own tag rr<id>x<n>)."""
         return [x for x in self.fy.orders.values() if x['orderTag'].startswith(f'1:rr{o.id}x')]
 
+    def _swing_cnc(self, side, qty):
+        """A same-day swing DELIVERY order of the same stock (server/swing_orders.py), filled at the broker."""
+        oid = bo.place_delivery_order('A', 'T', symbol=SYM, side=side, qty=qty, order_tag='sw1')
+        self.fy.fill(oid, 100.0)
+
+    def test_square_off_ignores_a_same_day_swing_cnc_sell_of_the_same_stock(self):
+        o = self.open_pos()
+        self._swing_cnc('SELL', 10)                              # CNC row netQty -10, listed after the intraday row
+        self.assertTrue(self.exit(o))
+        x = self.exits(o)
+        self.assertEqual((len(x), x[0]['qty'], x[0]['productType']), (1, 10, 'INTRADAY'))   # not "EXIT NOT SENT"
+
+    def test_square_off_size_ignores_a_same_day_swing_cnc_buy(self):
+        o = self.open_pos()
+        self._swing_cnc('BUY', 5)                                # CNC row netQty +5
+        self.assertTrue(self.exit(o))
+        self.assertEqual(self.exits(o)[0]['qty'], 10)            # the whole intraday position, not 5
+
     def test_exit_cancels_legs_then_closes_only_on_the_broker_fill(self):
         o = self.open_pos()
         self.assertTrue(self.exit(o))

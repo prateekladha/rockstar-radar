@@ -547,6 +547,45 @@ def place_live_order(app_id: str, access_token: str, *, symbol: str, side: str, 
     return str(resp['id'])
 
 
+def place_delivery_order(app_id: str, access_token: str, *, symbol: str, side: str, qty: int,
+                         order_tag: str | None = None) -> str:
+    """Place a DELIVERY (FYERS productType 'CNC') MARKET order for the swing strategy (server/swing_orders.py).
+    side is 'BUY' or 'SELL'. A CNC position is carried overnight: the intraday square-off never touches it,
+    and selling one needs the shares in the user's demat (FYERS also needs the user's DDPI/eDIS
+    authorisation for that).
+
+    Payload fields as in place_live_order and the FYERS v3 SDK's place_order docstring (fyers_apiv3
+    fyersModel.place_order: productType 'CNC' | 'INTRADAY' | 'MARGIN' | 'MTF'; type 2 = market; side 1 buy,
+    -1 sell; validity 'DAY'; offlineOrder False = placed while the market is open, True = AMO).
+
+    Same conventions as every order-creating call: sends_order=True, so a timeout or transport error raises
+    BrokerUncertain and is NEVER resent (the caller finds it in the order book by `order_tag`); a 429 is
+    retried; BrokerUnavailable means nothing was sent. Returns the broker order id; OrderError on rejection."""
+    if side not in ('BUY', 'SELL'):
+        raise OrderError(f'bad side {side!r}')
+    if int(qty) < 1:
+        raise OrderError('quantity must be at least 1')
+    data = {
+        'symbol': symbol,
+        'qty': int(qty),
+        'type': 2,                                    # market
+        'side': 1 if side == 'BUY' else -1,
+        'productType': 'CNC',                         # delivery: held overnight, never squared off
+        'limitPrice': 0,
+        'stopPrice': 0,
+        'validity': 'DAY',
+        'disclosedQty': 0,
+        'offlineOrder': False,
+    }
+    if order_tag:
+        data['orderTag'] = order_tag
+    fy = _model(app_id, access_token)
+    resp = _call('place_delivery', app_id, lambda: fy.place_order(data), sends_order=True)
+    if not isinstance(resp, dict) or resp.get('s') != 'ok' or not resp.get('id'):
+        raise OrderError(str((resp or {}).get('message', 'Broker rejected the order'))[:160])
+    return str(resp['id'])
+
+
 def place_exit_leg(app_id: str, access_token: str, *, symbol: str, pos_side: str, qty: int,
                    kind: str, price: float, order_tag: str | None = None) -> str:
     """B1: place a real PROTECTIVE EXIT leg for an open position — the opposite side of `pos_side`.
@@ -642,11 +681,11 @@ def fetch_daily_bars(app_id: str, access_token: str, *, symbol: str, days: int =
     return [out[d] for d in sorted(out)]
 
 
-def fetch_orderbook(app_id: str, access_token: str) -> dict:
+def fetch_orderbook(app_id: str, access_token: str, *, protective: bool = True) -> dict:
     """{broker_order_id -> {status, traded_price, tag}} for the day. `tag` is our client orderTag — used
     to reconcile orphan orders (placed but not recorded) back to their local row. Read-only."""
     fy = _model(app_id, access_token)
-    resp = _call('orderbook', app_id, fy.orderbook, protective=True, retries=0)   # polled every pass: fail fast
+    resp = _call('orderbook', app_id, fy.orderbook, protective=protective, retries=0)   # polled every pass: fail fast
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'orderbook failed'))[:160])
     out = {}
@@ -663,22 +702,129 @@ def fetch_orderbook(app_id: str, access_token: str) -> dict:
     return out
 
 
-def fetch_positions(app_id: str, access_token: str) -> dict:
-    """{bare symbol -> {net_qty, last_price, realized, unrealized}} from net positions. Read-only.
-    `realized`/`unrealized` are the broker's own P&L for the position (₹), used to reconcile live P&L
-    against FYERS instead of recomputing it ourselves."""
+# FYERS returns one netPositions row per (symbol, productType) (docs: api-docs/v3 trading/positions, row
+# field `productType`; appendix product-types: CNC, INTRADAY, MARGIN, MTF). The intraday engine must only see
+# its OWN product rows: a same-day swing CNC buy or sell of the same stock is a separate position that the
+# square-off, kill switch and exit sizing must never net against. A row with no productType (never seen from
+# FYERS; older test doubles) is treated as intraday.
+INTRADAY_PRODUCTS = ('INTRADAY', 'MARGIN', 'CO', 'BO')
+DELIVERY_PRODUCTS = ('CNC', 'MTF')
+
+
+def _read_positions(app_id: str, access_token: str, *, protective: bool = True) -> list:
     fy = _model(app_id, access_token)
-    resp = _call('positions', app_id, fy.positions, protective=True, retries=0)
+    resp = _call('positions', app_id, fy.positions, protective=protective, retries=0)
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'positions failed'))[:160])
+    return list(resp.get('netPositions') or [])
+
+
+def _positions_by_symbol(rows: list, products) -> dict:
     out = {}
-    for p in (resp.get('netPositions') or []):
+    for p in rows:
+        prod = str(p.get('productType') or 'INTRADAY').upper()
+        if prod not in products:
+            continue
         sym = (p.get('symbol') or '').replace('NSE:', '').replace('-EQ', '')
-        if sym:
-            # Docs: netPositions[].realized_profit / unrealized_profit / pl (total) / netQty / ltp.
-            out[sym] = {'net_qty': p.get('netQty', p.get('qty', 0)), 'last_price': p.get('ltp'),
-                        'realized': p.get('realized_profit'), 'unrealized': p.get('unrealized_profit'),
-                        'buy_avg': p.get('buyAvg'), 'sell_avg': p.get('sellAvg')}
+        if not sym:
+            continue
+        # Docs: netPositions[].realized_profit / unrealized_profit / pl (total) / netQty / ltp.
+        row = {'net_qty': p.get('netQty', p.get('qty', 0)), 'last_price': p.get('ltp'),
+               'realized': p.get('realized_profit'), 'unrealized': p.get('unrealized_profit'),
+               'buy_avg': p.get('buyAvg'), 'sell_avg': p.get('sellAvg')}
+        prev = out.get(sym)
+        if prev is not None:                      # two allowed products of one symbol: add them up
+            for k in ('net_qty', 'realized', 'unrealized'):
+                row[k] = float(prev.get(k) or 0) + float(row.get(k) or 0)
+            row['net_qty'] = int(row['net_qty'])
+        out[sym] = row
+    return out
+
+
+def fetch_positions(app_id: str, access_token: str, *, products=INTRADAY_PRODUCTS) -> dict:
+    """{bare symbol -> {net_qty, last_price, realized, unrealized}} from today's net positions, for the given
+    product types only (default: the intraday products). Read-only. `realized`/`unrealized` are the broker's
+    own P&L for the position (₹), used to reconcile live P&L against FYERS instead of recomputing it."""
+    return _positions_by_symbol(_read_positions(app_id, access_token), products)
+
+
+def fetch_delivery_holdings(app_id: str, access_token: str) -> dict:
+    """{NSE:XXX-EQ -> shares} the user holds for DELIVERY at the broker: demat + T1 holdings (FYERS
+    `holdings`, per row start-of-day `quantity`) plus today's net CNC position (bought minus sold today). Read-only; for the swing strategy.
+    Field names from fyers.in/api-docs/v3/api/account/holdings (rows: symbol, quantity, remainingQuantity,
+    qty_t1, holdingType HLD|T1)."""
+    # NOT protective: a swing read must never bypass an open breaker the way the intraday stop/exit path may.
+    fy = _model(app_id, access_token)
+    resp = _call('holdings', app_id, fy.holdings, protective=False, retries=0)
+    if not isinstance(resp, dict) or resp.get('s') not in ('ok', 'no_data'):
+        raise OrderError(str((resp or {}).get('message', 'holdings failed'))[:160])
+    out: dict = {}
+    for h in (resp.get('holdings') or []):
+        sym = str(h.get('symbol') or '')
+        if not sym:
+            continue
+        # Start-of-day `quantity`, NOT remainingQuantity: the docs define remainingQuantity as quantity minus what
+        # was sold today, and today's sells are already in the CNC net position added below (counting them in
+        # both would subtract a same-day sale twice). qty_t1 is not added: T1 shares are listed as their own
+        # rows (holdingType 'T1') - unverified against a real account.
+        q = h.get('quantity', 0)
+        try:
+            out[sym] = out.get(sym, 0) + int(q or 0)
+        except (TypeError, ValueError):
+            continue
+    for bare_sym, p in _positions_by_symbol(_read_positions(app_id, access_token, protective=False),
+                                            DELIVERY_PRODUCTS).items():
+        sym = f'NSE:{bare_sym}-EQ'
+        out[sym] = out.get(sym, 0) + int(p.get('net_qty') or 0)
+    return {k: v for k, v in out.items() if v > 0}
+
+
+_HIST_STATUS = {'executed': 'filled', 'traded': 'filled', 'filled': 'filled', 'rejected': 'rejected',
+                'cancelled': 'cancelled', 'canceled': 'cancelled', 'expired': 'cancelled'}
+_TRADED_QTY_KEYS = ('tradedQty', 'tradedqty', 'filledQty', 'filled_qty')
+
+
+def _history_status(raw) -> str | None:
+    """A FYERS order status as text ('Executed', 'Rejected', ...) or as the order-book code (1 cancelled,
+    2 filled, 4/6 pending, 5 rejected, 7 expired) -> filled | rejected | cancelled | pending; None when it is
+    not recognised."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int) or (isinstance(raw, str) and raw.strip().isdigit()):
+        return _FY_STATUS.get(int(raw))
+    return _HIST_STATUS.get(str(raw or '').strip().lower())
+
+
+def fetch_order_history(app_id: str, access_token: str, *, symbol: str, from_date: str, to_date: str) -> dict:
+    """{broker order id -> {status, traded_qty, traded_price}} for `symbol` between two dates (YYYY-MM-DD),
+    from FYERS Order History (SDK fyersModel.orderhistory; docs fyers.in/api-docs/v3/api/reports/order-history:
+    list under 'data'; per row id_fyers, status as a string e.g. 'Executed' / 'Rejected' / 'Cancelled',
+    tradedQty (the sample spells it tradedqty), traded_price). Rows carry NO orderTag, so an order can only be
+    matched by the id the broker returned. Unlike the order book, this covers past days. Read-only.
+    status is None when it is not recognised, and traded_qty is None when the row has no traded-quantity
+    field: the caller must not settle an order on either. Field names from the docs only - not yet checked
+    against a real account, hence the defensive reads."""
+    fy = _model(app_id, access_token)
+    data = {'symbol': symbol, 'from_date': from_date, 'to_date': to_date, 'page_no': 1, 'page_size': 100,
+            'segment_type': '1', 'exchange_type': '0', 'status': '0'}
+    resp = _call('order_history', app_id, lambda: fy.orderhistory(data=data), retries=0)
+    if not isinstance(resp, dict) or resp.get('s') not in ('ok', 'no_data'):
+        raise OrderError(str((resp or {}).get('message', 'order history failed'))[:160])
+    out = {}
+    for r in (resp.get('data') or []):
+        if not isinstance(r, dict):
+            continue
+        oid = str(r.get('id_fyers') or r.get('id') or '')
+        if not oid:
+            continue
+        key = next((k for k in _TRADED_QTY_KEYS if r.get(k) is not None), None)
+        px = r.get('traded_price', r.get('tradedPrice'))
+        try:
+            out[oid] = {'status': _history_status(r.get('status')),
+                        'traded_qty': int(r[key]) if key else None,
+                        'traded_price': float(px) if px else None}
+        except (TypeError, ValueError):
+            continue
     return out
 
 
@@ -762,6 +908,35 @@ def fetch_funds(app_id: str, access_token: str, *, max_age: float | None = None)
     return val
 
 
+def fetch_day_capital(app_id: str, access_token: str) -> tuple[float, str]:
+    """The account's trading capital for TODAY from FYERS funds (docs: https://fyers.in/api-docs/v3/api/account/funds/,
+    rows `fund_limit[]` = {id, title, equityAmount, commodityAmount}; look rows up by title, as the docs advise):
+      "Limit at start of the day" (id 9)  - "cash balance at the start of the day"  <- used
+      "Clear Balance" (id 3)              - cash in the ledger, EXCLUDING pledged collateral
+    Neither "Total Balance" (id 1) nor "Available Balance" (id 10 = Total - Utilized) is used: both include
+    pledged collateral, which is not cash. A cash figure of 0 or less is returned as 0 (no intraday trading
+    that day), not replaced by a figure that holds collateral.
+    Returns (amount, which figure). Not cached here: the caller stores one value per day.
+    Raises OrderError when the broker can't be read or shows neither cash row."""
+    fy = _model(app_id, access_token)
+    resp = _call('funds', app_id, fy.funds)
+    if not isinstance(resp, dict) or resp.get('s') != 'ok':
+        raise OrderError(str((resp or {}).get('message', 'funds lookup failed'))[:160])
+    found = {}
+    for r in resp.get('fund_limit') or []:
+        title = (r.get('title') or '').strip().lower()
+        amt = r.get('equityAmount', r.get('amount'))
+        try:
+            found[title] = float(amt)
+        except (TypeError, ValueError):
+            continue
+    for want in ('limit at start of the day', 'clear balance'):
+        val = found.get(want)
+        if val is not None:
+            return round(max(0.0, val), 2), want
+    raise OrderError('Could not read the account cash balance from the broker.')
+
+
 # Broker-sourced P&L (#9/#10): realized + unrealized + net straight from FYERS, so live insights are the
 # broker's truth, not our recomputation. Quota-bounded: the ENGINE warms this (one positions call per TTL
 # window via broker_pnl_snapshot); the WEB reads broker_pnl_cached, which makes NO broker call.
@@ -800,7 +975,8 @@ def _pnl_cache_set(app_id: str, snap: dict, ttl: float) -> None:
 
 
 def broker_pnl_snapshot(app_id: str, access_token: str, *, max_age: float | None = None) -> dict:
-    """Portfolio P&L from FYERS: {realized, unrealized, total, ts, per_symbol}. Reads net positions ONCE
+    """INTRADAY P&L from FYERS (intraday product rows only; swing CNC positions are excluded):
+    {realized, unrealized, total, ts, per_symbol}. Reads net positions ONCE
     (governed) and caches the result (Valkey, shared across pods) for `max_age` seconds. Called by the
     ENGINE to warm the cache. Raises OrderError if the broker read fails and nothing is cached."""
     ttl = _PNL_TTL if max_age is None else max_age

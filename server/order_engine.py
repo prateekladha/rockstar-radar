@@ -679,13 +679,39 @@ def _day_pnl(db: Session, user: User, pm: dict) -> float:
 
 
 def _realized_today(db: Session, user: User) -> float:
-    """Today's REALISED auto P&L (closed-today auto/auto_smc orders only — no open mark-to-market).
-    Paper-capital realism input for `_effective_capital`."""
+    """Today's REALISED auto P&L in the book the user is trading now (closed-today auto/auto_smc orders, no
+    open mark-to-market): live P&L for a live account, paper for paper, practice simulation apart. Added to
+    the morning capital by `_effective_capital` - paper or practice profits must never size real trades."""
     from radar.utils import now_ist
     today = now_ist().date()
+    sim = 1 if getattr(user, 'sim_enabled', 0) else 0
+    mode = 'live' if (_is_live(user)) else 'paper'
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from radar.utils import IST
+    lo = _dt(today.year, today.month, today.day, tzinfo=IST).astimezone(_tz.utc).replace(tzinfo=None)
     return sum((o.pnl or 0.0) for o in db.query(Order).filter(
-        Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')), Order.status == 'closed').all()
-        if _ist_date(o.closed_at) == today)
+        Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')), Order.status == 'closed',
+        Order.sim == sim, Order.mode == mode, Order.closed_at >= lo, Order.closed_at < lo + _td(days=1)).all())
+
+
+def _is_live(u: User) -> bool:
+    return getattr(u, 'trading_mode', 'paper') == 'live' and not getattr(u, 'sim_enabled', 0)
+
+
+def _NO_FIGURE_WHY(u: User) -> str:
+    """Why there is no account figure to trade from today, in the user's terms."""
+    if _is_live(u):
+        return "Today's account figure has not been read from FYERS yet (log in), so no live trade is placed."
+    return 'Your paper account could not be valued just now (swing holdings unreadable), so no trade is placed.'
+
+
+def _trading_capital(db: Session, u: User, sdata: dict, cfg: dict, *, for_loss_limit: bool = False):
+    """Today's INTRADAY capital for the account - the one figure risk per trade, position size and the daily
+    loss limit are worked out from. See server/capital.py: one account, one capital; intraday is the cash left
+    after the swing share. Read-only here (the morning figure is taken by capital.refresh_all at the start of
+    the pass). None = live account with no figure yet: no new trades."""
+    from . import capital
+    return capital.intraday_capital(db, u, cfg, for_loss_limit=for_loss_limit)
 
 
 def _effective_capital(db: Session, user: User, base: float, sdata: dict, cfg: dict) -> float:
@@ -816,6 +842,7 @@ def _place_auto_order(db: Session, u: User, *, symbol, side, qty, entry, stop, t
             _ENTRY_COOLDOWN[(u.id, watchpins.bare(symbol))] = _time.time()
         db.commit()
     elif semi:   # #1: ping the user on Telegram that a signal is waiting for their Confirm (best-effort)
+        db.commit()                     # saved first: a ping must never announce an order that was undone
         try:
             from . import notifications
             notifications.notify_awaiting(
@@ -958,212 +985,224 @@ def _auto_trade(db: Session) -> int:
     bag: dict = {}                 # P3: why each signal was / was not traded this pass
     _load_verdicts(db, today)
     for u in users:
+        # Each user on their own: the users before this one are saved first, so an error in this user's
+        # pass is undone without touching anyone else's entries, and the users after still get theirs.
+        db.commit()
         try:
-            st = scanners.radar_state(db, u)
-        except Exception:
-            continue
-        if st.get('data_mode') != 'live':
-            continue
-        # Once a one-pass sim session has ended, the state is frozen — don't keep re-entering a symbol
-        # that's stuck in RETEST_READY. (Exits are moot too: no new opposite signals appear; the
-        # session-end square-off closes anything still open.)
-        sim_closed = bool(u.sim_enabled and st.get('session_closed'))
-        rows = st.get('all') or []
-        price_map = {watchpins.bare(r['symbol']): r.get('price') for r in rows if r.get('symbol')}
-        auto_ok = _auto_universe(rows, cfg)   # the most heavily traded names of today's scan
-        open_auto = {watchpins.bare(o.symbol): o for o in db.query(Order)
-                     .filter_by(user_id=u.id, source='auto', status='open').all()}
-        pending_auto = {watchpins.bare(o.symbol) for o in db.query(Order)
-                        .filter(Order.user_id == u.id, Order.source == 'auto',
-                                Order.status.in_(('pending', 'awaiting'))).all()}
-        sdata = user_settings(u.settings.data if u.settings else None)
-        orb_mode = _exec_mode(u, sdata, cfg, 'orb')
-        if orb_mode == 'manual':
-            _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, 'CONFIRMED'), 'manual',
-                         'ORB is set to manual in your settings, so the engine places no ORB trades.')
-            continue   # user trades ORB manually — the engine doesn't generate ORB orders
-        entries_off = (_entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled))
-                       or _before_session_open(sdata, cfg, sim=bool(u.sim_enabled))
-                       or _in_no_entry_window(sdata, cfg, sim=bool(u.sim_enabled)))
-        capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
-        risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
-        capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # paper: + today's realised P&L
-        max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
-        # Which signal status this user wants to auto-enter on. RETEST_READY (default) = the safer
-        # double-confirmation; CONFIRMED = the aggressive, earlier trigger (fires on the breakout
-        # itself, so stocks that never retest still trade).
-        trigger = str(sdata.get('auto_trade_trigger',
-                      cfg.get('auto_trade_trigger', 'RETEST_READY')) or 'RETEST_READY').upper()
-        if trigger not in ('RETEST_READY', 'CONFIRMED'):
-            trigger = 'RETEST_READY'
-        # Parity gates (real-money replica). Sim is accelerated practice — real buying power is
-        # irrelevant there, so it bypasses the margin gate and keeps flowing.
-        if u.sim_enabled:
-            app_id = token = None
-            committed, blocked_manual, gate_on = 0.0, set(), False
-        else:
-            ctx = _parity_ctx(db, u, cfg)
-            if ctx is None:
-                _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, trigger), 'no_broker',
-                             'Your broker login is not available, so margin cannot be checked and no '
-                             'new trade is placed.')
-                continue   # margin gate on but can't read broker -> skip this user's real auto entries
-            app_id, token, committed, blocked_manual = ctx
-            gate_on = True
-        margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
-        # Don't re-enter a symbol that already took a STOP (~ -1R) today — the GROWW case: ORB entered,
-        # stopped out, then re-entered the SAME setup (identical 225.6->226.17) and stopped again, two
-        # -1.25R losers. Mirrors the SMC block (smc_block_reentry_after_stop). Config-gated (default on).
-        # Sim re-enters freely so trades keep flowing while watching.
-        stopped_today: set[str] = set()
-        if not u.sim_enabled and bool(cfg.get('orb_block_reentry_after_stop', True)):
-            for so in (db.query(Order)
-                       .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
-                               Order.status == 'closed').all()):
-                if (so.result_r is not None and so.result_r <= -0.9
-                        and so.closed_at and so.closed_at.date() == now_ist().date()):
-                    stopped_today.add(watchpins.bare(so.symbol))
-        # Account-level safety net (kill-switch + portfolio caps). On a daily-loss breach, flatten first;
-        # then block all NEW entries for this user. All knobs default off.
-        blocked, block_reason, flatten = _account_gate(db, u, sdata, cfg, capital, price_map)
-        # (the flatten itself is done once per pass by _loss_guard; here the breach only blocks new entries)
-        if blocked:
-            _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, trigger), 'account',
-                         f'New trades are blocked for your account: {block_reason or "account limit reached"}.')
-            continue
-        cap_eff = capital_eff   # ORB sizes and funds against the user's full capital
-        slots = _slots_left(db, u, sdata, cfg)   # re-checked per order: the gate above runs once per pass
-        for r in rows:
-            state = r.get('state')
-            if trigger == 'CONFIRMED':
-                # Enter on the breakout confirmation OR a later retest, whichever comes first
-                # (one entry per symbol/day still prevents a double). A CONFIRMED entry must be
-                # REST-validated (never a provisional WS signal the engine may retract) and still
-                # fresh — otherwise we'd open on a stale breakout at a stale price.
-                if state not in ('CONFIRMED', 'RETEST_READY'):
-                    continue
-                if state == 'CONFIRMED':
-                    if r.get('provisional'):
-                        continue
-                    age = r.get('signal_age_sec')
-                    if age is None or age > fresh_sec:
-                        continue
-            else:
-                if state != 'RETEST_READY':
-                    continue
-            side = r.get('side')
-            sym = watchpins.bare(r.get('symbol') or '')
-            entry, stop, target = r.get('entry'), r.get('stop'), r.get('target')
-            if not sym or side not in ('LONG', 'SHORT') or not entry or not stop:
-                _verdict(bag, u.id, 'orb', sym, side, 'no_levels',
-                         'The signal has no entry and stop to trade from.')
+            try:
+                st = scanners.radar_state(db, u)
+            except Exception:
                 continue
-            pos = open_auto.get(sym)
-            if pos is not None:
-                _verdict(bag, u.id, 'orb', sym, side, 'in_position', 'Already in a position on this stock.')
-                # Existing position + a new signal on the same stock. Opposite side = reversal/exit
-                # opportunity -> exit now at the live price. Same side = already in, nothing to do.
-                if pos.side != side and pos.mode == 'live':
-                    # LIVE: the exit is a real order; the row closes when the broker confirms the fill.
-                    if not pos.exit_order_id and _exit_live(db, u, app_id, token, pos, 'reversal'):
+            if st.get('data_mode') != 'live':
+                continue
+            # Once a one-pass sim session has ended, the state is frozen — don't keep re-entering a symbol
+            # that's stuck in RETEST_READY. (Exits are moot too: no new opposite signals appear; the
+            # session-end square-off closes anything still open.)
+            sim_closed = bool(u.sim_enabled and st.get('session_closed'))
+            rows = st.get('all') or []
+            price_map = {watchpins.bare(r['symbol']): r.get('price') for r in rows if r.get('symbol')}
+            auto_ok = _auto_universe(rows, cfg)   # the most heavily traded names of today's scan
+            open_auto = {watchpins.bare(o.symbol): o for o in db.query(Order)
+                         .filter_by(user_id=u.id, source='auto', status='open').all()}
+            pending_auto = {watchpins.bare(o.symbol) for o in db.query(Order)
+                            .filter(Order.user_id == u.id, Order.source == 'auto',
+                                    Order.status.in_(('pending', 'awaiting'))).all()}
+            sdata = user_settings(u.settings.data if u.settings else None)
+            orb_mode = _exec_mode(u, sdata, cfg, 'orb')
+            if orb_mode == 'manual':
+                _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, 'CONFIRMED'), 'manual',
+                             'ORB is set to manual in your settings, so the engine places no ORB trades.')
+                continue   # user trades ORB manually — the engine doesn't generate ORB orders
+            entries_off = (_entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled))
+                           or _before_session_open(sdata, cfg, sim=bool(u.sim_enabled))
+                           or _in_no_entry_window(sdata, cfg, sim=bool(u.sim_enabled)))
+            capital = _trading_capital(db, u, sdata, cfg)        # today's intraday slice (server/capital.py)
+            no_figure = capital is None       # no NEW entries without it; reversal exits below still run
+            capital = capital or 0.0
+            risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
+            capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # + today's realised P&L
+            max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
+            # Which signal status this user wants to auto-enter on. RETEST_READY (default) = the safer
+            # double-confirmation; CONFIRMED = the aggressive, earlier trigger (fires on the breakout
+            # itself, so stocks that never retest still trade).
+            trigger = str(sdata.get('auto_trade_trigger',
+                          cfg.get('auto_trade_trigger', 'RETEST_READY')) or 'RETEST_READY').upper()
+            if trigger not in ('RETEST_READY', 'CONFIRMED'):
+                trigger = 'RETEST_READY'
+            # Parity gates (real-money replica). Sim is accelerated practice — real buying power is
+            # irrelevant there, so it bypasses the margin gate and keeps flowing.
+            if u.sim_enabled:
+                app_id = token = None
+                committed, blocked_manual, gate_on = 0.0, set(), False
+            else:
+                ctx = _parity_ctx(db, u, cfg)
+                if ctx is None:
+                    _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, trigger), 'no_broker',
+                                 'Your broker login is not available, so margin cannot be checked and no '
+                                 'new trade is placed.')
+                    continue   # margin gate on but can't read broker -> skip this user's real auto entries
+                app_id, token, committed, blocked_manual = ctx
+                gate_on = True
+            margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
+            # Don't re-enter a symbol that already took a STOP (~ -1R) today — the GROWW case: ORB entered,
+            # stopped out, then re-entered the SAME setup (identical 225.6->226.17) and stopped again, two
+            # -1.25R losers. Mirrors the SMC block (smc_block_reentry_after_stop). Config-gated (default on).
+            # Sim re-enters freely so trades keep flowing while watching.
+            stopped_today: set[str] = set()
+            if not u.sim_enabled and bool(cfg.get('orb_block_reentry_after_stop', True)):
+                for so in (db.query(Order)
+                           .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
+                                   Order.status == 'closed').all()):
+                    if (so.result_r is not None and so.result_r <= -0.9
+                            and so.closed_at and so.closed_at.date() == now_ist().date()):
+                        stopped_today.add(watchpins.bare(so.symbol))
+            # Account-level safety net (kill-switch + portfolio caps). On a daily-loss breach, flatten first;
+            # then block all NEW entries for this user. All knobs default off.
+            blocked, block_reason, flatten = _account_gate(db, u, sdata, cfg, capital, price_map)
+            # (the flatten itself is done once per pass by _loss_guard; here the breach only blocks new entries)
+            if blocked:
+                _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, trigger), 'account',
+                             f'New trades are blocked for your account: {block_reason or "account limit reached"}.')
+                continue
+            cap_eff = capital_eff   # ORB sizes and funds against the user's full capital
+            slots = _slots_left(db, u, sdata, cfg)   # re-checked per order: the gate above runs once per pass
+            for r in rows:
+                state = r.get('state')
+                if trigger == 'CONFIRMED':
+                    # Enter on the breakout confirmation OR a later retest, whichever comes first
+                    # (one entry per symbol/day still prevents a double). A CONFIRMED entry must be
+                    # REST-validated (never a provisional WS signal the engine may retract) and still
+                    # fresh — otherwise we'd open on a stale breakout at a stale price.
+                    if state not in ('CONFIRMED', 'RETEST_READY'):
+                        continue
+                    if state == 'CONFIRMED':
+                        if r.get('provisional'):
+                            continue
+                        age = r.get('signal_age_sec')
+                        if age is None or age > fresh_sec:
+                            continue
+                else:
+                    if state != 'RETEST_READY':
+                        continue
+                side = r.get('side')
+                sym = watchpins.bare(r.get('symbol') or '')
+                entry, stop, target = r.get('entry'), r.get('stop'), r.get('target')
+                if not sym or side not in ('LONG', 'SHORT') or not entry or not stop:
+                    _verdict(bag, u.id, 'orb', sym, side, 'no_levels',
+                             'The signal has no entry and stop to trade from.')
+                    continue
+                pos = open_auto.get(sym)
+                if pos is not None:
+                    _verdict(bag, u.id, 'orb', sym, side, 'in_position', 'Already in a position on this stock.')
+                    # Existing position + a new signal on the same stock. Opposite side = reversal/exit
+                    # opportunity -> exit now at the live price. Same side = already in, nothing to do.
+                    if pos.side != side and pos.mode == 'live':
+                        # LIVE: the exit is a real order; the row closes when the broker confirms the fill.
+                        if not pos.exit_order_id and _exit_live(db, u, app_id, token, pos, 'reversal'):
+                            changed += 1
+                    elif pos.side != side:
+                        px = price_map.get(sym) or entry
+                        px = _apply_slippage(px, pos.side, cfg.get('paper_slippage_bps', 0), 'exit')
+                        px, _ = _exit_capped_at_stop(pos, px)   # never realise worse than the protective stop
+                        mark_closed(pos, px, note='Auto exit — opposite (reversal) signal on the stock.',
+                                    reason='reversal')
+                        del open_auto[sym]
                         changed += 1
-                elif pos.side != side:
-                    px = price_map.get(sym) or entry
-                    px = _apply_slippage(px, pos.side, cfg.get('paper_slippage_bps', 0), 'exit')
-                    px, _ = _exit_capped_at_stop(pos, px)   # never realise worse than the protective stop
-                    mark_closed(pos, px, note='Auto exit — opposite (reversal) signal on the stock.',
-                                reason='reversal')
-                    del open_auto[sym]
+                    continue
+                # Session-end entry cutoff: stop opening NEW positions at/after `new_trade_cutoff`
+                # (default 14:30). Exits above (reversal) and the stop/target/square-off passes are
+                # unaffected — only fresh entries are blocked.
+                if no_figure:
+                    _verdict(bag, u.id, 'orb', sym, side, 'no_broker', _NO_FIGURE_WHY(u))
+                    continue
+                if entries_off:
+                    _verdict(bag, u.id, 'orb', sym, side, 'entry_hours',
+                             'Outside the hours when new trades are opened (new entries stop at '
+                             f"{sdata.get('new_trade_cutoff') or cfg.get('new_trade_cutoff', '14:30')}).")
+                    continue
+                # A signal is entered when it appears, not hours later at a price from the past: the same
+                # 5-minute window the radar shows ("entry window closed") and the same thing the backtest
+                # assumes (entry on the signal bar). Practice simulation runs on an accelerated clock and
+                # re-enters by design, so it is exempt. An unknown age (no timestamp) is not blocked.
+                if _retest_too_old(r, fresh_sec, sim=bool(u.sim_enabled)):
+                    # Only a signal that was otherwise still enterable AND never traded is worth a line: one we
+                    # already tried, already traded today, or may not trade anyway was not "skipped for age".
+                    if not (_skip_already_logged(u.id, r, today)       # cheap check first: no query once logged
+                            or sym in pending_auto or sym in blocked_manual or sym in stopped_today
+                            or (auto_ok is not None and sym not in auto_ok)
+                            or _trades_today(db, u.id, sym, today) > 0):
+                        _log_skipped_old(u.id, r, fresh_sec, price_map.get(sym), today)
+                    if (u.id, 'orb', sym) not in bag and _VERDICTS_SAVED.get((u.id, today, 'orb', sym)) is None:
+                        # only when nothing more specific is on record for this signal (e.g. "not in the list")
+                        _verdict(bag, u.id, 'orb', sym, side, 'too_old',
+                                 f"The signal is {int((r.get('signal_age_sec') or 0) // 60)} minutes old; a trade is "
+                                 f'only opened within {fresh_sec // 60} minutes of the signal.')
+                    continue
+                # No open position: don't double-enter. Real trading = one entry per symbol/day; the
+                # simulation may re-enter each cycle (after the prior position closed) so trades keep
+                # flowing while you watch — but NOT after the session has ended.
+                if sim_closed:
+                    continue
+                if sym in pending_auto or sym in blocked_manual or sym in stopped_today:
+                    _verdict(bag, u.id, 'orb', sym, side,
+                             'pending' if sym in pending_auto else 'manual_position' if sym in blocked_manual else 'stopped_today',
+                             'An order for this stock is already waiting.' if sym in pending_auto
+                             else 'You already hold this stock from a manual trade.' if sym in blocked_manual
+                             else 'This stock already hit its stop today; it is not re-entered the same day.')
+                    continue
+                if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
+                    _verdict(bag, u.id, 'orb', sym, side, 'max_trades',
+                             'The limit of trades per stock per day has been reached for this stock.')
+                    continue
+                if auto_ok is not None and sym not in auto_ok and not u.sim_enabled:
+                    _verdict(bag, u.id, 'orb', sym, side, 'not_in_list',
+                             f"Outside today's auto-trade list (the {int(cfg.get('orb_auto_top_n', 0) or 0)} most "
+                             'heavily traded stocks in the scan). You can still trade it by hand.')
+                    continue   # outside the auto-trade list: the signal still shows on the radar for a manual trade
+                # ORB EXIT RULE: no profit target. The signal's target was used only to qualify the setup (the
+                # scanner's reward:risk gate); the trade itself ends at its stop or at the close-everything time.
+                # Net of costs this beat every fixed-target variant in BOTH halves of the 48-session backtest
+                # (tools/backtest_net.py --variant "...:orb_stop_beyond_liquidity=true,hold_to_close=true").
+                target = None
+                rps = abs(entry - stop)
+                qty = int(floor(max_risk / rps)) if (max_risk and rps) else 0
+                qty = _cap_qty(qty, entry, cap_eff, cfg)   # don't let one tight-stop trade eat the budget
+                if qty < 1:
+                    _verdict(bag, u.id, 'orb', sym, side, 'size',
+                             'Your risk per trade is too small to buy even one share at this stop distance.')
+                    continue
+                if slots is not None and slots <= 0:
+                    _no_slot(bag, u.id, 'orb', sym, side, sdata, cfg)
+                    continue
+                margin_used = None
+                if gate_on:
+                    margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
+                                              fy_symbol=_fy_symbol(r.get('symbol')), qty=qty, entry=entry,
+                                              turnover_cr=r.get('turnover_cr'), committed=committed,
+                                              paper_capital=cap_eff, margin_cap=margin_cap)
+                    if margin_used is None:
+                        _verdict(bag, u.id, 'orb', sym, side, 'margin',
+                                 'Not enough free capital for the margin this trade needs (or the stock has no '
+                                 'intraday leverage, or the order is too large for its daily turnover).')
+                        continue   # not fundable / no intraday leverage / too illiquid -> skip
+                    committed += margin_used
+                o = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
+                                      target=target, order_type='market', source='auto',
+                                      margin_used=margin_used, note=f'Auto trade — algo {state} ({today}).',
+                                      sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=orb_mode)
+                if o is not None and o.status != 'rejected':
+                    pending_auto.add(sym)
+                    if slots is not None:
+                        slots -= 1
                     changed += 1
-                continue
-            # Session-end entry cutoff: stop opening NEW positions at/after `new_trade_cutoff`
-            # (default 14:30). Exits above (reversal) and the stop/target/square-off passes are
-            # unaffected — only fresh entries are blocked.
-            if entries_off:
-                _verdict(bag, u.id, 'orb', sym, side, 'entry_hours',
-                         'Outside the hours when new trades are opened (new entries stop at '
-                         f"{sdata.get('new_trade_cutoff') or cfg.get('new_trade_cutoff', '14:30')}).")
-                continue
-            # A signal is entered when it appears, not hours later at a price from the past: the same
-            # 5-minute window the radar shows ("entry window closed") and the same thing the backtest
-            # assumes (entry on the signal bar). Practice simulation runs on an accelerated clock and
-            # re-enters by design, so it is exempt. An unknown age (no timestamp) is not blocked.
-            if _retest_too_old(r, fresh_sec, sim=bool(u.sim_enabled)):
-                # Only a signal that was otherwise still enterable AND never traded is worth a line: one we
-                # already tried, already traded today, or may not trade anyway was not "skipped for age".
-                if not (_skip_already_logged(u.id, r, today)       # cheap check first: no query once logged
-                        or sym in pending_auto or sym in blocked_manual or sym in stopped_today
-                        or (auto_ok is not None and sym not in auto_ok)
-                        or _trades_today(db, u.id, sym, today) > 0):
-                    _log_skipped_old(u.id, r, fresh_sec, price_map.get(sym), today)
-                if (u.id, 'orb', sym) not in bag and _VERDICTS_SAVED.get((u.id, today, 'orb', sym)) is None:
-                    # only when nothing more specific is on record for this signal (e.g. "not in the list")
-                    _verdict(bag, u.id, 'orb', sym, side, 'too_old',
-                             f"The signal is {int((r.get('signal_age_sec') or 0) // 60)} minutes old; a trade is "
-                             f'only opened within {fresh_sec // 60} minutes of the signal.')
-                continue
-            # No open position: don't double-enter. Real trading = one entry per symbol/day; the
-            # simulation may re-enter each cycle (after the prior position closed) so trades keep
-            # flowing while you watch — but NOT after the session has ended.
-            if sim_closed:
-                continue
-            if sym in pending_auto or sym in blocked_manual or sym in stopped_today:
-                _verdict(bag, u.id, 'orb', sym, side,
-                         'pending' if sym in pending_auto else 'manual_position' if sym in blocked_manual else 'stopped_today',
-                         'An order for this stock is already waiting.' if sym in pending_auto
-                         else 'You already hold this stock from a manual trade.' if sym in blocked_manual
-                         else 'This stock already hit its stop today; it is not re-entered the same day.')
-                continue
-            if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
-                _verdict(bag, u.id, 'orb', sym, side, 'max_trades',
-                         'The limit of trades per stock per day has been reached for this stock.')
-                continue
-            if auto_ok is not None and sym not in auto_ok and not u.sim_enabled:
-                _verdict(bag, u.id, 'orb', sym, side, 'not_in_list',
-                         f"Outside today's auto-trade list (the {int(cfg.get('orb_auto_top_n', 0) or 0)} most "
-                         'heavily traded stocks in the scan). You can still trade it by hand.')
-                continue   # outside the auto-trade list: the signal still shows on the radar for a manual trade
-            # ORB EXIT RULE: no profit target. The signal's target was used only to qualify the setup (the
-            # scanner's reward:risk gate); the trade itself ends at its stop or at the close-everything time.
-            # Net of costs this beat every fixed-target variant in BOTH halves of the 48-session backtest
-            # (tools/backtest_net.py --variant "...:orb_stop_beyond_liquidity=true,hold_to_close=true").
-            target = None
-            rps = abs(entry - stop)
-            qty = int(floor(max_risk / rps)) if (max_risk and rps) else 0
-            qty = _cap_qty(qty, entry, cap_eff, cfg)   # don't let one tight-stop trade eat the budget
-            if qty < 1:
-                _verdict(bag, u.id, 'orb', sym, side, 'size',
-                         'Your risk per trade is too small to buy even one share at this stop distance.')
-                continue
-            if slots is not None and slots <= 0:
-                _no_slot(bag, u.id, 'orb', sym, side, sdata, cfg)
-                continue
-            margin_used = None
-            if gate_on:
-                margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
-                                          fy_symbol=_fy_symbol(r.get('symbol')), qty=qty, entry=entry,
-                                          turnover_cr=r.get('turnover_cr'), committed=committed,
-                                          paper_capital=cap_eff, margin_cap=margin_cap)
-                if margin_used is None:
-                    _verdict(bag, u.id, 'orb', sym, side, 'margin',
-                             'Not enough free capital for the margin this trade needs (or the stock has no '
-                             'intraday leverage, or the order is too large for its daily turnover).')
-                    continue   # not fundable / no intraday leverage / too illiquid -> skip
-                committed += margin_used
-            o = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
-                                  target=target, order_type='market', source='auto',
-                                  margin_used=margin_used, note=f'Auto trade — algo {state} ({today}).',
-                                  sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=orb_mode)
-            if o is not None and o.status != 'rejected':
-                pending_auto.add(sym)
-                if slots is not None:
-                    slots -= 1
-                changed += 1
-                _verdict(bag, u.id, 'orb', sym, side, 'placed' if o.status != 'awaiting' else 'awaiting',
-                         'Trade placed.' if o.status != 'awaiting' else 'Waiting for you to confirm the trade.')
-            else:
-                _verdict(bag, u.id, 'orb', sym, side, 'not_placed',
-                         'The order could not be placed (see the Trades page for the reason).')
+                    _verdict(bag, u.id, 'orb', sym, side, 'placed' if o.status != 'awaiting' else 'awaiting',
+                             'Trade placed.' if o.status != 'awaiting' else 'Waiting for you to confirm the trade.')
+                else:
+                    _verdict(bag, u.id, 'orb', sym, side, 'not_placed',
+                             'The order could not be placed (see the Trades page for the reason).')
+        except Exception as e:
+            db.rollback()
+            print(f'[order-engine] ORB entries skipped for user {u.id}: {type(e).__name__}: {e}')
     if changed:
         db.commit()
     _save_verdicts(db, today, bag)
@@ -1190,223 +1229,240 @@ def _auto_trade_smc(db: Session) -> int:
     changed = 0
     bag: dict = {}                 # P3: why each SMC setup was / was not traded this pass
     for u in users:
-        sdata = user_settings(u.settings.data if u.settings else None)
-        smc_mode = _exec_mode(u, sdata, cfg, 'smc')
-        if smc_mode == 'manual':
-            continue   # user trades SMC manually — the engine doesn't generate SMC orders
-        # Session-end entry cutoff (default 14:30): SMC is entry-only here (stop/target/square-off
-        # handle exits), so past the cutoff there is nothing to do for this user.
-        if _entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled)):
-            continue
-        # Pre-open auction (09:00-09:15): no continuous trading, so no tradeable price yet. Don't open
-        # SMC on indicative auction prints (its current-price trigger has no opening-range floor).
-        if _before_session_open(sdata, cfg, sim=bool(u.sim_enabled)):
-            continue
-        # Opening-settle: hold SMC entries until the range settles (default 09:30) — the first minutes
-        # whipsaw and fired 7 correlated shorts on the opening candles.
-        if _before_smc_settle(sdata, cfg, sim=bool(u.sim_enabled)):
-            continue
+        # Each user on their own: the users before this one are saved first, so an error in this user's
+        # pass is undone without touching anyone else's entries, and the users after still get theirs.
+        db.commit()
         try:
-            st = scanners.radar_state(db, u)
-        except Exception:
-            continue
-        if st.get('data_mode') != 'live':
-            continue
-        if u.sim_enabled and st.get('session_closed'):
-            continue   # frozen one-pass sim — stop re-entering
-        try:
-            min_score = int(sdata.get('auto_trade_smc_min_score',
-                                      cfg.get('auto_trade_smc_min_score', 80)) or 80)
-        except (TypeError, ValueError):
-            min_score = 80
-        capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
-        risk_pct = _smc_risk_pct(sdata, cfg)
-        capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # paper: + today's realised P&L
-        max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
-        if not max_risk:
-            continue
-        try:
-            opps = (scanners.smc_state(db, u).get('opportunities')) or []
-        except Exception:
-            continue
-        # Live SMC dynamic target (flag smc_dynamic_target, default OFF): as liquidity evolves intraday,
-        # re-aim an OPEN SMC position at the CURRENT nearest opposing liquidity (symmetric — can pull in or
-        # push out). Backtest (faithful min_score=0): SMC -831 -> +2573, the ONLY lever that flips SMC
-        # positive. Thin edge, so watch under paper-live-parity. ORB is deliberately excluded (it cost -19%).
-        if bool(sdata.get('smc_dynamic_target', cfg.get('smc_dynamic_target', False))):
-            # RR floor: dynamic-target may pull the target toward the nearest liquidity, but never so near
-            # that reward:risk (against the structural stop) drops below this. Keeps the stop structural;
-            # just refuses a sub-floor-RR target. Default 1.0 (never aim to make less than you risk).
-            min_rr_dyn = float(sdata.get('smc_dynamic_target_min_rr',
-                                         cfg.get('smc_dynamic_target_min_rr', 1.0)) or 0)
-            opp_by = {watchpins.bare(o.get('symbol') or ''): o for o in opps}
-            tgt_changed = False
-            live_mods: list[Order] = []   # LIVE positions whose broker target leg must be re-aimed
-            for p in (db.query(Order).filter(Order.user_id == u.id, Order.source == 'auto_smc',
-                                              Order.status == 'open').all()):
-                if getattr(p, 'target_locked', 0):
-                    continue   # the user set this target by hand — never auto-override it
-                o = opp_by.get(watchpins.bare(p.symbol))
-                ref = p.fill_price if p.fill_price is not None else p.entry
-                nt = _smc_dyn_target(o, p.side, ref) if (o and ref) else None
-                if nt and p.stop and min_rr_dyn:
-                    nt = _floor_dyn_target(ref, p.stop, p.side, nt, min_rr_dyn)
-                if nt and p.target != nt and (
-                        (p.side == 'LONG' and nt > ref) or (p.side == 'SHORT' and nt < ref)):
-                    p.target = nt
-                    tgt_changed = True
-                    if p.mode == 'live' and p.target_order_id and not u.sim_enabled:
-                        live_mods.append(p)
-            if tgt_changed:
-                db.commit()
-            # A DB-only target change leaves a LIVE position with its OLD target leg still working at the
-            # broker — so the dynamic target would do nothing for real money. Move the real leg too (#6).
-            if live_mods:
-                _modify_live_targets(db, u, live_mods)
-        # Symbols already held by EITHER auto strategy — never stack the same stock.
-        held = {watchpins.bare(o.symbol) for o in db.query(Order)
-                .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
-                        Order.status.in_(('pending', 'open', 'awaiting'))).all()}
-        # Don't re-enter a symbol that already took a STOP (~ -1R) today: the 2026-11-23 run showed
-        # repeated same-symbol stop-outs (KALYANKJIL ×4 ≈ -₹7.8k, SOLARINDS ×3, …) were the bulk of the
-        # losing bucket. Blocking re-entry after a stop cuts that churn. Config-gated (default on).
-        stopped_today: set[str] = set()
-        if bool(sdata.get('smc_block_reentry_after_stop', cfg.get('smc_block_reentry_after_stop', True))):
-            for so in (db.query(Order)
-                       .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
-                               Order.status == 'closed').all()):
-                if (so.result_r is not None and so.result_r <= -0.9
-                        and so.closed_at and so.closed_at.date() == now_ist().date()):
-                    stopped_today.add(watchpins.bare(so.symbol))
-        # Parity gates (shared with ORB). Sim bypasses the real-margin gate.
-        if u.sim_enabled:
-            app_id = token = None
-            committed, blocked_manual, gate_on = 0.0, set(), False
-        else:
-            ctx = _parity_ctx(db, u, cfg)
-            if ctx is None:
+            sdata = user_settings(u.settings.data if u.settings else None)
+            smc_mode = _exec_mode(u, sdata, cfg, 'smc')
+            if smc_mode == 'manual':
+                continue   # user trades SMC manually — the engine doesn't generate SMC orders
+            # Session-end entry cutoff (default 14:30): SMC is entry-only here (stop/target/square-off
+            # handle exits), so past the cutoff there is nothing to do for this user.
+            if _entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled)):
                 continue
-            app_id, token, committed, blocked_manual = ctx
-            gate_on = True
-        margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
-        smc_capital = capital_eff
-        # Account-level safety net (same gate as ORB). Flatten on a daily-loss breach, then block new SMC
-        # entries for this user. Idempotent with the ORB pass (flatten covers both sources).
-        _pm = _price_map(db, u)
-        _blk, _reason, _flat = _account_gate(db, u, sdata, cfg, capital, _pm)
-        if _flat and not u.sim_enabled:
-            pass   # flatten is owned by _loss_guard
-        if _blk:
-            continue
-        le_on = bool(cfg.get('use_level_engine', False))
-        # Cap NEW SMC entries per pass so a noisy open can't fire a burst of correlated trades at once
-        # (the 7-shorts-at-09:21 case). Default 2; 0 = unlimited. Existing positions aren't affected.
-        new_per_pass = _SMC_MAX_NEW_PER_PASS
-        new_this_pass = 0
-        slots = _slots_left(db, u, sdata, cfg)   # after ORB's orders this pass, which now count
-        for o in opps:
-            if new_per_pass and new_this_pass >= new_per_pass and not u.sim_enabled:
-                break   # per-pass entry budget spent; the rest get another look next tick
+            # Pre-open auction (09:00-09:15): no continuous trading, so no tradeable price yet. Don't open
+            # SMC on indicative auction prints (its current-price trigger has no opening-range floor).
+            if _before_session_open(sdata, cfg, sim=bool(u.sim_enabled)):
+                continue
+            # Opening-settle: hold SMC entries until the range settles (default 09:30) — the first minutes
+            # whipsaw and fired 7 correlated shorts on the opening candles.
+            if _before_smc_settle(sdata, cfg, sim=bool(u.sim_enabled)):
+                continue
             try:
-                score = int(o.get('score') or 0)
-            except (TypeError, ValueError):
-                continue
-            # New logic (use_level_engine ON): the OB-tap trigger + R:R IS the quality gate, so the old
-            # SMC heuristic score is dropped. Flag OFF keeps the legacy `score >= auto_trade_smc_min_score`.
-            if not le_on and score < min_score:
-                continue
-            plan = o.get('trade') or {}
-            # New logic: trade ONLY a real trigger — a fresh order-block tap (plan.confluence True). The
-            # non-trigger watch items carry no ticket and are skipped below (no entry).
-            if le_on and not plan.get('confluence'):
-                continue
-            side = plan.get('side')
-            vsym = watchpins.bare(o.get('symbol') or '')     # P3 verdicts: only for setups with a real trigger
-            entry, stop, target, rr = (plan.get('entry'), plan.get('stop'),
-                                       plan.get('target'), plan.get('rr'))
-            # Let-winners-run: when on, don't cap the position at a fixed target — it rides until the
-            # stop or the session square-off (15:15), the way the trader actually exits. The target is
-            # still computed above for the R:R shown in the note. Default off (fixed target).
-            runner = bool(sdata.get('smc_runner_target', cfg.get('smc_runner_target', False)))
-            if side not in ('LONG', 'SHORT') or not entry or not stop or (not target and not runner):
-                continue
-            # The hard 2:1 reward:risk reject throws away otherwise-valid setups and is foreign to how
-            # the trader sizes risk. Keep it by default, but allow turning it off (R:R stays visible).
-            enforce_rr = bool(sdata.get('smc_enforce_min_rr', cfg.get('smc_enforce_min_rr', True)))
-            if enforce_rr and (rr is None or rr < min_rr):
-                _verdict(bag, u.id, 'smc', vsym, side, 'reward_risk',
-                         f'Reward-to-risk is below the minimum of {min_rr:g}.')
-                continue   # fails the 2:1 net reward:risk gate
-            if not _smc_after_structure_break(o, side, today, sim=bool(u.sim_enabled)):
-                b = o.get('structure_break') or {}
-                _verdict(bag, u.id, 'smc', vsym, side, 'no_structure_break',
-                         f"No break of structure {'upward' if side == 'LONG' else 'downward'} today from "
-                         f'{_SMC_BREAK_FROM} on (last break: '
-                         + (f"{b.get('type')} {str(b.get('bias') or '').lower()} at {str(b.get('time') or '')[:16].replace('T', ' ')}"
-                            if b else 'none') + ').')
-                continue   # no break of structure in this direction today: a level, not yet a trade
-            sym = watchpins.bare(o.get('symbol') or '')
-            if not sym or sym in held or sym in stopped_today or sym in blocked_manual:
-                _verdict(bag, u.id, 'smc', sym, side,
-                         'in_position' if sym in held else 'stopped_today' if sym in stopped_today else 'manual_position',
-                         'Already in a position (or an order is waiting) on this stock.' if sym in held
-                         else 'This stock already hit its stop today; it is not re-entered the same day.' if sym in stopped_today
-                         else 'You already hold this stock from a manual trade.')
-                continue
-            if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
-                _verdict(bag, u.id, 'smc', sym, side, 'max_trades',
-                         'The limit of trades per stock per day has been reached for this stock.')
-                continue
-            rps = abs(entry - stop)
-            qty = int(floor(max_risk / rps)) if rps else 0
-            qty = _cap_qty(qty, entry, smc_capital, cfg)   # don't let one tight-stop trade eat the budget
-            if qty < 1:
-                _verdict(bag, u.id, 'smc', sym, side, 'size',
-                         'Your risk per trade is too small to buy even one share at this stop distance.')
-                continue
-            if slots is not None and slots <= 0:
-                _no_slot(bag, u.id, 'smc', sym, side, sdata, cfg)
-                continue
-            margin_used = None
-            if gate_on:
-                margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
-                                          fy_symbol=_fy_symbol(o.get('symbol')), qty=qty, entry=entry,
-                                          turnover_cr=o.get('turnover_cr'), committed=committed,
-                                          paper_capital=smc_capital, margin_cap=margin_cap)
-                if margin_used is None:
-                    _verdict(bag, u.id, 'smc', sym, side, 'margin',
-                             'Not enough free capital for the margin this trade needs (or the stock has no '
-                             'intraday leverage, or the order is too large for its daily turnover).')
-                    continue
-                committed += margin_used
-            stop_src = ('OB stop' if plan.get('in_fresh_ob')
-                        else 'structure stop' if str(cfg.get('smc_stop_mode', 'ob_atr')) == 'structure'
-                        else 'ATR stop')
-            order_target = None if runner else target
-            exit_note = 'let-run (stop/square-off)' if runner else f'target {target}'
-            smc_order = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
-                                          target=order_target, order_type='market', source='auto_smc',
-                                          margin_used=margin_used,
-                                          note=f'Auto SMC trade — {side} score {score}, R:R {rr}, {stop_src}, {exit_note} ({today}).',
-                                          sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=smc_mode)
-            if smc_order is None or smc_order.status == 'rejected':
-                _verdict(bag, u.id, 'smc', sym, side, 'not_placed',
-                         'The order could not be placed (see the Trades page for the reason).')
-                continue   # live refused (no stop) or broker-rejected — don't mark held
-            _verdict(bag, u.id, 'smc', sym, side, 'placed' if smc_order.status != 'awaiting' else 'awaiting',
-                     'Trade placed.' if smc_order.status != 'awaiting' else 'Waiting for you to confirm the trade.')
-            try:   # log the confluence snapshot at entry (training data for the auto-trade path)
-                from . import trade_features
-                if o.get('confluence'):
-                    trade_features.record_features(smc_order, {'confluence': o.get('confluence'),
-                                                               'side': side, 'score': score})
+                st = scanners.radar_state(db, u)
             except Exception:
-                pass
-            held.add(sym)
-            new_this_pass += 1
-            if slots is not None:
-                slots -= 1
-            changed += 1
+                continue
+            if st.get('data_mode') != 'live':
+                continue
+            if u.sim_enabled and st.get('session_closed'):
+                continue   # frozen one-pass sim — stop re-entering
+            try:
+                min_score = int(sdata.get('auto_trade_smc_min_score',
+                                          cfg.get('auto_trade_smc_min_score', 80)) or 80)
+            except (TypeError, ValueError):
+                min_score = 80
+            capital = _trading_capital(db, u, sdata, cfg)        # today's intraday slice (server/capital.py)
+            if capital is None:
+                try:
+                    for _o in (scanners.smc_state(db, u).get('opportunities') or []):
+                        _pl = _o.get('trade') or {}
+                        if _pl.get('side') in ('LONG', 'SHORT') and _pl.get('entry') and _pl.get('stop'):
+                            _verdict(bag, u.id, 'smc', watchpins.bare(_o.get('symbol') or ''), _pl['side'], 'no_broker',
+                                     _NO_FIGURE_WHY(u))
+                except Exception:
+                    pass
+                continue
+            risk_pct = _smc_risk_pct(sdata, cfg)
+            capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # + today's realised P&L
+            max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
+            if not max_risk:
+                continue
+            try:
+                opps = (scanners.smc_state(db, u).get('opportunities')) or []
+            except Exception:
+                continue
+            # Live SMC dynamic target (flag smc_dynamic_target, default OFF): as liquidity evolves intraday,
+            # re-aim an OPEN SMC position at the CURRENT nearest opposing liquidity (symmetric — can pull in or
+            # push out). Backtest (faithful min_score=0): SMC -831 -> +2573, the ONLY lever that flips SMC
+            # positive. Thin edge, so watch under paper-live-parity. ORB is deliberately excluded (it cost -19%).
+            if bool(sdata.get('smc_dynamic_target', cfg.get('smc_dynamic_target', False))):
+                # RR floor: dynamic-target may pull the target toward the nearest liquidity, but never so near
+                # that reward:risk (against the structural stop) drops below this. Keeps the stop structural;
+                # just refuses a sub-floor-RR target. Default 1.0 (never aim to make less than you risk).
+                min_rr_dyn = float(sdata.get('smc_dynamic_target_min_rr',
+                                             cfg.get('smc_dynamic_target_min_rr', 1.0)) or 0)
+                opp_by = {watchpins.bare(o.get('symbol') or ''): o for o in opps}
+                tgt_changed = False
+                live_mods: list[Order] = []   # LIVE positions whose broker target leg must be re-aimed
+                for p in (db.query(Order).filter(Order.user_id == u.id, Order.source == 'auto_smc',
+                                                  Order.status == 'open').all()):
+                    if getattr(p, 'target_locked', 0):
+                        continue   # the user set this target by hand — never auto-override it
+                    o = opp_by.get(watchpins.bare(p.symbol))
+                    ref = p.fill_price if p.fill_price is not None else p.entry
+                    nt = _smc_dyn_target(o, p.side, ref) if (o and ref) else None
+                    if nt and p.stop and min_rr_dyn:
+                        nt = _floor_dyn_target(ref, p.stop, p.side, nt, min_rr_dyn)
+                    if nt and p.target != nt and (
+                            (p.side == 'LONG' and nt > ref) or (p.side == 'SHORT' and nt < ref)):
+                        p.target = nt
+                        tgt_changed = True
+                        if p.mode == 'live' and p.target_order_id and not u.sim_enabled:
+                            live_mods.append(p)
+                if tgt_changed:
+                    db.commit()
+                # A DB-only target change leaves a LIVE position with its OLD target leg still working at the
+                # broker — so the dynamic target would do nothing for real money. Move the real leg too (#6).
+                if live_mods:
+                    _modify_live_targets(db, u, live_mods)
+            # Symbols already held by EITHER auto strategy — never stack the same stock.
+            held = {watchpins.bare(o.symbol) for o in db.query(Order)
+                    .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
+                            Order.status.in_(('pending', 'open', 'awaiting'))).all()}
+            # Don't re-enter a symbol that already took a STOP (~ -1R) today: the 2026-11-23 run showed
+            # repeated same-symbol stop-outs (KALYANKJIL ×4 ≈ -₹7.8k, SOLARINDS ×3, …) were the bulk of the
+            # losing bucket. Blocking re-entry after a stop cuts that churn. Config-gated (default on).
+            stopped_today: set[str] = set()
+            if bool(sdata.get('smc_block_reentry_after_stop', cfg.get('smc_block_reentry_after_stop', True))):
+                for so in (db.query(Order)
+                           .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
+                                   Order.status == 'closed').all()):
+                    if (so.result_r is not None and so.result_r <= -0.9
+                            and so.closed_at and so.closed_at.date() == now_ist().date()):
+                        stopped_today.add(watchpins.bare(so.symbol))
+            # Parity gates (shared with ORB). Sim bypasses the real-margin gate.
+            if u.sim_enabled:
+                app_id = token = None
+                committed, blocked_manual, gate_on = 0.0, set(), False
+            else:
+                ctx = _parity_ctx(db, u, cfg)
+                if ctx is None:
+                    continue
+                app_id, token, committed, blocked_manual = ctx
+                gate_on = True
+            margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
+            smc_capital = capital_eff
+            # Account-level safety net (same gate as ORB). Flatten on a daily-loss breach, then block new SMC
+            # entries for this user. Idempotent with the ORB pass (flatten covers both sources).
+            _pm = _price_map(db, u)
+            _blk, _reason, _flat = _account_gate(db, u, sdata, cfg, capital, _pm)
+            if _flat and not u.sim_enabled:
+                pass   # flatten is owned by _loss_guard
+            if _blk:
+                continue
+            le_on = bool(cfg.get('use_level_engine', False))
+            # Cap NEW SMC entries per pass so a noisy open can't fire a burst of correlated trades at once
+            # (the 7-shorts-at-09:21 case). Default 2; 0 = unlimited. Existing positions aren't affected.
+            new_per_pass = _SMC_MAX_NEW_PER_PASS
+            new_this_pass = 0
+            slots = _slots_left(db, u, sdata, cfg)   # after ORB's orders this pass, which now count
+            for o in opps:
+                if new_per_pass and new_this_pass >= new_per_pass and not u.sim_enabled:
+                    break   # per-pass entry budget spent; the rest get another look next tick
+                try:
+                    score = int(o.get('score') or 0)
+                except (TypeError, ValueError):
+                    continue
+                # New logic (use_level_engine ON): the OB-tap trigger + R:R IS the quality gate, so the old
+                # SMC heuristic score is dropped. Flag OFF keeps the legacy `score >= auto_trade_smc_min_score`.
+                if not le_on and score < min_score:
+                    continue
+                plan = o.get('trade') or {}
+                # New logic: trade ONLY a real trigger — a fresh order-block tap (plan.confluence True). The
+                # non-trigger watch items carry no ticket and are skipped below (no entry).
+                if le_on and not plan.get('confluence'):
+                    continue
+                side = plan.get('side')
+                vsym = watchpins.bare(o.get('symbol') or '')     # P3 verdicts: only for setups with a real trigger
+                entry, stop, target, rr = (plan.get('entry'), plan.get('stop'),
+                                           plan.get('target'), plan.get('rr'))
+                # Let-winners-run: when on, don't cap the position at a fixed target — it rides until the
+                # stop or the session square-off (15:15), the way the trader actually exits. The target is
+                # still computed above for the R:R shown in the note. Default off (fixed target).
+                runner = bool(sdata.get('smc_runner_target', cfg.get('smc_runner_target', False)))
+                if side not in ('LONG', 'SHORT') or not entry or not stop or (not target and not runner):
+                    continue
+                # The hard 2:1 reward:risk reject throws away otherwise-valid setups and is foreign to how
+                # the trader sizes risk. Keep it by default, but allow turning it off (R:R stays visible).
+                enforce_rr = bool(sdata.get('smc_enforce_min_rr', cfg.get('smc_enforce_min_rr', True)))
+                if enforce_rr and (rr is None or rr < min_rr):
+                    _verdict(bag, u.id, 'smc', vsym, side, 'reward_risk',
+                             f'Reward-to-risk is below the minimum of {min_rr:g}.')
+                    continue   # fails the 2:1 net reward:risk gate
+                if not _smc_after_structure_break(o, side, today, sim=bool(u.sim_enabled)):
+                    b = o.get('structure_break') or {}
+                    _verdict(bag, u.id, 'smc', vsym, side, 'no_structure_break',
+                             f"No break of structure {'upward' if side == 'LONG' else 'downward'} today from "
+                             f'{_SMC_BREAK_FROM} on (last break: '
+                             + (f"{b.get('type')} {str(b.get('bias') or '').lower()} at {str(b.get('time') or '')[:16].replace('T', ' ')}"
+                                if b else 'none') + ').')
+                    continue   # no break of structure in this direction today: a level, not yet a trade
+                sym = watchpins.bare(o.get('symbol') or '')
+                if not sym or sym in held or sym in stopped_today or sym in blocked_manual:
+                    _verdict(bag, u.id, 'smc', sym, side,
+                             'in_position' if sym in held else 'stopped_today' if sym in stopped_today else 'manual_position',
+                             'Already in a position (or an order is waiting) on this stock.' if sym in held
+                             else 'This stock already hit its stop today; it is not re-entered the same day.' if sym in stopped_today
+                             else 'You already hold this stock from a manual trade.')
+                    continue
+                if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
+                    _verdict(bag, u.id, 'smc', sym, side, 'max_trades',
+                             'The limit of trades per stock per day has been reached for this stock.')
+                    continue
+                rps = abs(entry - stop)
+                qty = int(floor(max_risk / rps)) if rps else 0
+                qty = _cap_qty(qty, entry, smc_capital, cfg)   # don't let one tight-stop trade eat the budget
+                if qty < 1:
+                    _verdict(bag, u.id, 'smc', sym, side, 'size',
+                             'Your risk per trade is too small to buy even one share at this stop distance.')
+                    continue
+                if slots is not None and slots <= 0:
+                    _no_slot(bag, u.id, 'smc', sym, side, sdata, cfg)
+                    continue
+                margin_used = None
+                if gate_on:
+                    margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
+                                              fy_symbol=_fy_symbol(o.get('symbol')), qty=qty, entry=entry,
+                                              turnover_cr=o.get('turnover_cr'), committed=committed,
+                                              paper_capital=smc_capital, margin_cap=margin_cap)
+                    if margin_used is None:
+                        _verdict(bag, u.id, 'smc', sym, side, 'margin',
+                                 'Not enough free capital for the margin this trade needs (or the stock has no '
+                                 'intraday leverage, or the order is too large for its daily turnover).')
+                        continue
+                    committed += margin_used
+                stop_src = ('OB stop' if plan.get('in_fresh_ob')
+                            else 'structure stop' if str(cfg.get('smc_stop_mode', 'ob_atr')) == 'structure'
+                            else 'ATR stop')
+                order_target = None if runner else target
+                exit_note = 'let-run (stop/square-off)' if runner else f'target {target}'
+                smc_order = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
+                                              target=order_target, order_type='market', source='auto_smc',
+                                              margin_used=margin_used,
+                                              note=f'Auto SMC trade — {side} score {score}, R:R {rr}, {stop_src}, {exit_note} ({today}).',
+                                              sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=smc_mode)
+                if smc_order is None or smc_order.status == 'rejected':
+                    _verdict(bag, u.id, 'smc', sym, side, 'not_placed',
+                             'The order could not be placed (see the Trades page for the reason).')
+                    continue   # live refused (no stop) or broker-rejected — don't mark held
+                _verdict(bag, u.id, 'smc', sym, side, 'placed' if smc_order.status != 'awaiting' else 'awaiting',
+                         'Trade placed.' if smc_order.status != 'awaiting' else 'Waiting for you to confirm the trade.')
+                try:   # log the confluence snapshot at entry (training data for the auto-trade path)
+                    from . import trade_features
+                    if o.get('confluence'):
+                        trade_features.record_features(smc_order, {'confluence': o.get('confluence'),
+                                                                   'side': side, 'score': score})
+                except Exception:
+                    pass
+                held.add(sym)
+                new_this_pass += 1
+                if slots is not None:
+                    slots -= 1
+                changed += 1
+        except Exception as e:
+            db.rollback()
+            print(f'[order-engine] SMC entries skipped for user {u.id}: {type(e).__name__}: {e}')
     if changed:
         db.commit()
     _save_verdicts(db, today, bag)
@@ -1569,7 +1625,7 @@ def _loss_guard(db: Session, cfg: dict) -> int:
             if u is None or u.sim_enabled:
                 continue
             sdata = user_settings(u.settings.data if u.settings else None)
-            capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
+            capital = _trading_capital(db, u, sdata, cfg, for_loss_limit=True)
             pm = _price_map(db, u)
             _, reason, flatten = _account_gate(db, u, sdata, cfg, capital, pm)
             if flatten:
@@ -1586,6 +1642,13 @@ def tick(db: Session, live_sync: bool = True) -> int:
     # Entries are isolated: an exception while looking for NEW trades must never stop the passes below
     # that manage money already in the market (fill sync, stops, square-off).
     created = 0
+    try:                                 # today's capital per account, BEFORE any user's entries are looked at
+        from radar.utils import load_config as _lc
+        from . import capital as _capital
+        _capital.refresh_all(db, _lc())
+    except Exception as e:
+        db.rollback()
+        print(f'[order-engine] capital refresh failed: {type(e).__name__}')
     for _entries in (_auto_trade, _auto_trade_smc):
         try:
             created += _entries(db)

@@ -360,6 +360,33 @@ class SimRun(Base):
     user = relationship('User')
 
 
+class AccountDay(Base):
+    """One trading account's capital for one day (server/capital.py) - the single figure everything is sized
+    from. Taken once each morning and kept for the day, so it does not drift as margin is used:
+      cash_sod       LIVE: FYERS "Limit at start of the day" (cash). PAPER: paper capital - paper swing cost.
+      swing_value    the account's swing holdings at the last close (live: capped at what FYERS holds).
+      total          cash_sod + swing_value: the account.
+      swing_target   swing share % x total (0 while swing orders are off).
+      swing_reserved cash kept for swing buys not yet made: max(0, swing_target - swing_value).
+      intraday       cash_sod - swing_reserved: what intraday risk, position size and the loss limit use."""
+    __tablename__ = 'account_day'
+    id = Column(Integer, Identity(), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), index=True, nullable=False)
+    day = Column(String(10), index=True)            # YYYY-MM-DD (IST)
+    mode = Column(String(8))                        # live | paper
+    source = Column(String(40))                     # where cash_sod came from
+    cash_sod = Column(Float)
+    swing_value = Column(Float)
+    swing_cost = Column(Float)
+    total = Column(Float)
+    swing_share_pct = Column(Float)
+    swing_target = Column(Float)
+    swing_reserved = Column(Float)
+    intraday = Column(Float)
+    taken_at = Column(DateTime, default=_now)
+    __table_args__ = (UniqueConstraint('user_id', 'day', 'mode', name='uq_account_day'),)
+
+
 class EngineLease(Base):
     """One row per background engine: who is allowed to run it right now (see order_engine._hold_lease)."""
     __tablename__ = 'engine_leases'
@@ -401,6 +428,46 @@ class SwingState(Base):
     name = Column(String(40), primary_key=True)
     updated_at = Column(DateTime, default=_now)
     data = Column(Text)
+
+
+class SwingOrder(Base):
+    """One user's swing (multi-day, DELIVERY) order, generated from a model-portfolio rebalance
+    (server/swing_orders.py). Deliberately NOT the intraday `orders` table: rows there are squared off at
+    15:20, counted by the intraday loss guard / position limit and swept by the live broker sync.
+
+    Lifecycle: awaiting (semi: waiting for the user's Confirm) -> queued (confirmed, or auto) -> placed
+    (sent to the broker; live only) -> filled | rejected | cancelled | unconfirmed. Also skipped (the user
+    said no) and expired (not confirmed / not placed by 15:00 on the fill day). The user's holdings are
+    derived from the filled rows, per mode (paper holdings are never sold with real orders)."""
+    __tablename__ = 'swing_orders'
+    id = Column(Integer, Identity(), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), index=True, nullable=False)
+    created_at = Column(DateTime, default=_now)
+    day = Column(String(10), index=True)          # the model's decision day (YYYY-MM-DD, on its close)
+    fill_day = Column(String(10))                 # the trading day it is meant to be filled (at the open)
+    symbol = Column(String(40))                   # NSE:XXX-EQ
+    side = Column(String(4))                      # BUY | SELL
+    qty = Column(Integer, default=0)
+    ref_price = Column(Float)                     # the decision day's close (sizing + funds estimate)
+    status = Column(String(12), default='awaiting', index=True)
+    mode = Column(String(8), default='paper')     # paper | live (the account mode when it was generated)
+    broker_order_id = Column(String(64))
+    sent_at = Column(DateTime)                    # live: when the order was sent (reply-lost grace clock)
+    fill_price = Column(Float)
+    filled_qty = Column(Integer)
+    filled_at = Column(DateTime)
+    cost = Column(Float)                          # paper: modelled 0.25% of the traded value
+    note = Column(Text)
+    error = Column(Text)
+    __table_args__ = (UniqueConstraint('user_id', 'day', 'symbol', 'side', name='uq_swing_order_once'),)
+
+    def public(self) -> dict:
+        return {'id': self.id, 'day': self.day, 'fill_day': self.fill_day, 'symbol': self.symbol,
+                'side': self.side, 'qty': self.qty, 'ref_price': self.ref_price, 'status': self.status,
+                'mode': self.mode, 'broker_order_id': self.broker_order_id, 'fill_price': self.fill_price,
+                'filled_qty': self.filled_qty, 'cost': self.cost, 'note': self.note, 'error': self.error,
+                'created_at': self.created_at.isoformat() if self.created_at else None,
+                'filled_at': self.filled_at.isoformat() if self.filled_at else None}
 
 
 class SimHistoricalBar(Base):

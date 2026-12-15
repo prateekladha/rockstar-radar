@@ -130,7 +130,7 @@ export default function Trades() {
       {pnl.broker_pnl && (
         <div className="banner ok" style={{ marginBottom: 12 }}>
           <b>Broker (FYERS) P&L</b> — realised {money(pnl.broker_pnl.realized)} · unrealised {money(pnl.broker_pnl.unrealized)} ·
-          total <b>{money(pnl.broker_pnl.total)}</b> <span className="dim">(straight from your broker positions)</span>
+          total <b>{money(pnl.broker_pnl.total)}</b> <span className="dim">(your intraday positions at the broker; swing delivery holdings are not included)</span>
         </div>
       )}
       <div className="kpis k5">
@@ -144,8 +144,14 @@ export default function Trades() {
         <div className="capbar" title="Margin is what the broker would block for each auto trade. A new auto trade is opened only if its margin fits in the free amount.">
           <div className="capbar-top">
             <span><b>{money(pnl.capital.free)}</b> free for new trades today</span>
-            <span className="muted">{money(pnl.capital.used)} in use of {money(pnl.capital.capital)}
+            <span className="muted">{money(pnl.capital.used)} in use of {money(pnl.capital.capital)} intraday capital
               {pnl.capital.max_positions ? ` · ${pnl.capital.positions} of ${pnl.capital.max_positions} positions` : ''}</span>
+          </div>
+          <div className="capbar-acct muted">
+            Account {money(pnl.capital.account_total)} ({pnl.capital.source === 'fyers' ? 'FYERS, this morning' : 'paper'})
+            {pnl.capital.swing_share_pct > 0
+              ? ` · swing share ${pnl.capital.swing_share_pct}%: target ${money(pnl.capital.swing_target)}, held ${money(pnl.capital.swing_value)}, cash kept for swing ${money(pnl.capital.swing_reserved)}`
+              : ' · no swing share: all of it is intraday capital'}
           </div>
           <div className="capbar-track"><div className="capbar-fill" style={{ width: Math.min(100, 100 * pnl.capital.used / (pnl.capital.capital || 1)) + '%' }} /></div>
         </div>
@@ -415,7 +421,7 @@ export function PlaceOrder({ preset, onClose, onDone }) {
             <NumField lbl="Target" ph="price" value={o.target} bad={tb('target')} onChange={v => set('target', v)} onBlur={() => mark('target')} />
           </div>
           {live
-            ? <div className="banner warn">⚠️ <strong>Live mode</strong> (set by your admin) — this places a <strong>real order on your broker</strong>. Needs today's broker login; capital & risk are checked against your broker balance.</div>
+            ? <div className="banner warn">⚠️ <strong>Live mode</strong> (set by your admin) — this places a <strong>real order on your broker</strong>. Needs today's broker login. Risk and position size are checked against your intraday capital (your FYERS cash this morning, less the swing share); the cost must also fit your FYERS available balance.</div>
             : <div className="banner">📝 <strong>Paper mode</strong> (set by your admin) — simulated against the live feed. Fills, exits and P&L are tracked, no real money.</div>}
           <button className={'btn btn-lg ' + (live ? 'good' : 'primary')} style={{ width: '100%', justifyContent: 'center', marginTop: 4 }}
             disabled={busy || !valid} onClick={submit}>{busy ? 'Placing…' : (live ? 'Place LIVE order' : 'Place paper order')}</button>

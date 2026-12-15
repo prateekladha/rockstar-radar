@@ -33,6 +33,11 @@ _SUPERVISE_EVERY_MIN = int(os.environ.get('RADAR_SCHED_SUPERVISE_EVERY_MIN', '2'
 _EOD_CLEANUP_AT = os.environ.get('RADAR_SCHED_EOD_CLEANUP_HHMM', '15:40')
 # Daily bars are final a while after the close; refresh the swing momentum list then.
 _SWING_AT = os.environ.get('RADAR_SCHED_SWING_HHMM', '16:15')
+# Users' own swing orders (server/swing_orders.py): expire / place live delivery orders / read fills, every few
+# minutes in this window on trading days. A pass with no open swing orders is one cheap query.
+_SWING_EXEC_FROM = os.environ.get('RADAR_SCHED_SWING_EXEC_HHMM', '09:20')
+_SWING_EXEC_UNTIL = os.environ.get('RADAR_SCHED_SWING_EXEC_UNTIL_HHMM', '15:35')
+_SWING_EXEC_EVERY_MIN = int(os.environ.get('RADAR_SCHED_SWING_EXEC_EVERY_MIN', '3'))
 # Loop period. Also the worst-case delay between a signal appearing on the radar and the Telegram
 # alert going out; well inside a 5-minute bar. Every other action is day- or minute-gated, so a
 # faster tick only affects alert latency.
@@ -252,6 +257,35 @@ def _swing_refresh(today: str) -> None:
         db.close()
 
 
+_swing_exec = {'running': False, 'last_min': None}
+
+
+def _swing_exec_due(now) -> bool:
+    if _swing_exec['running']:
+        return False
+    cur = now.hour * 60 + now.minute
+    if _swing_exec['last_min'] is not None and 0 <= cur - _swing_exec['last_min'] < _SWING_EXEC_EVERY_MIN:
+        return False
+    _swing_exec['running'], _swing_exec['last_min'] = True, cur
+    return True
+
+
+def _swing_execute() -> None:
+    """One pass of the users' swing order execution (expire, place live CNC orders, sync fills). Never raises.
+    Cross-pod exclusivity is the 'swing-exec' lease inside run_execution."""
+    from . import swing_orders
+    db = SessionLocal()
+    try:
+        out = swing_orders.run_execution(db)
+        if any(out.get(k) for k in ('expired', 'sent', 'synced')):
+            print(f'[scheduler] swing orders: {out}')
+    except Exception as e:
+        print(f'[scheduler] swing orders failed: {type(e).__name__}: {e}')
+    finally:
+        _swing_exec['running'] = False
+        db.close()
+
+
 async def run_scheduler() -> None:
     print(f'[scheduler] on — login reminder {_REMIND_AT} IST, scanner start {_START_AT} IST (trading days)')
     while True:
@@ -271,6 +305,9 @@ async def run_scheduler() -> None:
                 if hhmm >= _SWING_AT and _swing_due(today):
                     t = asyncio.create_task(asyncio.to_thread(_swing_refresh, today))   # long: don't hold the loop
                     _bg_tasks.add(t); t.add_done_callback(_bg_tasks.discard)   # keep a reference until it ends
+                if _SWING_EXEC_FROM <= hhmm <= _SWING_EXEC_UNTIL and _swing_exec_due(now):
+                    t = asyncio.create_task(asyncio.to_thread(_swing_execute))     # broker calls: off the loop
+                    _bg_tasks.add(t); t.add_done_callback(_bg_tasks.discard)
                 # Supervisor: during market hours, keep scanners up (restart crashes) every few min.
                 global _last_supervise_min
                 if _START_AT <= hhmm <= _SUPERVISE_UNTIL:

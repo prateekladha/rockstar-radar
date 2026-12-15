@@ -150,6 +150,24 @@ def notify_awaiting(db: Session, user: User, *, symbol: str, side: str, qty: int
     return True
 
 
+def notify_swing_awaiting(db: Session, user: User, *, n: int, fill_day: str, live: bool) -> bool:
+    """Swing (semi): the monthly rebalance has prepared `n` delivery orders for the user to confirm on the
+    Swing page before 15:00 on `fill_day`. Same per-user bot and toggle as notify_awaiting. Best-effort."""
+    from .crypto import decrypt
+    from .models import AlertConfig
+    cfg = db.query(AlertConfig).filter_by(user_id=user.id).first()
+    if cfg is None or not (cfg.channels or {}).get('telegram', True):
+        return False
+    token = decrypt(cfg.telegram_token_enc)
+    chat = (cfg.telegram_chat_id or '').strip()
+    if not token or not chat:
+        return False
+    kind = 'REAL delivery orders' if live else 'paper orders'
+    _dispatch_telegram(f'🟡 <b>Swing rebalance: confirm needed</b>\n{n} {kind} are ready. Confirm or skip them '
+                       f'before 15:00 on {fill_day}, or they expire.\n👉 {_site()}/swing', token, chat)
+    return True
+
+
 def notify_trade_alert(db: Session, user: User, text: str) -> bool:
     """Urgent live-trading alert (a stop could not be placed, an exit failed, square-off could not reach
     the broker) to the user's OWN Telegram bot. Sent regardless of the signal-alert channel toggle: these
