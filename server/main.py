@@ -21,6 +21,7 @@ from radar.control import (ControlCenter, ControlError, EDITABLE_CONFIG, USER_ED
                            validate_config_patch)
 from radar.selecting import SelectionError, normalize_morning_symbol
 from radar.utils import load_config
+from radar import __version__ as APP_VERSION
 
 from .auth import (DEV_LOGIN, current_user, google_enabled, oauth, register_google,
                    require_user, upsert_user)
@@ -30,6 +31,8 @@ from .models import Settings, User, Watchlist
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIST = ROOT / 'web' / 'dist'
 SESSION_SECRET = os.environ.get('SESSION_SECRET', 'dev-insecure-change-me')
+
+APP_NAME = 'Rockstar Radar'
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -670,6 +673,12 @@ def internal_smc_debug(user_id: int, request: Request, db: Session = Depends(get
 def healthz():
     """Liveness: the process is up. Used by the K8s liveness/startup probes."""
     return {'ok': True}
+
+
+@app.get('/version')
+def api_version():
+    """App metadata: name + version as JSON. Read-only and unauthenticated."""
+    return {'name': APP_NAME, 'version': APP_VERSION}
 
 
 @app.get('/readyz')
