@@ -21,7 +21,6 @@ from radar.control import (ControlCenter, ControlError, EDITABLE_CONFIG, USER_ED
                            validate_config_patch)
 from radar.selecting import SelectionError, normalize_morning_symbol
 from radar.utils import load_config
-from radar import __version__ as APP_VERSION
 
 from .auth import (DEV_LOGIN, current_user, google_enabled, oauth, register_google,
                    require_user, upsert_user)
@@ -31,8 +30,6 @@ from .models import Settings, User, Watchlist
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIST = ROOT / 'web' / 'dist'
 SESSION_SECRET = os.environ.get('SESSION_SECRET', 'dev-insecure-change-me')
-
-APP_NAME = 'Rockstar Radar'
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -675,12 +672,6 @@ def healthz():
     return {'ok': True}
 
 
-@app.get('/version')
-def api_version():
-    """App metadata: name + version as JSON. Read-only and unauthenticated."""
-    return {'name': APP_NAME, 'version': APP_VERSION}
-
-
 @app.get('/readyz')
 def readyz():
     """Readiness: the web pod is ready only once it can reach the scanner pod; the scanner pod (or a
@@ -698,6 +689,14 @@ def readyz():
             pass
         return JSONResponse({'ready': False, 'reason': 'scanner unreachable'}, status_code=503)
     return {'ready': True}
+
+
+@app.get('/version')
+def api_version():
+    """Read-only app metadata: name + version. Unauthenticated, so health checks and the SPA's
+    deploy-detection can read it without a session."""
+    from radar import __version__
+    return {'name': 'Rockstar Radar', 'version': __version__}
 
 
 @app.post('/api/debug-stock')
