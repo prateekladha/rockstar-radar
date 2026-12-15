@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from server import order_engine as oe
+from server import broker_orders as bo
 from server.broker_orders import OrderError
 
 
@@ -44,6 +45,17 @@ class PlaceAutoOrderTest(unittest.TestCase):
              patch('server.broker_orders.place_live_order', side_effect=OrderError('nope')):
             o = self._call(self._u())
         self.assertEqual((o.mode, o.status), ('live', 'rejected'))
+
+    def test_live_entry_with_loaded_symbol_master_returns_a_live_order(self):
+        # Regression for the CI failure where the live path returned None because the symbol master
+        # wasn't loaded (AttributeError: 'NoneType' object has no attribute 'mode'). The autouse
+        # symbol-master fixture must satisfy tick_sizes_loaded() and the entry must come back live.
+        self.assertTrue(bo.tick_sizes_loaded())
+        with patch.object(oe, '_fy_symbol', lambda s: s), \
+             patch('server.broker_orders.place_live_order', return_value='BRK123'):
+            o = self._call(self._u())
+        self.assertIsNotNone(o)
+        self.assertEqual((o.mode, o.broker_order_id, o.status), ('live', 'BRK123', 'pending'))
 
     def test_semi_awaits_confirm_no_broker_call(self):
         # exec_mode='semi' on a live user: the row is awaiting and the broker is NOT hit yet.

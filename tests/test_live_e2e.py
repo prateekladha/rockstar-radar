@@ -67,6 +67,17 @@ class LiveE2E(unittest.TestCase):
         self.db.expire_all()
         return self.db.get(Order, o.id)
 
+    def test_live_entry_requires_the_symbol_master_fixture(self):
+        # Regression for the CI failure `AttributeError: 'NoneType' object has no attribute 'id'`:
+        # without a cached symbol master the engine pauses live entries (tick_sizes_loaded() is False)
+        # and self.enter() returns None, so self.row(o).id blows up. The autouse symbol-master fixture
+        # must make this pass on the live path alone.
+        self.assertTrue(bo.tick_sizes_loaded())
+        o = self.enter()
+        self.assertIsNotNone(o)
+        r = self.row(o)
+        self.assertEqual((r.mode, r.status), ('live', 'pending'))
+
     # ---- tests -----------------------------------------------------------------------------------------
     def test_entry_fill_legs_target_exit(self):
         o = self.enter()
