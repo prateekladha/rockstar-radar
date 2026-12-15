@@ -21,9 +21,9 @@ class UserEditableTest(unittest.TestCase):
         with self.assertRaises(ControlError):
             validate_config_patch({'paper_slippage_bps': 3}, allowed_keys=USER_EDITABLE)
 
-    def test_exactly_ten_user_settings_and_strategy_constants_are_not_among_them(self):
+    def test_exactly_eleven_user_settings_and_strategy_constants_are_not_among_them(self):
         from radar.control import USER_SETTINGS
-        self.assertEqual(len(USER_SETTINGS), 10)
+        self.assertEqual(len(USER_SETTINGS), 11)
         for k in ('max_trades_per_symbol', 'smc_block_reentry_after_stop', 'smc_enforce_min_rr'):
             self.assertNotIn(k, USER_EDITABLE)
             with self.assertRaises(ControlError):

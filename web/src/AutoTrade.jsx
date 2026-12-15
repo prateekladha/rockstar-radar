@@ -31,6 +31,7 @@ const FIELDS = [
   { group: 'Money at risk' },
   { k: 'capital_inr', label: 'Trading capital (₹)', kind: 'num', min: 1000, hint: 'Position sizes are calculated from this amount.' },
   { k: 'risk_pct', label: 'Risk per trade (%)', kind: 'num', min: 0.1, max: 10, step: 0.1, hint: 'Share of capital lost if one trade hits its stop.' },
+  { k: 'smc_risk_pct', label: 'SMC risk per trade (%)', kind: 'num', min: 0.1, max: 10, step: 0.1, hint: 'The same for SMC trades. Kept smaller because SMC has not shown a profit after costs in backtests. Never more than the risk above.' },
   { k: 'daily_max_loss_pct', label: 'Daily loss limit (%)', kind: 'num', min: 0.5, max: 20, step: 0.5, hint: 'At this loss for the day, everything is closed and trading stops until tomorrow.' },
   { k: 'max_concurrent_positions', label: 'Max open positions', kind: 'int', min: 1, max: 100, hint: 'No new trade is opened beyond this many at once.' },
   { k: 'max_broker_capital_pct', label: 'Share of broker balance to use (%)', kind: 'num', min: 1, max: 100, hint: 'Live trading only: margin blocked never exceeds this share of your broker balance.' },

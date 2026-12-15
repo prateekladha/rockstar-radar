@@ -142,5 +142,47 @@ class AutoVerdictTest(unittest.TestCase):
         self.assertEqual(ui[0]['auto_verdict']['code'], 'no_structure_break')
 
 
+    def test_the_position_limit_counts_orders_still_being_filled_across_both_strategies(self):
+        # Limit 3, one position already open. ORB has four fresh signals and SMC two setups in the same pass:
+        # only two more orders may be placed in total (before the fix one pass could reach 1 + 4 + 2 = 7).
+        self.db.query(Settings).filter_by(user_id=self.u.id).update(
+            {'data': {'capital_inr': 500000, 'risk_pct': 1.0, 'max_concurrent_positions': 3}})
+        self.db.add(Order(user_id=self.u.id, symbol='NSE:OLD-EQ', side='LONG', qty=10, entry=100.0, stop=98.0,
+                          status='open', source='auto', mode='paper'))
+        self.db.commit()
+        self.rows = [row(f'O{i}', 100 - i) for i in range(4)]
+        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
+        self.opps = [{'symbol': f'NSE:S{i}-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500,
+                      'structure_break': {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0,
+                                          'time': '2026-12-15T10:05:00+05:30', 'internal': True}} for i in range(2)]
+        with patch.object(oe, 'orb_auto_symbols', return_value=None, create=True), \
+             patch.dict(CFG, orb_auto_top_n=0):
+            oe._auto_trade(self.db)
+        with patch.object(oe, '_exec_mode', return_value='auto'), patch.object(oe, '_before_smc_settle', return_value=False), \
+             patch.object(oe, '_price_map', return_value={}):
+            oe._auto_trade_smc(self.db)
+        held = self.db.query(Order).filter(Order.status.in_(('open', 'pending', 'awaiting'))).count()
+        self.assertEqual(held, 3)
+        self.assertIn('limit of 3 open positions', ' '.join(r for _, r in self.verdicts('orb').values())
+                      + ' '.join(r for _, r in self.verdicts('smc').values()))
+
+    def test_an_smc_order_keeps_its_plan_target_with_the_shipped_settings(self):
+        # config.json: no "let winners run", no moving target -> placed WITH the plan target, never moved.
+        self.assertFalse(CFG['smc_runner_target']); self.assertFalse(CFG['smc_dynamic_target'])
+        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
+        self.opps = [{'symbol': 'NSE:KKK-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500,
+                      'structure_break': {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0,
+                                          'time': '2026-12-15T10:05:00+05:30', 'internal': True}}]
+        with patch.object(oe, '_exec_mode', return_value='auto'), patch.object(oe, '_before_smc_settle', return_value=False), \
+             patch.object(oe, '_price_map', return_value={}):
+            oe._auto_trade_smc(self.db)
+            o = self.db.query(Order).filter_by(source='auto_smc').one()
+            self.assertEqual(o.target, 106.0)
+            o.status = 'open'; o.fill_price = 100.0; self.db.commit()
+            self.opps[0]['trade'] = dict(plan, target=120.0)
+            oe._auto_trade_smc(self.db)
+        self.assertEqual(self.db.query(Order).filter_by(source='auto_smc').one().target, 106.0)
+
+
 if __name__ == '__main__':
     unittest.main()

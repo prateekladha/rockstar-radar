@@ -716,6 +716,34 @@ def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
             'working': {'items': wrk, 'total': len(wrk)}}
 
 
+def _capital_today(db: Session, user: User, mode: str = ''):
+    """How much of today's PAPER trading capital the auto-trader has in use, and how much is free for the
+    next trade. The same figures the order engine funds against: capital (settings, plus today's booked
+    auto P&L) and the margin reserved by open and waiting auto orders. None for practice simulation and
+    for live trading (there the broker's own funds are the truth)."""
+    try:
+        from radar.control import user_settings
+        from radar.utils import load_config
+        from .. import order_engine as oe
+        live = (mode or getattr(user, 'trading_mode', 'paper') or 'paper') == 'live'
+        if user.sim_enabled or live:
+            return None
+        cfg = load_config()
+        sdata = user_settings(user.settings.data if user.settings else None)
+        base = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
+        if base <= 0:
+            return None
+        cap = oe._effective_capital(db, user, base, sdata, cfg)
+        held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
+                                      Order.status.in_(('open', 'pending')), Order.mode == 'paper').all()
+        used = sum((o.margin_used or 0.0) for o in held)
+        slots = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
+        return {'capital': round(cap), 'used': round(used), 'free': round(max(0.0, cap - used)),
+                'positions': len(held), 'max_positions': slots or None}
+    except Exception:
+        return None
+
+
 def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     """Single source of truth for Running vs Realised P&L — used by both /api/pnl (Trades) and
     /api/insights so the two pages can never disagree.
@@ -784,7 +812,8 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             broker_pnl = broker_pnl_cached(own.app_id)
     except Exception:
         broker_pnl = None
-    return {'realised': round(realised, 2), 'running_pnl': round(today_closed + open_gross, 2),
+    return {'capital': _capital_today(db, user, mode),
+            'realised': round(realised, 2), 'running_pnl': round(today_closed + open_gross, 2),
             'running_pnl_gross': round(today_closed_gross + open_gross, 2),
             'running_pnl_net': round(today_closed + open_gross - open_charges, 2),
             'broker_pnl': broker_pnl,

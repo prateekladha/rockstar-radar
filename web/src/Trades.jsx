@@ -140,6 +140,16 @@ export default function Trades() {
         <div className="kpi accent"><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub">{pnl.wins} winners</div></div>
         <div className="kpi"><div className="label">Working</div><div className="val">{pnl.working}</div><div className="sub">orders not yet filled</div></div>
       </div>
+      {pnl.capital && (
+        <div className="capbar" title="Margin is what the broker would block for each auto trade. A new auto trade is opened only if its margin fits in the free amount.">
+          <div className="capbar-top">
+            <span><b>{money(pnl.capital.free)}</b> free for new trades today</span>
+            <span className="muted">{money(pnl.capital.used)} in use of {money(pnl.capital.capital)}
+              {pnl.capital.max_positions ? ` · ${pnl.capital.positions} of ${pnl.capital.max_positions} positions` : ''}</span>
+          </div>
+          <div className="capbar-track"><div className="capbar-fill" style={{ width: Math.min(100, 100 * pnl.capital.used / (pnl.capital.capital || 1)) + '%' }} /></div>
+        </div>
+      )}
 
       {awaiting.length > 0 && (
         <div className="panel" style={{ marginBottom: 16 }}>

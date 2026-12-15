@@ -718,6 +718,21 @@ def _live_margin_cap(u: User, sdata: dict, cfg: dict, app_id, token) -> float | 
         return None
 
 
+def _smc_risk_pct(sdata: dict, cfg: dict) -> float:
+    """SMC's own risk per trade (smc_risk_pct, default 0.5%), kept smaller than ORB's because SMC has shown no
+    edge after costs in any full-year test. Never larger than the user's general risk_pct: lowering that
+    lowers SMC too. Falls back to risk_pct when no SMC value is set anywhere."""
+    general = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
+    own = sdata.get('smc_risk_pct', cfg.get('smc_risk_pct'))
+    try:
+        own = float(own) if own not in (None, '') else None
+    except (TypeError, ValueError):
+        own = None
+    if own is None or own <= 0:
+        return general
+    return min(own, general) if general > 0 else own
+
+
 def _exec_mode(u: User, sdata: dict, cfg: dict, strat: str) -> str:
     """Per-strategy execution mode: 'manual' (engine doesn't auto-trade it — you place it), 'semi' (engine
     prepares the order as awaiting; you tap Confirm), or 'auto' (engine fires). The user's EXPLICIT
@@ -811,6 +826,26 @@ def _place_auto_order(db: Session, u: User, *, symbol, side, qty, entry, stop, t
     return o
 
 
+_HELD_STATES = ('open', 'pending', 'awaiting')
+
+
+def _slots_left(db: Session, user: User, sdata: dict, cfg: dict):
+    """How many more auto positions the user's 'max open positions' allows right now, counting every auto
+    order that is open, pending or awaiting confirmation. None when no limit is set."""
+    n = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
+    if n <= 0:
+        return None
+    held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
+                                  Order.status.in_(_HELD_STATES)).count()
+    return max(0, n - held)
+
+
+def _no_slot(bag, uid, strategy, sym, side, sdata, cfg) -> None:
+    n = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
+    _verdict(bag, uid, strategy, sym, side, 'account',
+             f'Your limit of {n} open positions is reached (counting orders still being filled).')
+
+
 def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: float, pm: dict):
     """Gather account state from the DB and apply `_account_decision`. Returns (block, reason, flatten)."""
     from radar.utils import now_ist
@@ -819,8 +854,10 @@ def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: floa
         return sdata.get(k, cfg.get(k, d))
     today = now_ist().date()
     auto_src = ('auto', 'auto_smc')
+    # Positions held or on their way (placed but not filled, or waiting for the user's Confirm) all count:
+    # otherwise one pass could place several orders that are still 'pending' and blow through the limit.
     open_orders = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(auto_src),
-                                         Order.status == 'open').all()
+                                         Order.status.in_(_HELD_STATES)).all()
     opened_today = sum(1 for o in db.query(Order).filter(Order.user_id == user.id,
                        Order.source.in_(auto_src)).all() if _ist_date(o.created_at) == today)
     closed_today = sorted((o for o in db.query(Order).filter(Order.user_id == user.id,
@@ -995,6 +1032,7 @@ def _auto_trade(db: Session) -> int:
                          f'New trades are blocked for your account: {block_reason or "account limit reached"}.')
             continue
         cap_eff = capital_eff   # ORB sizes and funds against the user's full capital
+        slots = _slots_left(db, u, sdata, cfg)   # re-checked per order: the gate above runs once per pass
         for r in rows:
             state = r.get('state')
             if trigger == 'CONFIRMED':
@@ -1097,6 +1135,9 @@ def _auto_trade(db: Session) -> int:
                 _verdict(bag, u.id, 'orb', sym, side, 'size',
                          'Your risk per trade is too small to buy even one share at this stop distance.')
                 continue
+            if slots is not None and slots <= 0:
+                _no_slot(bag, u.id, 'orb', sym, side, sdata, cfg)
+                continue
             margin_used = None
             if gate_on:
                 margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
@@ -1115,6 +1156,8 @@ def _auto_trade(db: Session) -> int:
                                   sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=orb_mode)
             if o is not None and o.status != 'rejected':
                 pending_auto.add(sym)
+                if slots is not None:
+                    slots -= 1
                 changed += 1
                 _verdict(bag, u.id, 'orb', sym, side, 'placed' if o.status != 'awaiting' else 'awaiting',
                          'Trade placed.' if o.status != 'awaiting' else 'Waiting for you to confirm the trade.')
@@ -1177,7 +1220,7 @@ def _auto_trade_smc(db: Session) -> int:
         except (TypeError, ValueError):
             min_score = 80
         capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
-        risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
+        risk_pct = _smc_risk_pct(sdata, cfg)
         capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # paper: + today's realised P&L
         max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
         if not max_risk:
@@ -1260,6 +1303,7 @@ def _auto_trade_smc(db: Session) -> int:
         # (the 7-shorts-at-09:21 case). Default 2; 0 = unlimited. Existing positions aren't affected.
         new_per_pass = _SMC_MAX_NEW_PER_PASS
         new_this_pass = 0
+        slots = _slots_left(db, u, sdata, cfg)   # after ORB's orders this pass, which now count
         for o in opps:
             if new_per_pass and new_this_pass >= new_per_pass and not u.sim_enabled:
                 break   # per-pass entry budget spent; the rest get another look next tick
@@ -1320,6 +1364,9 @@ def _auto_trade_smc(db: Session) -> int:
                 _verdict(bag, u.id, 'smc', sym, side, 'size',
                          'Your risk per trade is too small to buy even one share at this stop distance.')
                 continue
+            if slots is not None and slots <= 0:
+                _no_slot(bag, u.id, 'smc', sym, side, sdata, cfg)
+                continue
             margin_used = None
             if gate_on:
                 margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
@@ -1357,6 +1404,8 @@ def _auto_trade_smc(db: Session) -> int:
                 pass
             held.add(sym)
             new_this_pass += 1
+            if slots is not None:
+                slots -= 1
             changed += 1
     if changed:
         db.commit()

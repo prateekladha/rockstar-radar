@@ -94,8 +94,12 @@ the image); broker tokens are additionally Fernet-encrypted in the database.
 ## Security
 
 - `.env` and `data/` are git-ignored — **never commit** API keys, tokens, or the encryption key.
-- The scanner is **read-only**: it never places real orders. Orders are **paper** by default and
-  always require your confirmation.
+- The scanner itself only reads market data. Orders are placed by the separate order engine, and are
+  **paper** unless you switch your account to live trading in Settings.
+- In live mode, real orders are sent to your own broker account (FYERS), per strategy: **manual** (you
+  place them), **semi** (the engine prepares the order and you tap Confirm) or **auto** (the engine
+  places it). Every auto order respects your risk per trade, your limit on open positions, the daily
+  loss limit (which closes everything and stops trading for the day) and the square-off time.
 - Broker secrets and access tokens are encrypted at rest.
 
 

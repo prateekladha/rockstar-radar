@@ -251,10 +251,10 @@ const OpportunityRow = ({ opp, onChart, onReplay, onTrade }) => (
         : (opp.recent_structure || '—')}
     </td>
     <ConfluenceCell c={opp.confluence} />
-    <td style={{ fontSize: 11, color: '#93a0b6', maxWidth: 300 }}>
+    <td className="smc-note">
       {opp.note || '—'}
       {opp.auto_verdict && (
-        <div style={{ marginTop: 4, color: '#c5cfdf' }} title="What the auto-trader did with this setup, and why">
+        <div className="smc-auto" title="What the auto-trader did with this setup, and why">
           <b>Auto-trade:</b> {opp.auto_verdict.reason}
         </div>)}
     </td>

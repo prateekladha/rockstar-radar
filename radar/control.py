@@ -74,6 +74,7 @@ EDITABLE_CONFIG = {
     'smc_faithful_detectors': ('bool', None, None),
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0.1, 10),
+    'smc_risk_pct': ('num', 0.1, 10),      # SMC's own risk per trade (ORB uses risk_pct)
     # Account-level safety net (all OFF at 0/false). trading_halted = manual kill switch (block new auto
     # entries). daily_max_loss_pct = halt+FLATTEN when the day's net P&L crosses -X% of capital.
     # max_concurrent_positions / max_trades_per_day / consecutive_loss_pause = portfolio caps.
@@ -169,6 +170,7 @@ EDITABLE_CONFIG = {
 USER_SETTINGS = (
     'capital_inr',               # rupees the engine may size against
     'risk_pct',                  # % of capital lost if one trade hits its stop
+    'smc_risk_pct',              # the same, for SMC trades (kept smaller: SMC has no proven edge)
     'daily_max_loss_pct',        # kill switch: flatten + stop for the day at this loss
     'max_concurrent_positions',  # open positions at once
     'max_broker_capital_pct',    # live only: share of the broker balance that may be blocked as margin
