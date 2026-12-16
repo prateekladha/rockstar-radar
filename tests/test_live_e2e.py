@@ -14,6 +14,7 @@ from server import broker_orders as bo
 from server import order_engine as oe
 from server.models import Base, Order, User
 from tests.fake_fyers import FakeFyers, WORKING
+from tests.tick_fixture import install_tick_map, clear_tick_map
 
 SYM = 'NSE:X-EQ'
 
@@ -31,6 +32,7 @@ class LiveE2E(unittest.TestCase):
         bo._GOVS.clear(); bo._BREAKERS.clear(); bo._FUNDS_CACHE.clear(); bo._PNL_CACHE.clear()
         oe._ALERTED.clear(); oe._STOP_LEG_REJECTS.clear(); oe._ENTRY_COOLDOWN.clear(); oe._STOP_PLACE_REFUSALS.clear(); oe._EXIT_REFUSED.clear()
         oe._OWN_CANCELS.clear(); oe._SWEEP_DIRTY.clear()
+        self._tick = install_tick_map()   # the live path pauses (returns None) without the symbol master
         own = Mock(app_id='A', token_enc=b'x')
         self._patches = [
             patch.object(bo, '_model', return_value=self.fy),
@@ -45,6 +47,7 @@ class LiveE2E(unittest.TestCase):
     def tearDown(self):
         for p in self._patches:
             p.stop()
+        clear_tick_map(self._tick)
         self.db.close(); self.engine.dispose()
 
     # ---- helpers ---------------------------------------------------------------------------------------

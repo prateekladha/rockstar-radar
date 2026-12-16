@@ -353,12 +353,12 @@ class LiveTickSizeGuardRegressionTest(_Db):
                         patch.object(bo, '_valkey_client', return_value=None)]
         for p in self.patches:
             p.start()
-        clear_tick_map()          # isolate: no symbol master loaded (the original CI state)
+        clear_tick_map([])        # isolate: no symbol master loaded (the original CI state)
 
     def tearDown(self):
         for p in self.patches:
             p.stop()
-        clear_tick_map()
+        clear_tick_map([])
         super().tearDown()
 
     def _place(self):
@@ -379,5 +379,4 @@ class LiveTickSizeGuardRegressionTest(_Db):
             self.assertIsNotNone(o)
             self.assertEqual((o.mode, o.broker_order_id), ('live', self.fy.by_tag(f'rr{o.id}')[0]['id']))
         finally:
-            patcher.stop()
-            clear_tick_map()
+            clear_tick_map(patcher)
