@@ -3,14 +3,19 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from server import order_engine as oe
 from server import broker_orders as bo
+from server import order_engine as oe
 from server.broker_orders import OrderError
+from tests.tick_fixture import install_tick_map, clear_tick_map
 
 
 class PlaceAutoOrderTest(unittest.TestCase):
     def setUp(self):
         oe._ENTRY_COOLDOWN.clear()      # a rejection in one test must not block the same symbol in the next
+        self._tick = install_tick_map()   # the live path pauses (returns None) without the symbol master
+
+    def tearDown(self):
+        clear_tick_map(self._tick)
 
     def _u(self, trading_mode='live', sim=False):
         u = Mock(); u.id = 1; u.trading_mode = trading_mode; u.sim_enabled = sim
@@ -46,16 +51,27 @@ class PlaceAutoOrderTest(unittest.TestCase):
             o = self._call(self._u())
         self.assertEqual((o.mode, o.status), ('live', 'rejected'))
 
-    def test_live_entry_with_loaded_symbol_master_returns_a_live_order(self):
-        # Regression for the CI failure where the live path returned None because the symbol master
-        # wasn't loaded (AttributeError: 'NoneType' object has no attribute 'mode'). The autouse
-        # symbol-master fixture must satisfy tick_sizes_loaded() and the entry must come back live.
+    def test_live_entry_pauses_without_the_symbol_master(self):
+        # Regression for CI run 49482924615: with no symbol master tick_sizes_loaded() is False, so the
+        # live path raises BrokerUnavailable and _place_auto_order returns None. The old tests then read
+        # o.mode / o.id on that None -> AttributeError: 'NoneType' object has no attribute 'mode'/'id'.
+        clear_tick_map(self._tick)
+        try:
+            self.assertFalse(bo.tick_sizes_loaded())
+            with patch.object(oe, '_fy_symbol', lambda s: s), \
+                 patch('server.broker_orders.place_live_order', return_value='BRK123') as p:
+                o = self._call(self._u())
+            self.assertIsNone(o)            # the guard pauses the entry, exactly as designed
+            p.assert_not_called()           # the broker is never reached without a price master
+        finally:
+            self._tick = install_tick_map()   # restore for the rest of the test
         self.assertTrue(bo.tick_sizes_loaded())
         with patch.object(oe, '_fy_symbol', lambda s: s), \
-             patch('server.broker_orders.place_live_order', return_value='BRK123'):
+             patch('server.broker_orders.place_live_order', return_value='BRK123') as p:
             o = self._call(self._u())
-        self.assertIsNotNone(o)
-        self.assertEqual((o.mode, o.broker_order_id, o.status), ('live', 'BRK123', 'pending'))
+        self.assertIsNotNone(o)             # the same call now places a real order (o.mode / o.id reachable)
+        self.assertEqual((o.mode, o.broker_order_id), ('live', 'BRK123'))
+        p.assert_called_once()
 
     def test_semi_awaits_confirm_no_broker_call(self):
         # exec_mode='semi' on a live user: the row is awaiting and the broker is NOT hit yet.

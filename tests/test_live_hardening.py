@@ -16,6 +16,7 @@ from server import order_engine as oe
 from server.models import Base, EngineLease, Order, User
 from server.routers import trading
 from tests.fake_fyers import FakeFyers
+from tests.tick_fixture import clear_tick_map, install_tick_map
 
 MASTER = '''1,RELIANCE INDUSTRIES,0,1,0.1,INE1,0915-1530,2026-11-06,,NSE:RELIANCE-EQ,10,10,2885,RELIANCE
 2,VODAFONE IDEA,0,1,0.01,INE2,0915-1530,2026-11-06,,NSE:IDEA-EQ,10,10,14366,IDEA
@@ -332,3 +333,51 @@ class StopTargetEditTest(_Db):
         self.o.status = 'pending'; self.o.fill_price = None; self.db.commit()
         self.assertEqual(self.edit('stop', 4850, None).status_code, 400)       # above a long's entry
         self.assertEqual(self.edit('stop', 4800, None)['stop'], 4800)
+
+
+class LiveTickSizeGuardRegressionTest(_Db):
+    """Regression for the CI ``'NoneType' object has no attribute ...`` failures (46 tests, 2026-12-16).
+
+    Root cause: ``_place_auto_order`` guards the LIVE branch with ``broker_orders.tick_sizes_loaded()``.
+    Under pytest ``_ensure_tick_sizes`` never downloads, so unless a test LOADS a symbol master the guard
+    returns False and the engine pauses the entry — returning None instead of an Order. The shared
+    ``install_tick_map()`` helper used to only patch the master PATH, leaving ``_TICK_MAP`` empty; it now
+    loads the master too. This test pins that behaviour on the real live entry path."""
+    def setUp(self):
+        super().setUp()
+        self.user = User(email='u@x', name='U', trading_mode='live', household_id=1)
+        self.db.add(self.user); self.db.commit()
+        self.fy = FakeFyers(); self.fy.auto_fill_market = False
+        bo._GOVS.clear(); bo._BREAKERS.clear()
+        self.patches = [patch.object(bo, '_model', return_value=self.fy),
+                        patch.object(bo, '_valkey_client', return_value=None)]
+        for p in self.patches:
+            p.start()
+        clear_tick_map()          # isolate: no symbol master loaded (the original CI state)
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        clear_tick_map()
+        super().tearDown()
+
+    def _place(self):
+        return oe._place_auto_order(self.db, self.user, symbol='X', side='LONG', qty=10, entry=100.0,
+                                    stop=95.0, target=110.0, order_type='market', source='auto',
+                                    margin_used=0.0, note='t', sdata={}, cfg={}, app_id='A', token='T',
+                                    exec_mode='auto')
+
+    def test_live_entry_is_none_without_the_symbol_master_and_places_with_it(self):
+        # Without the master the engine pauses the entry and returns None — the very None that crashed the
+        # live E2E / auto-order tests with 'NoneType' object has no attribute 'id'/'mode'.
+        self.assertIsNone(self._place())
+        self.assertEqual(self.db.query(Order).count(), 0)     # no rejected/leftover row from the pause
+        patcher = install_tick_map()
+        try:
+            self.assertTrue(bo.tick_sizes_loaded())
+            o = self._place()
+            self.assertIsNotNone(o)
+            self.assertEqual((o.mode, o.broker_order_id), ('live', self.fy.by_tag(f'rr{o.id}')[0]['id']))
+        finally:
+            patcher.stop()
+            clear_tick_map()
