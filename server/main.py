@@ -704,6 +704,14 @@ def readyz():
     return {'ready': True}
 
 
+@app.get('/version')
+def api_version():
+    """Read-only app metadata: name + version. Unauthenticated, so health checks and the SPA's
+    deploy-detection can read it without a session."""
+    from radar import __version__
+    return {'name': 'Rockstar Radar', 'version': __version__}
+
+
 @app.post('/api/debug-stock')
 async def api_debug_stock(request: Request, user: User = Depends(require_user), db: Session = Depends(get_db)):
     """Debug endpoint: analyze a single stock with SMC engine."""
