@@ -45,6 +45,27 @@ class PlaceAutoOrderTest(unittest.TestCase):
             o = self._call(self._u())
         self.assertEqual((o.mode, o.status), ('live', 'rejected'))
 
+    def test_live_entry_pauses_without_the_symbol_master_and_places_with_it(self):
+        # PR #110's case: CI runners have no cached FYERS symbol master (data/nse_symbols.csv is git-ignored), so
+        # tick_sizes_loaded() was False, the live path paused the entry and returned None, and these tests crashed on
+        # o.mode / o.id. tests/conftest.py now gives every test a sample master; this pins both sides of the guard.
+        from pathlib import Path
+        from server import broker_orders as bo
+        bo._TICK_MAP.clear(); bo._TICK_MTIME = None
+        with patch.object(bo, '_tick_master_paths', return_value=[Path('/nonexistent/nse_symbols.csv')]), \
+             patch.object(oe, '_fy_symbol', lambda s: s), \
+             patch('server.broker_orders.place_live_order', return_value='BRK123') as p:
+            self.assertFalse(bo.tick_sizes_loaded())
+            self.assertIsNone(self._call(self._u()))       # no price master: the entry pauses, as designed
+            p.assert_not_called()                           # the broker is never reached without one
+        bo._TICK_MAP.clear(); bo._TICK_MTIME = None         # back to the conftest sample master
+        with patch.object(oe, '_fy_symbol', lambda s: s), \
+             patch('server.broker_orders.place_live_order', return_value='BRK123') as p:
+            self.assertTrue(bo.tick_sizes_loaded())
+            o = self._call(self._u())
+        self.assertEqual((o.mode, o.broker_order_id), ('live', 'BRK123'))
+        p.assert_called_once()
+
     def test_semi_awaits_confirm_no_broker_call(self):
         # exec_mode='semi' on a live user: the row is awaiting and the broker is NOT hit yet.
         with patch('server.broker_orders.place_live_order') as p:

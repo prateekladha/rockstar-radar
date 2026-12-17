@@ -169,6 +169,22 @@ class OrderSocketManager:
             ev = message.get('orders') or (message if 'id' in message else None)
         if not ev:
             return
+        # One line per event (no secrets): proves which orders reach the socket - including ones placed by hand
+        # in the FYERS app (source M mobile / W web) - and records the real field names.
+        try:
+            print(f"order-ws event (user {user_id}): {ev.get('symbol')} side={ev.get('side')} qty={ev.get('qty')} "
+                  f"status={ev.get('status')} source={ev.get('source')} tag={ev.get('orderTag')} "
+                  f"filled={ev.get('filledQty')}")
+        except Exception:
+            pass
+        # Any order on the account - the app's or one placed by hand in the FYERS app - may have moved the
+        # balance and the positions: drop the cached funds/positions (debounced, no broker call here) so the
+        # next on-demand read before an entry, and the engine's next positions read, are fresh.
+        try:
+            from .broker_orders import funds_changed
+            funds_changed(app_id)
+        except Exception:
+            pass
         from .db import SessionLocal
         db = SessionLocal()
         try:

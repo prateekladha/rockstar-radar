@@ -1,14 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createChart } from 'lightweight-charts'
 import { Link } from 'react-router-dom'
-import { api, bare } from './api.js'
+import { api, bare, money } from './api.js'
 import Chart from './Chart.jsx'
 
 // Swing momentum: a monthly list of the strongest liquid stocks and a PAPER model portfolio that follows it.
 // The rule itself lives on the server (server/swing.py). A user's OWN swing orders (server/swing_orders.py)
 // follow the model's rebalances only when they switch "Swing orders" on in My settings (semi or auto).
 const pct = (v, d = 1) => (v == null ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(d) + '%')
-const inr = (v) => (v == null ? '—' : '₹' + Math.round(v).toLocaleString('en-IN'))
+const inr = money                      // rupees: 2 decimals everywhere
 const tone = (v) => ({ color: v > 0 ? 'var(--long-ink)' : v < 0 ? 'var(--short-ink)' : undefined })
 
 // ---- the user's own swing orders (stages 2-3) -------------------------------------------------------

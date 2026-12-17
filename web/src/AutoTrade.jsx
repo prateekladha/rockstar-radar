@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from './api.js'
-import { Select } from './ui.jsx'
+import { Select, Checkbox } from './ui.jsx'
 
 // "My settings" — the user-level settings hub (open to ALL household roles; each member edits their
 // own). Every scanner/risk setting in this product is per-user (each endpoint is require_user and
@@ -31,6 +31,10 @@ const SWING_OPTS = [
   { value: 'semi', label: 'Semi — orders are prepared, you confirm each' },
   { value: 'auto', label: 'Auto — orders are placed for you' },
 ]
+const STOP_RULE_OPTS = [
+  { value: 'stop', label: 'Use as the stop when it clearly matches' },
+  { value: 'entry', label: 'Never treat as a stop' },
+]
 const okTime = (t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(t))
 const FIELDS = [
   { group: 'Money at risk' },
@@ -43,6 +47,9 @@ const FIELDS = [
   { group: 'How trades are placed' },
   { k: 'orb_exec_mode', label: 'ORB (opening range breakout)', kind: 'mode' },
   { k: 'smc_exec_mode', label: 'SMC (smart money concepts)', kind: 'mode' },
+  { group: 'Trades you place in FYERS' },
+  { k: 'fyers_one_book', label: 'Manage trades I place in FYERS (two-way sync)', kind: 'bool', hint: 'Intraday positions you place in the FYERS app are adopted: given a stop, counted in your limits and squared off with the rest. Delivery and swing holdings are never touched. Turning it off stops new adoption; positions already adopted stay protected until closed.' },
+  { k: 'fyers_opposite_stop_rule', label: 'Your own stop-loss orders in FYERS', kind: 'stoprule', hint: 'For a position the platform adopts: your stop-loss order becomes its stop only when it is the only one and no bigger than the holding. Choose "Never" if you use such orders to enter reversals.' },
   { group: 'Session times' },
   { k: 'new_trade_cutoff', label: 'No new trades after', kind: 'time', hint: 'Open trades keep running; no new ones start.' },
   { k: 'square_off_time', label: 'Close everything at', kind: 'time', hint: 'All open positions are closed at this time.' },
@@ -63,7 +70,7 @@ function TradingSettings() {
   const err = (f) => {
     const v = cfg[f.k]
     if (f.kind === 'time') return okTime(v) ? '' : 'Use 24-hour HH:MM, e.g. 09:30'
-    if (f.kind === 'mode' || f.kind === 'swingmode') return ''
+    if (f.kind === 'mode' || f.kind === 'swingmode' || f.kind === 'stoprule' || f.kind === 'bool') return ''
     if (v === '' || v === null || isNaN(Number(v))) return 'Enter a number'
     if (f.kind === 'int' && !Number.isInteger(Number(v))) return 'Whole number'
     if (f.min !== undefined && Number(v) < f.min) return `At least ${f.min}`
@@ -102,15 +109,20 @@ function TradingSettings() {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px 20px', alignItems: 'start' }}>
               {g.fields.map(f => (
                 <div className="field" key={f.k} style={{ margin: 0 }}>
-                  <label htmlFor={'set-' + f.k}>{f.label}</label>
-                  {f.kind === 'mode' || f.kind === 'swingmode'
-                    ? <Select value={cfg[f.k]} onChange={v => set(f.k, v)} width={'100%'} options={f.kind === 'swingmode' ? SWING_OPTS : EXEC_OPTS} />
+                  {f.kind === 'bool'
+                    ? <div style={{ paddingTop: 22 }}><Checkbox checked={!!cfg[f.k]} onChange={v => set(f.k, v)}>{f.label}</Checkbox></div>
+                    : <label htmlFor={'set-' + f.k}>{f.label}</label>}
+                  {f.kind === 'bool' ? null : f.kind === 'mode' || f.kind === 'swingmode' || f.kind === 'stoprule'
+                    ? <Select value={cfg[f.k]} onChange={v => set(f.k, v)} width={'100%'}
+                        disabled={f.kind === 'stoprule' && !cfg.fyers_one_book}
+                        options={f.kind === 'swingmode' ? SWING_OPTS : f.kind === 'stoprule' ? STOP_RULE_OPTS : EXEC_OPTS} />
                     : <input id={'set-' + f.k} type={f.kind === 'time' ? 'text' : 'number'} value={cfg[f.k] ?? ''}
                         min={f.min} max={f.max} step={f.step || (f.kind === 'int' ? 1 : 'any')} inputMode={f.kind === 'time' ? 'numeric' : 'decimal'}
                         placeholder={f.kind === 'time' ? 'HH:MM' : ''} aria-invalid={!!err(f)}
                         onChange={e => set(f.k, e.target.value)} />}
                   {err(f) ? <p className="note" role="alert" style={{ color: 'var(--red, #d33)', margin: '6px 0 0' }}>{err(f)}</p>
-                    : f.hint && <p className="note" style={{ margin: '6px 0 0' }}>{f.hint}</p>}
+                    : f.hint && <p className="note" style={{ margin: '6px 0 0' }}>{f.kind === 'stoprule' && !cfg.fyers_one_book
+                        ? 'Applies only with two-way sync on (tick the box to change it).' : f.hint}</p>}
                 </div>
               ))}
             </div>

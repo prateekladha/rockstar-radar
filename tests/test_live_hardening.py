@@ -158,10 +158,11 @@ class SemiConfirmOnceTest(_Db):
                        status='awaiting', mode='live', source='auto', order_type='market')
         self.db.add(self.o); self.db.commit()
         self.fy = FakeFyers(); self.fy.auto_fill_market = False
-        bo._GOVS.clear(); bo._BREAKERS.clear()
+        bo._GOVS.clear(); bo._BREAKERS.clear(); bo._PNL_CACHE.clear()   # no positions snapshot left by another test
         self.ps = [patch.object(bo, '_model', return_value=self.fy), patch.object(bo, '_valkey_client', return_value=None),
                    patch.object(oe, '_live_creds', return_value=('A', 'T')),
-                   patch.object(trading, '_revalidate_live_confirm', return_value=None)]
+                   patch.object(trading, '_revalidate_live_confirm', return_value=None),
+                   patch.object(oe, '_signal_still_valid', return_value=(True, ''))]   # signal still standing
         for p in self.ps:
             p.start()
 

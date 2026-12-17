@@ -29,7 +29,7 @@ class LiveE2E(unittest.TestCase):
         self.fy = FakeFyers(ltp=100.0)
         self.fy.auto_fill_market = False
         bo._GOVS.clear(); bo._BREAKERS.clear(); bo._FUNDS_CACHE.clear(); bo._PNL_CACHE.clear()
-        oe._ALERTED.clear(); oe._STOP_LEG_REJECTS.clear(); oe._ENTRY_COOLDOWN.clear(); oe._STOP_PLACE_REFUSALS.clear(); oe._EXIT_REFUSED.clear()
+        oe._ALERTED.clear(); oe._TRUE_PRICED.clear(); oe._STOP_LEG_REJECTS.clear(); oe._ENTRY_COOLDOWN.clear(); oe._STOP_PLACE_REFUSALS.clear(); oe._EXIT_REFUSED.clear()
         oe._OWN_CANCELS.clear(); oe._SWEEP_DIRTY.clear()
         own = Mock(app_id='A', token_enc=b'x')
         self._patches = [
