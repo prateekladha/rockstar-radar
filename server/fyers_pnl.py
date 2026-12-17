@@ -156,7 +156,7 @@ def _fy_segments(frm: date, to: date) -> list:
     return out
 
 
-def _save(db: Session, user: User, key: str, vals: dict, *, force: bool = False) -> bool:
+def _save(db: Session, user: User, key: str, vals: dict, *, force: bool = False, touch: bool = True) -> bool:
     """Insert or update the user's row for the day. Another pod may insert the same day at the same moment: the
     unique key then refuses ours, and the row that exists is updated instead. A final row is left alone unless
     `force` (the one re-verification)."""
@@ -170,7 +170,8 @@ def _save(db: Session, user: User, key: str, vals: dict, *, force: bool = False)
             return False                              # a final day is immutable
         for k, v in vals.items():
             setattr(row, k, v)
-        row.fetched_at = datetime.utcnow()
+        if touch or row.fetched_at is None:
+            row.fetched_at = datetime.utcnow() if touch else datetime.utcnow() - timedelta(seconds=RECHECK_SECONDS + 1)
         try:
             db.commit()
             return True
@@ -512,7 +513,8 @@ def refresh(db: Session, user: User, app_id: str, token: str, frm: date, to: dat
         # Days the charges report does not list, in runs with no listed or traded day between them: ONE range read of
         # each report says whether the whole run is empty.
         blockers = {date.fromisoformat(k) for k in charges} | \
-                   {date.fromisoformat(k) for k, v in have.items() if (v['gross'] or v['charges'])} | set(listed)
+                   {date.fromisoformat(k) for k, v in have.items()
+                if (v['gross'] or v['charges'] or str(v['notes'] or '').startswith(POSITIONS_NOTE))} | set(listed)
         spans, cur = [], []
         for d in absent:
             if cur and any(cur[-1] < x < d for x in blockers):
@@ -693,13 +695,111 @@ def refresh_async(db: Session, user: User, frm: date, to: date, slot: str = 'bul
     return True
 
 
+SESSION_OPENS, SESSION_CLOSES = '09:00', '15:30'
+POSITIONS_NOTE = "from FYERS positions after the close; FYERS's report not published yet"
+
+
+def session_day(now=None) -> date:
+    """The trading session the live pages are about: TODAY once it is a market day and 09:00 IST has passed, else the
+    PREVIOUS market day. So after midnight, before the open, at a weekend or on a holiday the pages still show the
+    session that last traded - not an empty new calendar day."""
+    from radar.utils import is_market_day, now_ist
+    now = now or now_ist()
+    d = now.date()
+    if is_market_day(d) and now.strftime('%H:%M') >= SESSION_OPENS:
+        return d
+    d -= timedelta(days=1)
+    for _ in range(30):
+        if is_market_day(d):
+            return d
+        d -= timedelta(days=1)
+    return d
+
+
+def in_session_hours(now=None) -> bool:
+    """09:00-15:30 IST of a market day: the session is running."""
+    from radar.utils import now_ist
+    now = now or now_ist()
+    return session_day(now) == now.date() and now.strftime('%H:%M') < SESSION_CLOSES
+
+
+def _is_positions_row(r) -> bool:
+    """A provisional row built from FYERS's positions after the close (not from its reports)."""
+    return str(getattr(r, 'notes', None) or '').startswith(POSITIONS_NOTE)
+
+
+def _snap_read_at(snap: dict):
+    """When the snapshot was read, as an aware IST time (None if it does not say)."""
+    from datetime import timezone
+    from radar.utils import IST
+    try:
+        return datetime.fromisoformat(str(snap['as_of'])).replace(tzinfo=timezone.utc).astimezone(IST)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def display_snapshot(snap: dict | None, now=None) -> dict | None:
+    """The positions snapshot AS THE CURRENT SESSION'S FYERS FIGURE, or None when it cannot stand for it.
+    FYERS's positions are the last session's until FYERS clears them (some time before the next open), so:
+      * it must have been read after the session opened (09:00 IST of the session day) - a read from before the open
+        still holds the session before;
+      * outside session hours an EMPTY list is "no figure" (FYERS has cleared its positions), never a zero for a
+        session that traded. Inside session hours an empty list is a true zero."""
+    from radar.utils import IST, now_ist
+    if not snap:
+        return None
+    now = now or now_ist()
+    sd = session_day(now)
+    opened = datetime(sd.year, sd.month, sd.day, 9, 0, tzinfo=IST)
+    at = _snap_read_at(snap)
+    if at is not None and at < opened:
+        return None
+    if not in_session_hours(now) and not snap.get('eq_per_symbol'):
+        return None
+    return snap
+
+
+def persist_session_snapshot(db: Session, user: User, snap: dict | None, now=None) -> bool:
+    """Outside session hours, keep FYERS's positions figure for the session in fyers_day_pnl as a PROVISIONAL row, so
+    the pages still show the session's FYERS figure after the login expires or FYERS clears its positions. Never over
+    a final row or one whose gross came from FYERS's realised report; the reports replace it when they publish the day
+    (`refresh`). True when a row was written."""
+    from radar.utils import now_ist
+    now = now or now_ist()
+    if in_session_hours(now) or display_snapshot(snap, now) is None:
+        return False
+    per = snap.get('eq_per_symbol') or {}
+    if not per:
+        return False
+    try:
+        gross = round(float(snap['eq_realized']) + float(snap.get('eq_unrealized') or 0.0), 2)
+        rows = [{'symbol': k, 'pnl': round(float(v.get('realized') or 0.0) + float(v.get('unrealized') or 0.0), 2),
+                 'realized': round(float(v.get('realized') or 0.0), 2),
+                 'unrealized': round(float(v.get('unrealized') or 0.0), 2), 'src': 'positions'}
+                for k, v in sorted(per.items())]
+    except (KeyError, TypeError, ValueError):
+        return False
+    key = session_day(now).isoformat()
+    r = db.query(FyersDayPnl).filter(FyersDayPnl.user_id == user.id, FyersDayPnl.day == key).first()
+    if r is not None:
+        if r.final or (r.gross is not None and not _is_positions_row(r)):
+            return False                              # FYERS's report already has the day: that stands
+        if _is_positions_row(r) and r.gross == gross and (r.per_symbol or []) == rows:
+            return False                              # nothing new: no write per page refresh
+    charges = r.charges if r is not None else None
+    return _save(db, user, key, dict(
+        gross=gross, charges=charges, net=(round(gross - charges, 2) if charges is not None else None),
+        per_symbol=rows, manual_trades=[], swing_gross=0.0, fo_gross=0.0, other_gross=0.0, notes=POSITIONS_NOTE,
+        final=0), touch=False)                        # (not a report read: the reports are still asked for on time)
+
+
 _SNAP_AT: dict = {}              # user id -> monotonic time of the last on-demand positions read started here
 SNAP_EVERY = 600                 # seconds between such reads per user (the page shows a figure for 15 minutes)
 PAGE_READS = True                # the test suite switches this off so no test ever starts a real broker read
 
 
 def warm_snapshot_async(db: Session, user: User) -> bool:
-    """The Trades/Insights pages show FYERS's own figure for today from the positions snapshot. In market hours the
+    """The Trades/Insights pages show FYERS's own figure for the current session from the positions snapshot. In market hours the
     order engine keeps that snapshot fresh; outside them nobody reads FYERS, so after the close the page fell back to
     "app trades only" although FYERS still serves today's positions until the next morning. When a live user's page
     finds NO snapshot, this reads positions ONCE in the background (at most every 10 minutes per user) so the next
@@ -709,12 +809,8 @@ def warm_snapshot_async(db: Session, user: User) -> bool:
         return False
     if getattr(user, 'trading_mode', 'paper') != 'live' or getattr(user, 'sim_enabled', 0):
         return False
-    # Only while FYERS's positions are TODAY's session: from 09:00 IST on a market day until midnight. After midnight
-    # (and before the open) FYERS still lists the PREVIOUS session's positions, which the page would show as today's.
-    from radar.utils import is_market_day, now_ist
-    _now = now_ist()
-    if not is_market_day(_now.date()) or _now.strftime('%H:%M') < '09:00':
-        return False
+    # At any time of day: after midnight and before the open FYERS still lists the last session's positions, which is
+    # the session the pages show then (session_day). What the read may stand for is decided by display_snapshot.
     uid = user.id
     with _LOCK:
         if time.monotonic() - _SNAP_AT.get(uid, -1e9) < SNAP_EVERY:
@@ -751,7 +847,7 @@ APP_GROUPS = (('auto', 'ORB'), ('auto_smc', 'SMC'), ('signal', 'Signal'), ('manu
 
 
 def day_view(db: Session, user: User, frm: date, to: date, *, today_snapshot: dict | None = None,
-             open_gross: float = 0.0, now=None) -> dict:
+             open_gross: float = 0.0, now=None, session: date | None = None) -> dict:
     """What Insights shows for a LIVE account: per day FYERS's gross / charges / net next to the app rows' gross,
     and the per-strategy groups, which add up to FYERS's total:
       app groups          the app's own intraday rows (gross)
@@ -781,7 +877,9 @@ def day_view(db: Session, user: User, frm: date, to: date, *, today_snapshot: di
         g = o.gross_pnl if o.gross_pnl is not None else (o.pnl or 0.0)
         cell = app.setdefault(d.isoformat(), {}).setdefault(o.source or 'manual', [0.0, 0])
         cell[0] += g; cell[1] += 1
-    tkey = today.isoformat()
+    # The positions snapshot is the current SESSION's figure (`session`: the last trading day until the next one
+    # opens), never a new calendar day's that has not traded yet.
+    tkey = (session or today).isoformat()
     live = bool(today_snapshot and today_snapshot.get('eq_realized') is not None)
     days = []
     for key in sorted(set(have) | set(app) | ({tkey} if live else set())):
@@ -801,6 +899,8 @@ def day_view(db: Session, user: User, frm: date, to: date, *, today_snapshot: di
             row.update(gross=r.gross, charges=r.charges, net=r.net, final=bool(r.final), source='fyers',
                        manual_fills=len(r.manual_trades or []), swing_gross=float(r.swing_gross or 0.0),
                        fo_gross=float(r.fo_gross or 0.0), other_gross=float(r.other_gross or 0.0), notes=r.notes)
+            if _is_positions_row(r):
+                row['positions'] = True               # from FYERS's positions after the close: provisional
             if not row['app_trades'] and not r.gross and not r.charges:
                 continue                              # nothing happened that day: not shown
         elif r is not None:
@@ -834,7 +934,7 @@ def day_view(db: Session, user: User, frm: date, to: date, *, today_snapshot: di
             cell['gross'] += row[k]; split += row[k]
         rest = round(row['gross'] - split - row['app_gross'], 2)
         row['manual_gross'] = rest
-        if row['source'] == 'fyers' and not row['manual_fills']:
+        if row['source'] == 'fyers' and not row['manual_fills'] and not row.get('positions'):
             diff['gross'] += rest; diff['days'] += 1 if abs(rest) >= 0.01 else 0
             row['manual_kind'] = 'difference'
         else:
@@ -855,19 +955,25 @@ def day_view(db: Session, user: User, frm: date, to: date, *, today_snapshot: di
             'unread': run_status(user) if pending else {}}
 
 
-def today_row(db: Session, user: User, now=None) -> dict | None:
-    """The stored row for today (FYERS's reports, read after the close), for the Trades page - only what FYERS has
-    actually published: `gross` and `net` are None until its realised report has rows for today, `charges` is None
-    until its charges report lists today. None when it has published nothing."""
-    from radar.utils import now_ist
-    key = (now or now_ist()).date().isoformat()
+def today_row(db: Session, user: User, now=None, day: date | None = None) -> dict | None:
+    """The stored row for the current session (or `day`), for the Trades page - only what FYERS has actually said:
+    `gross` and `net` are None until there is a figure for the day, `charges` is None until its charges report lists
+    it. `source` says where the gross is from: 'report' (FYERS's realised P&L report) or 'positions' (FYERS's positions
+    read after the close: provisional until the report is published; then `realized` / `unrealized` are given too).
+    None when nothing is stored."""
+    key = (day or session_day(now)).isoformat()
     r = db.query(FyersDayPnl).filter(FyersDayPnl.user_id == user.id, FyersDayPnl.day == key).first()
     if r is None or (r.gross is None and r.charges is None):
         return None
     has_rows = bool(r.per_symbol) and r.gross is not None
-    return {'gross': r.gross if has_rows else None, 'charges': r.charges,
-            'net': r.net if (has_rows and r.charges is not None) else None, 'final': bool(r.final),
-            'fetched_at': r.fetched_at.isoformat() if r.fetched_at else None}
+    out = {'day': key, 'gross': r.gross if has_rows else None, 'charges': r.charges,
+           'net': r.net if (has_rows and r.charges is not None) else None, 'final': bool(r.final),
+           'source': 'positions' if _is_positions_row(r) else 'report',
+           'fetched_at': r.fetched_at.isoformat() if r.fetched_at else None}
+    if out['source'] == 'positions' and has_rows:
+        out['realized'] = round(sum(float(x.get('realized') or 0.0) for x in r.per_symbol), 2)
+        out['unrealized'] = round(sum(float(x.get('unrealized') or 0.0) for x in r.per_symbol), 2)
+    return out
 
 
 def manual_trades(db: Session, user: User, day: str) -> list:

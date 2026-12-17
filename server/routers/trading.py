@@ -911,6 +911,18 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     sim_ctx = bool(user.sim_enabled)
     real_session_ended = now.strftime('%H:%M') >= '15:30'   # NSE equity close
 
+    # LIVE view: the page is about the current SESSION - the last trading day until the next one opens - so after
+    # midnight, before the open and at weekends it still shows the session that just traded (owner, 2026-12-18).
+    # Paper / practice are unchanged: the calendar day.
+    live_view = (not sim_ctx) and mode == 'live' and getattr(user, 'trading_mode', 'paper') == 'live'
+    sday = today
+    if live_view:
+        try:
+            from .. import fyers_pnl as _fp
+            sday = _fp.session_day(now)
+        except Exception:
+            sday = today
+
     def _sess_date(o):
         d = o.closed_at or o.created_at
         if d is None:
@@ -926,7 +938,7 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     for o in closed:
         g = o.gross_pnl if o.gross_pnl is not None else (o.pnl or 0)   # pre-cost
         p = net_pnl(o, rates)                             # NET (live: gross less an ESTIMATE of the charges)
-        if not sim_ctx and _sess_date(o) == today:
+        if not sim_ctx and _sess_date(o) == sday:
             day_gross += g
             day_net += p
         ended = (not sim_ctx) and (_sess_date(o) < today or
@@ -961,7 +973,6 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
         broker_pnl = None
     # LIVE (owner's rule 2026-12-17): FYERS's account figures are THE numbers; the app's own trades are shown as
     # a part of them. `fyers_today` carries FYERS's ACTUAL charges for today once its reports have the day.
-    live_view = (not sim_ctx) and mode == 'live' and getattr(user, 'trading_mode', 'paper') == 'live'
     fyers_today = None
     broker = None                 # 'ok' | 'no_login' (not logged in to FYERS yet today) | 'no_broker'
     if live_view:
@@ -970,17 +981,25 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             from .. import fyers_pnl
             broker = fyers_pnl.broker_state(db, user)
             if broker == 'ok' and not broker_pnl:
-                # No FYERS figure to show (after the close the engine no longer reads positions): read it once in
+                # No FYERS figure to show (outside market hours the engine does not read positions): read it once in
                 # the background, so the page's next refresh shows FYERS's figure instead of "app trades only".
                 fyers_pnl.warm_snapshot_async(db, user)
-            fyers_today = fyers_pnl.today_row(db, user, now)
-            # After the close this also asks FYERS's reports for today (throttled, in the background), so the
+            # Outside session hours FYERS's positions are still the session's until FYERS clears them: keep that figure
+            # (provisional) so it is still shown after the login expires or the positions are cleared ...
+            fyers_pnl.persist_session_snapshot(db, user, broker_pnl, now)
+            # ... and show the snapshot only if it can stand for the session (not an emptied list, not a read from
+            # before the session opened).
+            broker_pnl = fyers_pnl.display_snapshot(broker_pnl, now)
+            fyers_today = fyers_pnl.today_row(db, user, now, day=sday)
+            # After the close this also asks FYERS's reports for the day (throttled, in the background), so the
             # actual charges show here without the Insights page being opened.
             fyers_pnl.refresh_async(db, user, today - _td(days=5), today, slot='recent')   # its own throttle slot
         except Exception:
             fyers_today = None
     return {'capital': _capital_today(db, user, mode),
             'live_view': live_view, 'fyers_today': fyers_today, 'broker': broker,
+            # the session the live figures are about (ISO day) and whether that is the calendar day
+            'session_day': sday.isoformat(), 'session_is_today': sday == today,
             # The app's own trades TODAY (IST day), for the "of which app trades" lines and the app-only tiles. NOT
             # the running/realised split below: that moves today's closes to "realised" at 15:30, which made these
             # read 0.00 all evening. Charges are an estimate.

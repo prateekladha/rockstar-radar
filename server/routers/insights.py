@@ -97,7 +97,8 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
             frm = _today - timedelta(days=fyers_pnl.MAX_DAYS)
             started = fyers_pnl.refresh_async(db, user, frm, _today)
             fyers = fyers_pnl.day_view(db, user, frm, _today, today_snapshot=pnl.get('broker_pnl'),
-                                       open_gross=pnl.get('app_unrealised') or 0.0, now=_now)
+                                       open_gross=pnl.get('app_unrealised') or 0.0, now=_now,
+                                       session=fyers_pnl.session_day(_now))
             fyers['fetching'] = bool(fyers['fetching'] or started)
             fyers['broker'] = fyers_pnl.broker_state(db, user)      # 'no_broker': nothing will ever be read
             daily_pnl = _merge_daily(daily_pnl, fyers['days'], _today.isoformat(), _ended)
@@ -121,6 +122,7 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
         'broker_pnl': pnl.get('broker_pnl'),   # live truth from FYERS (realized/unrealized/net), cache-only
         # the app's own trades TODAY (IST day; not zeroed when the session ends), for the app-only fallback tile
         'app_today_gross': pnl.get('app_today_gross'), 'app_today_net': pnl.get('app_today_net'),
+        'session_day': pnl.get('session_day'), 'session_is_today': pnl.get('session_is_today'),
 
         'sim': pnl['sim'],
         'open': pnl['open'],
