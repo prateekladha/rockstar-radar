@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, fmt, bare } from './api.js'
+import { api, fmt, bare, money } from './api.js'
 import Chart from './Chart.jsx'
 import Replay from './Replay.jsx'
 import { PlaceOrder } from './Trades.jsx'
@@ -47,7 +47,7 @@ export default function Radar() {
   }, [d, f, showAll])
 
   const tickets = (d && !d.offline ? (d.all || []) : [])
-    .filter(r => r.state === 'RETEST_READY' || r.state === 'CONFIRMED').slice(0, 8)
+    .filter(r => (r.state === 'RETEST_READY' || r.state === 'CONFIRMED') && !isAged(r) && !isOldBreakout(r)).slice(0, 8)   // fresh only
   const events = (d && d.events) || []
   if (!d) return <div className="empty">Loading radar…</div>
   if (d.need_broker) return (
@@ -233,6 +233,14 @@ function PipelineHealth() {
     </div>
   )
 }
+// A retest whose 5-minute entry window has passed: still the stock's state for the day, but no longer an opportunity.
+// Shown greyed with the time it happened, and kept out of the ticket cards.
+const isAged = (r) => r.state === 'RETEST_READY' && r.entry_status === 'aged'
+// A CONFIRMED breakout older than the auto-trader's 5 minutes (auto_trade_fresh_seconds): its breakout entry is no
+// longer a ticket, but the setup is still alive - it is waiting for its retest, which is the actual trade.
+const FRESH_SECONDS = 300
+const isOldBreakout = (r) => r.state === 'CONFIRMED' && r.signal_age_sec != null && r.signal_age_sec > FRESH_SECONDS
+const sinceHHMM = (r) => (r.state_changed_at ? String(r.state_changed_at).slice(11, 16) : '')
 const Kpi = ({ label, val, sub, cls }) => (
   <div className={'kpi ' + (cls || '')}><div className="label">{label}</div><div className="val">{val}</div><div className="sub">{sub}</div></div>
 )
@@ -244,7 +252,7 @@ const Ticket = ({ r, onChart, onReplay, onTrade }) => (
       <div className="c"><div className="k">Stop</div><div className="v down">{fmt(r.stop)}</div></div>
       <div className="c"><div className="k">Target</div><div className="v up">{fmt(r.target)}</div></div></div>
     <div className="meta"><span>{label(r.side)}</span><span>R:R <b>{r.net_rr != null ? r.net_rr.toFixed(2) : '—'}</b></span>
-      <span>Qty <b>{r.qty ?? '—'}</b></span><span>Risk <b>{r.risk_amount != null ? '₹' + Math.round(r.risk_amount) : '—'}</b></span></div>
+      <span>Qty <b>{r.qty ?? '—'}</b></span><span>Risk <b>{money(r.risk_amount)}</b></span></div>
     {r.auto_verdict && (
       <div className="autonote" title="What the auto-trader did with this signal, and why">
         <b>Auto-trade:</b> {r.auto_verdict.reason}
@@ -271,12 +279,16 @@ const Row = ({ r, onReplay }) => (
   <tr style={{ cursor: 'pointer' }} onClick={onReplay}>
     <td className="sym-cell"><a onClick={e => { e.preventDefault(); onReplay() }} href="#">{bare(r.symbol)}</a></td>
     <td className={sideCls(r.side)}>{r.side ? label(r.side) : '—'}</td>
-    <td title={decisionTip(r)}><Chip state={r.state} prov={r.provisional} /></td>
+    <td title={decisionTip(r)}>{isAged(r)
+      ? <Chip state="EXPIRED">{`${label(r.state)} · ${sinceHHMM(r)} · closed`}</Chip>
+      : isOldBreakout(r)
+        ? <Chip state="CONFIRMED">{`Breakout ${sinceHHMM(r)} · waiting for retest`}</Chip>
+        : <Chip state={r.state} prov={r.provisional} />}</td>
     <td className="num">{fmt(r.price)}</td>
     <td className="num">{fmt(r.orh)} / {fmt(r.orl)}</td>
     <td className="num">{r.rvol != null ? r.rvol.toFixed(2) + '×' : '—'}</td>
     <td className="num">{r.score}</td>
     <td className="num">{fmt(r.entry)} / {fmt(r.stop)} / {fmt(r.target)}</td>
-    <td className="num">{r.qty != null ? r.qty : '—'}{r.risk_amount != null ? ' · ₹' + Math.round(r.risk_amount) : ''}</td>
+    <td className="num">{r.qty != null ? r.qty : '—'}{r.risk_amount != null ? ' · ' + money(r.risk_amount) : ''}</td>
   </tr>
 )

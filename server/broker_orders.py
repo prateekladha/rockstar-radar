@@ -21,6 +21,7 @@ import tempfile
 import time
 import threading
 from collections import deque
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FTimeout
 
 # The FYERS SDK writes fyersApi.log into log_path (falling back to the process CWD when empty). In the
@@ -609,6 +610,7 @@ def place_exit_leg(app_id: str, access_token: str, *, symbol: str, pos_side: str
     resp = _call(f'place_{kind}_leg', app_id, lambda: fy.place_order(data), sends_order=True, protective=True)
     if not isinstance(resp, dict) or resp.get('s') != 'ok' or not resp.get('id'):
         raise OrderError(str((resp or {}).get('message', f'Broker rejected {kind} leg'))[:160])
+    OWN_LEG_QTY[str(resp['id'])] = int(qty)
     return str(resp['id'])
 
 
@@ -630,6 +632,86 @@ def modify_live_order(app_id: str, access_token: str, broker_order_id: str, *, o
     resp = _call('modify_order', app_id, lambda: fy.modify_order(data=data), protective=True)
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'Broker rejected the modify'))[:160])
+    with _MODIFY_LOCK:
+        _OWN_MODIFIES[str(broker_order_id)] = time.monotonic()
+        if qty is not None:
+            OWN_LEG_QTY[str(broker_order_id)] = int(qty)
+
+
+# When WE last modified an order (broker order id -> monotonic time). A price the app itself just set can lag in
+# an order book read taken earlier in the same pass; the engine must not mistake that for the user changing it in
+# the FYERS app and "adopt" the old price back.
+_OWN_MODIFIES: dict[str, float] = {}
+_MODIFY_LOCK = threading.Lock()
+OWN_LEG_QTY: dict[str, int] = {}   # broker order id -> the quantity WE last placed/modified it to
+OWN_MODIFY_GRACE_SECONDS = 60.0
+
+
+def modified_by_us_recently(broker_order_id) -> bool:
+    with _MODIFY_LOCK:
+        t = _OWN_MODIFIES.get(str(broker_order_id))
+    return t is not None and time.monotonic() - t < OWN_MODIFY_GRACE_SECONDS
+
+
+def fetch_trade_averages(app_id: str, access_token: str) -> dict:
+    """{broker order id -> (filled qty, TRUE average fill price)} from today's trade book. The order book's
+    `tradedPrice` is TRUNCATED to 2 decimals (owner's account 2026-12-16: GLENMARK 1@3124.90 + 2@3125.00 shows
+    3124.96, true 3124.9667), so P&L booked from it drifts from FYERS's own figure. Trade book rows: orderNumber,
+    tradedQty, tradePrice (FYERS v3 trade book). Read-only; the caller reads it only when a fill must be priced."""
+    fy = _model(app_id, access_token)
+    resp = _call('tradebook', app_id, fy.tradebook, protective=True, retries=0)
+    if not isinstance(resp, dict) or resp.get('s') != 'ok':
+        raise OrderError(str((resp or {}).get('message', 'tradebook failed'))[:160])
+    acc: dict = {}
+    for t in (resp.get('tradeBook') or []):
+        oid = str(t.get('orderNumber') or t.get('id_fyers') or '')
+        try:
+            q, px = int(t.get('tradedQty') or 0), float(t.get('tradePrice') or 0)
+        except (TypeError, ValueError):
+            continue
+        if not oid or q <= 0 or px <= 0:
+            continue
+        a = acc.setdefault(oid, [0, 0.0])
+        a[0] += q; a[1] += q * px
+    return {oid: (q, v / q) for oid, (q, v) in acc.items() if q}
+
+
+class LegNotAStop(OrderError):
+    """The protective stop is no longer a working stop at the broker (it triggered and became a limit order,
+    or it is not pending) - there is nothing to modify as a stop."""
+
+
+def modify_stop_leg(app_id: str, access_token: str, broker_order_id: str, *, row: dict | None,
+                    qty: int | None = None, trigger: float | None = None, symbol: str | None = None) -> None:
+    """Modify a protective STOP leg using its ACTUAL type at the broker (`row` = its fetch_orderbook entry).
+      type 3 (SL-M)    -> type 3 with the new trigger (if any) and/or qty;
+      type 4 (SL-L)    -> type 4 with stopPrice AND limitPrice: when the trigger moves, the limit moves with it so
+                          the protection gap FYERS applied is kept; when only qty changes, the current prices are
+                          sent back unchanged (FYERS requires limitPrice for a stop-limit modify);
+      anything else    -> LegNotAStop (e.g. it triggered and is now a type-1 limit: not ours to re-price).
+    FYERS docs (modify single order): `id` + `type` mandatory, limitPrice for Limit/StopLimit, stopPrice for
+    Stop/StopLimit; only pending orders can be modified."""
+    if not row or row.get('status') != 'pending':
+        raise LegNotAStop('the stop order is not working at the broker')
+    try:
+        t = int(row.get('type')) if row.get('type') is not None else 3
+    except (TypeError, ValueError):
+        t = 3
+    if t == 3:
+        modify_live_order(app_id, access_token, broker_order_id, order_type=3, stop_price=trigger, qty=qty,
+                          symbol=symbol)
+        return
+    if t != 4:
+        raise LegNotAStop(f'the stop has become a type-{t} order at the broker (it has triggered)')
+    sp, lp = row.get('stop_price'), row.get('limit_price')
+    if not sp or not lp:
+        raise OrderError('the broker did not report the stop-limit prices; not modified')
+    sp, lp = float(sp), float(lp)
+    if trigger is not None:
+        gap = lp - sp                                   # negative for a sell stop (limit below the trigger)
+        sp, lp = float(trigger), float(trigger) + gap
+    modify_live_order(app_id, access_token, broker_order_id, order_type=4, stop_price=sp, limit_price=lp,
+                      qty=qty, symbol=symbol)
 
 
 def fetch_intraday_candles(app_id: str, access_token: str, *, symbol: str, day: str, minutes: int) -> list:
@@ -698,7 +780,15 @@ def fetch_orderbook(app_id: str, access_token: str, *, protective: bool = True) 
         out[oid] = {'status': _FY_STATUS.get(o.get('status'), 'pending'),
                     'traded_price': o.get('tradedPrice') or o.get('tradePrice') or None,
                     'tag': (o.get('orderTag') or '').split(':', 1)[-1],
-                    'qty': o.get('qty'), 'filled_qty': o.get('filledQty') or 0}
+                    'qty': o.get('qty'), 'filled_qty': o.get('filledQty') or 0,
+                    'symbol': o.get('symbol'), 'side': o.get('side'), 'product': o.get('productType'),
+                    'source': o.get('source'),
+                    # The order's ACTUAL type and prices at the broker. FYERS converts our SL-M stop (type 3) into a
+                    # stop-limit (type 4) with a protection limit, and a triggered stop into a plain limit (type 1)
+                    # - verified on the owner's account 2026-12-16. A modify must use these, not what we sent.
+                    'type': o.get('type'), 'limit_price': o.get('limitPrice'), 'stop_price': o.get('stopPrice'),
+                    # when it was placed: 'DD-MMM-YYYY hh:mm:ss' in IST (fyers.in/api-docs/v3 order book)
+                    'placed_at': o.get('orderDateTime')}
     return out
 
 
@@ -708,6 +798,7 @@ def fetch_orderbook(app_id: str, access_token: str, *, protective: bool = True) 
 # square-off, kill switch and exit sizing must never net against. A row with no productType (never seen from
 # FYERS; older test doubles) is treated as intraday.
 INTRADAY_PRODUCTS = ('INTRADAY', 'MARGIN', 'CO', 'BO')
+EQUITY_INTRADAY_PRODUCTS = ('INTRADAY', 'CO', 'BO')     # cash-equity intraday (no carried-forward MARGIN/NRML)
 DELIVERY_PRODUCTS = ('CNC', 'MTF')
 
 
@@ -731,7 +822,24 @@ def _positions_by_symbol(rows: list, products) -> dict:
         # Docs: netPositions[].realized_profit / unrealized_profit / pl (total) / netQty / ltp.
         row = {'net_qty': p.get('netQty', p.get('qty', 0)), 'last_price': p.get('ltp'),
                'realized': p.get('realized_profit'), 'unrealized': p.get('unrealized_profit'),
-               'buy_avg': p.get('buyAvg'), 'sell_avg': p.get('sellAvg')}
+               'buy_avg': p.get('buyAvg'), 'sell_avg': p.get('sellAvg'), 'net_avg': p.get('netAvg')}
+        try:   # sanity: a figure larger than the whole position's value is not believable; nor is a price <= 0
+            if row['unrealized'] is not None and row['last_price'] is not None:
+                ltp = float(row['last_price'])
+                gross = abs(float(row['net_qty'] or 0)) * ltp
+                if ltp <= 0:
+                    row['unrealized'] = 0.0
+                elif abs(float(row['unrealized'])) > gross:
+                    row['unrealized'] = None            # worked out below instead
+        except (TypeError, ValueError):
+            row['unrealized'] = None
+        if row['unrealized'] is None:
+            # Not in every reply: worked out as (last price - net average) x net quantity.
+            try:
+                nq, ltp, avg = float(row['net_qty'] or 0), row['last_price'], row['net_avg']
+                row['unrealized'] = round((float(ltp) - float(avg)) * nq, 2) if (nq and ltp and avg) else 0.0
+            except (TypeError, ValueError):
+                row['unrealized'] = None
         prev = out.get(sym)
         if prev is not None:                      # two allowed products of one symbol: add them up
             for k in ('net_qty', 'realized', 'unrealized'):
@@ -877,6 +985,44 @@ def invalidate_funds(app_id: str) -> None:
             _MARGIN_CACHE.pop(k, None)
 
 
+_FUNDS_READS: dict = {'day': None, 'n': {}}       # FYERS funds calls today, per app (quota visibility)
+
+
+def _count_funds_read(app_id: str) -> None:
+    """Count every real FYERS funds call. The funds page does not say which rate-limit bucket it is in, so
+    reads are kept on demand (before an entry, after an account event) and the day's total is logged."""
+    from datetime import date
+    today = date.today().isoformat()
+    if _FUNDS_READS['day'] != today:
+        if _FUNDS_READS['day'] is not None and _FUNDS_READS['n']:
+            print(f"[funds] FYERS funds reads on {_FUNDS_READS['day']}: {dict(_FUNDS_READS['n'])}")
+        _FUNDS_READS['day'], _FUNDS_READS['n'] = today, {}
+    n = _FUNDS_READS['n'][app_id] = _FUNDS_READS['n'].get(app_id, 0) + 1
+    if n % 25 == 0:
+        print(f'[funds] FYERS funds reads today for {app_id[:6]}…: {n}')
+
+
+def funds_reads_today(app_id: str) -> int:
+    return int(_FUNDS_READS['n'].get(app_id, 0)) if _FUNDS_READS['day'] else 0
+
+
+_FUNDS_EVENT_AT: dict = {}                        # app id -> monotonic time of the last event-driven refresh
+FUNDS_EVENT_DEBOUNCE = 30.0
+
+
+def funds_changed(app_id: str) -> bool:
+    """An order or trade happened on the account (the app's or a manual one, reported by the order socket):
+    drop the cached balance so the next on-demand read is fresh - at most once per 30 s per account. No
+    broker call is made here."""
+    now = time.monotonic()
+    if now - _FUNDS_EVENT_AT.get(app_id, -1e9) < FUNDS_EVENT_DEBOUNCE:
+        return False
+    _FUNDS_EVENT_AT[app_id] = now
+    invalidate_funds(app_id)
+    invalidate_broker_pnl(app_id)      # the positions read behind it is re-taken by the next engine pass
+    return True
+
+
 def fetch_funds(app_id: str, access_token: str, *, max_age: float | None = None) -> float:
     """Available trading balance (₹) from the broker, for live position sizing + eligibility. CACHED for
     `max_age` seconds (default FYERS_FUNDS_TTL), shared across pods via Valkey, to protect the free-plan
@@ -886,6 +1032,7 @@ def fetch_funds(app_id: str, access_token: str, *, max_age: float | None = None)
     if cached is not None:
         return cached
     fy = _model(app_id, access_token)
+    _count_funds_read(app_id)
     resp = _call('funds', app_id, fy.funds)
     if not isinstance(resp, dict) or resp.get('s') != 'ok':
         raise OrderError(str((resp or {}).get('message', 'funds lookup failed'))[:160])
@@ -961,17 +1108,38 @@ def _pnl_cache_get(app_id: str, ttl: float) -> dict | None:
     return None
 
 
+_PNL_SHOW_SECONDS = 15 * 60          # the Trades banner keeps showing the last figure this long (with its time)
+_PNL_SHOWN: dict[str, dict] = {}
+
+
 def _pnl_cache_set(app_id: str, snap: dict, ttl: float) -> None:
     import json
+    snap = {**snap, 'as_of': datetime.utcnow().isoformat()}
     c = _valkey_client()
     if c is not None:
         try:
             c.setex(f'brokerpnl:{app_id}', int(max(1, ttl)), json.dumps(snap))
+            # A separate, longer-lived copy for DISPLAY only: the decision cache above is dropped on every
+            # order event and expires in seconds, which made the Trades banner vanish and reappear.
+            c.setex(f'brokerpnl-shown:{app_id}', _PNL_SHOW_SECONDS, json.dumps(snap))
             return
         except Exception:
             pass
     with _PNL_LOCK:
         _PNL_CACHE[app_id] = (time.monotonic(), snap)
+        _PNL_SHOWN[app_id] = snap
+
+
+def invalidate_broker_pnl(app_id: str) -> None:
+    """Drop the cached intraday positions/P&L snapshot (an order or trade happened on the account)."""
+    c = _valkey_client()
+    if c is not None:
+        try:
+            c.delete(f'brokerpnl:{app_id}')
+        except Exception:
+            pass
+    with _PNL_LOCK:
+        _PNL_CACHE.pop(app_id, None)
 
 
 def broker_pnl_snapshot(app_id: str, access_token: str, *, max_age: float | None = None) -> dict:
@@ -983,21 +1151,96 @@ def broker_pnl_snapshot(app_id: str, access_token: str, *, max_age: float | None
     snap = _pnl_cache_get(app_id, ttl)
     if snap is not None:
         return snap
-    pos = fetch_positions(app_id, access_token)
+    raw = _read_positions(app_id, access_token)
+    pos = _positions_by_symbol(raw, INTRADAY_PRODUCTS)
+    # Cash-equity intraday only (NSE *-EQ, INTRADAY/CO/BO): what the daily loss limit and the manual-position
+    # checks use, so a carried-forward F&O (MARGIN/NRML) position can never trip the limit at the open.
+    eq = _positions_by_symbol([r for r in raw if str(r.get('symbol') or '').startswith('NSE:')
+                               and str(r.get('symbol') or '').endswith('-EQ')], EQUITY_INTRADAY_PRODUCTS)
     realized = round(sum(float(v.get('realized') or 0.0) for v in pos.values()), 2)
     unreal = round(sum(float(v.get('unrealized') or 0.0) for v in pos.values()), 2)
     snap = {'realized': realized, 'unrealized': unreal, 'total': round(realized + unreal, 2),
             'ts': time.time(),
-            'per_symbol': {k: {'realized': v.get('realized'), 'unrealized': v.get('unrealized')}
+            'eq_total': round(sum(float(v.get('realized') or 0.0) + float(v.get('unrealized') or 0.0)
+                                  for v in eq.values()), 2),
+            # FYERS's own figures for the cash-equity intraday book (gross: FYERS reports no charges here) - what
+            # the Trades page shows as the authoritative P&L, and what the per-symbol parity check compares with.
+            'eq_realized': round(sum(float(v.get('realized') or 0.0) for v in eq.values()), 2),
+            'eq_unrealized': round(sum(float(v.get('unrealized') or 0.0) for v in eq.values()), 2),
+            'eq_per_symbol': {k: {'realized': round(float(v.get('realized') or 0.0), 2),
+                                  'unrealized': round(float(v.get('unrealized') or 0.0), 2),
+                                  'net_qty': int(v.get('net_qty') or 0)} for k, v in eq.items()},
+            'eq_net': {k: int(v.get('net_qty') or 0) for k, v in eq.items()},
+            'per_symbol': {k: {'realized': v.get('realized'), 'unrealized': v.get('unrealized'),
+                               'net_qty': int(v.get('net_qty') or 0)}
                            for k, v in pos.items()}}
     _pnl_cache_set(app_id, snap, ttl)
     return snap
 
 
 def broker_pnl_cached(app_id: str) -> dict | None:
-    """Read-only: the last broker P&L snapshot the engine wrote, or None if cold/stale. Makes NO broker
-    call, so the web pod can show live broker P&L without ever spending quota."""
+    """Read-only, for DISPLAY: the last broker P&L snapshot the engine wrote (up to 15 minutes old, carrying
+    `as_of`), or None if there is none. Makes NO broker call. Decisions (loss limit, manual positions) never
+    use this: they use the short-lived cache through broker_pnl_snapshot."""
+    import json
+    c = _valkey_client()
+    if c is not None:
+        try:
+            v = c.get(f'brokerpnl-shown:{app_id}')
+            if v:
+                return json.loads(v)
+        except Exception:
+            pass
+    with _PNL_LOCK:
+        snap = _PNL_SHOWN.get(app_id)
+    if snap and snap.get('as_of'):
+        try:
+            if (datetime.utcnow() - datetime.fromisoformat(snap['as_of'])).total_seconds() <= _PNL_SHOW_SECONDS:
+                return snap
+        except ValueError:
+            pass
     return _pnl_cache_get(app_id, _PNL_TTL)
+
+
+# The user's own UNFILLED intraday orders placed directly in FYERS (one book, 2026-12-16), as last seen by the
+# engine's order-book read: shown read-only under Working orders. Shared across pods via Valkey; in-memory otherwise.
+_MANUAL_WORKING_TTL = 120
+_MANUAL_WORKING: dict = {}
+
+
+def set_manual_working(user_id, items: list) -> None:
+    import json
+    val = {'as_of': datetime.utcnow().isoformat(), 'items': list(items or [])}
+    with _PNL_LOCK:
+        _MANUAL_WORKING[str(user_id)] = val
+    c = _valkey_client()
+    if c is not None:
+        try:
+            c.set(f'manual-working:{user_id}', json.dumps(val), ex=_MANUAL_WORKING_TTL)
+        except Exception:
+            pass
+
+
+def manual_working(user_id) -> list:
+    """Read-only, no broker call: [] when none were seen in the last two minutes."""
+    import json
+    val = None
+    c = _valkey_client()
+    if c is not None:
+        try:
+            v = c.get(f'manual-working:{user_id}')
+            val = json.loads(v) if v else None
+        except Exception:
+            val = None
+    if val is None:
+        with _PNL_LOCK:
+            val = _MANUAL_WORKING.get(str(user_id))
+    try:
+        if not val or (datetime.utcnow() - datetime.fromisoformat(val['as_of'])).total_seconds() > _MANUAL_WORKING_TTL:
+            return []
+    except (KeyError, ValueError, TypeError):
+        return []
+    return list(val.get('items') or [])
 
 
 # The margin a given (symbol, qty, side) needs barely moves minute to minute, but the engine asks for it on

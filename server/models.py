@@ -214,6 +214,12 @@ class Order(Base):
     exit_order_id = Column(String(64))       # broker id of a market EXIT in flight ('?' = sent, reply lost)
     exit_sent_at = Column(DateTime)          # when that exit was sent
     exit_attempt = Column(Integer, default=0)   # numbers each exit attempt so every one has its own tag
+    # One book: how many of the user's own exit-side fills in this stock (untagged FYERS orders, intraday, per the order
+    # book) are already reflected in this row - counted at adoption/merge, raised when a manual part-close is booked or a
+    # user order adopted as a leg is booked. Fills beyond it are not on the row yet: an exit never sends those shares.
+    # NULL = not counted yet (rows from before this column): set from the order book on first sight.
+    user_fills_absorbed = Column(Integer)
+    fyers_merged = Column(Integer, default=0)   # shares added in the FYERS app were merged into this row (one book)
     stop_sent_at = Column(DateTime)          # the STOP leg was sent and its reply lost (wait before re-placing)
     target_sent_at = Column(DateTime)        # same, for the TARGET leg
     fill_price = Column(Float)               # actual entry fill price (set when it fills -> open)

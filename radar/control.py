@@ -79,6 +79,11 @@ EDITABLE_CONFIG = {
     # entries). daily_max_loss_pct = halt+FLATTEN when the day's net P&L crosses -X% of capital.
     # max_concurrent_positions / max_trades_per_day / consecutive_loss_pause = portfolio caps.
     'trading_halted': ('bool', None, None),
+    # Two-way sync ("one book"): adopt, protect and square off intraday positions the user places in the FYERS app.
+    'fyers_one_book': ('bool', None, None),
+    # Two-way sync: is the user's own stop-loss order in FYERS taken as an adopted position's stop ('stop'), or never
+    # ('entry': it may be their entry for a reversal)?
+    'fyers_opposite_stop_rule': ('choice', ('stop', 'entry'), None),
     'daily_max_loss_pct': ('num', 0.5, 20),   # 0 (= off) is not accepted: the kill switch always exists
     'max_concurrent_positions': ('int', 1, 100),
     'max_trades_per_day': ('int', 0, 1000),
@@ -184,6 +189,8 @@ USER_SETTINGS = (
     'new_trade_cutoff',          # no new entries after this time
     'square_off_time',           # everything is closed at this time
     'trading_halted',            # manual stop switch
+    'fyers_one_book',            # two-way sync: manage intraday trades placed directly in FYERS
+    'fyers_opposite_stop_rule',  # two-way sync: is the user's own FYERS stop-loss order a position's stop? stop | entry
     'swing_share_pct',           # swing: share of the ONE account it aims to hold (%)
     'swing_exec_mode',           # swing: manual | semi | auto
 )

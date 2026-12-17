@@ -184,5 +184,16 @@ class AutoVerdictTest(unittest.TestCase):
         self.assertEqual(self.db.query(Order).filter_by(source='auto_smc').one().target, 106.0)
 
 
+    def test_auto_waits_for_the_official_candle(self):
+        # Owner's decision 2026-12-16: AUTO enters only after FYERS's official candle has confirmed the retest.
+        self.rows = [row('AAA', 900, provisional=True)]
+        self.assertEqual(oe._auto_trade(self.db), 0)
+        self.assertEqual(self.orders(), [])
+        self.assertEqual(self.verdicts()['AAA'][0], 'awaiting_official')
+        self.rows = [row('AAA', 900)]                                   # the official candle confirmed it
+        self.assertEqual(oe._auto_trade(self.db), 1)
+        self.assertEqual(self.orders(), ['AAA'])
+
+
 if __name__ == '__main__':
     unittest.main()

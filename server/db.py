@@ -115,6 +115,8 @@ _ADDED_COLUMNS = {
         'exit_order_id': 'VARCHAR(64)',
         'exit_sent_at': 'TIMESTAMP',
         'exit_attempt': 'INTEGER DEFAULT 0',
+        'user_fills_absorbed': 'INTEGER',    # one book: user exit fills already reflected in the row (NULL = not counted)
+        'fyers_merged': 'INTEGER DEFAULT 0', # one book: FYERS-placed shares were merged into this row
         'stop_sent_at': 'TIMESTAMP',
         'target_sent_at': 'TIMESTAMP',
         "order_type": "VARCHAR(8) DEFAULT 'limit'",

@@ -22,7 +22,7 @@ export const Chip = ({ state, prov, children }) => (
 )
 
 // Fully-styled dropdown (custom menu so options are themed, unlike native <select>).
-export function Select({ value, onChange, options, placeholder = 'Select', width }) {
+export function Select({ value, onChange, options, placeholder = 'Select', width, disabled = false }) {
   const [open, setOpen] = useState(false)
   const [rect, setRect] = useState(null)
   const ref = useRef(null)
@@ -54,11 +54,12 @@ export function Select({ value, onChange, options, placeholder = 'Select', width
   const cur = options.find(o => String(o.value) === String(value))
   return (
     <div className="sel" ref={ref} style={width ? { width } : undefined}>
-      <button type="button" className={'sel-btn' + (open ? ' open' : '')} onClick={() => setOpen(!open)}>
+      <button type="button" className={'sel-btn' + (open ? ' open' : '')} disabled={disabled}
+        style={disabled ? { opacity: 0.5, cursor: 'not-allowed' } : undefined} onClick={() => { if (!disabled) setOpen(!open) }}>
         <span className={cur ? '' : 'faint'}>{cur ? cur.label : placeholder}</span>
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6l4 4 4-4" /></svg>
       </button>
-      {open && rect && createPortal(
+      {open && !disabled && rect && createPortal(
         // Rendered to <body> with fixed positioning so it never gets clipped by table/modal overflow.
         <div className="sel-menu" ref={menuRef} style={{
           position: 'fixed', top: rect.bottom + 6, left: rect.left, minWidth: rect.width, zIndex: 9999 }}>

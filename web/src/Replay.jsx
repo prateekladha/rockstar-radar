@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createChart } from 'lightweight-charts'
-import { api, fmt, bare } from './api.js'
+import { api, fmt, bare, money } from './api.js'
 import { Chip, Select, label } from './ui.jsx'
 
 // lightweight-charts has no timezone support and renders every axis label in UTC, so shift the
@@ -289,7 +289,7 @@ function DayStory({ symbol }) {
         {s.orders.map(o => (
           <div key={o.id} className="ds-row mono">
             {label(o.side)} {o.qty} @ {fmt(o.fill_price ?? o.entry)} · stop {fmt(o.stop)}{o.target ? ' · target ' + fmt(o.target) : ''} · <b>{o.status}</b>
-            {o.pnl != null ? ` · ${o.pnl >= 0 ? '+' : '-'}₹${Math.abs(Math.round(o.pnl)).toLocaleString('en-IN')}` : ''}
+            {o.pnl != null ? ` · ${o.pnl >= 0 ? '+' : ''}${money(o.pnl)}` : ''}
           </div>))}
       </>}
     </div>

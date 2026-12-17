@@ -45,3 +45,10 @@ export function fmtDateTime(iso) {
   // No `timeZone` option → toLocaleString uses the browser's local timezone (IST for us).
   return d.toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })
 }
+
+// Rupee amounts everywhere (P&L of every kind, capital, margin, risk, charges): always 2 decimals, Indian grouping.
+export const money = (x) => {
+  if (x == null || x === '' || isNaN(Number(x))) return '—'
+  const n = Math.round(Number(x) * 100) / 100        // round first, so -0.004 is ₹0.00, not -₹0.00
+  return (n < 0 ? '-₹' : '₹') + Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
