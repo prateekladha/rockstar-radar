@@ -693,6 +693,7 @@ class FyersPnlTest(unittest.TestCase):
         # 2026-12-17) although FYERS's own figure for the day (+996.30) was still available.
         started, calls = [], []
         fp._SNAP_AT.clear(); fp.PAGE_READS = True
+        self.enterContext(patch('radar.utils.now_ist', return_value=THU.replace(hour=18, minute=0)))
         with patch.object(fp.threading, 'Thread', side_effect=lambda **kw: started.append(kw) or Mock()), \
                 patch('server.order_engine._live_creds', return_value=('APPID', 'REAL_FYERS_ACCESS_TOKEN')), \
                 patch('server.broker_orders.broker_pnl_snapshot', side_effect=lambda a, t, **k: calls.append((a, t)) or {}):
@@ -708,9 +709,22 @@ class FyersPnlTest(unittest.TestCase):
         with patch('server.order_engine._live_creds', return_value=('APPID', 'T')):
             self.assertFalse(fp.warm_snapshot_async(self.db, self.user))      # paper users never read FYERS
 
+    def test_the_page_read_never_shows_the_previous_session_as_today(self):
+        # After midnight and before the open FYERS still lists YESTERDAY's positions; on a non-market day too.
+        fp.PAGE_READS = True
+        for when, ok in ((THU.replace(hour=0, minute=5), False), (THU.replace(hour=8, minute=59), False),
+                         (THU.replace(hour=9, minute=0), True), (THU.replace(hour=23, minute=55), True),
+                         (SAT.replace(hour=12, minute=0), False)):
+            fp._SNAP_AT.clear()
+            with patch.object(fp.threading, 'Thread', side_effect=lambda **kw: Mock()), \
+                    patch('server.order_engine._live_creds', return_value=('APPID', 'T')), \
+                    patch('radar.utils.now_ist', return_value=when):
+                self.assertEqual(fp.warm_snapshot_async(self.db, self.user), ok, when)
+
     def test_a_failed_page_read_never_raises(self):
         started = []
         fp._SNAP_AT.clear(); fp.PAGE_READS = True
+        self.enterContext(patch('radar.utils.now_ist', return_value=THU.replace(hour=18, minute=0)))
         with patch.object(fp.threading, 'Thread', side_effect=lambda **kw: started.append(kw) or Mock()), \
                 patch('server.order_engine._live_creds', return_value=('APPID', 'T')), \
                 patch('server.broker_orders.broker_pnl_snapshot', side_effect=RuntimeError('down')):

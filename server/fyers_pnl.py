@@ -709,6 +709,12 @@ def warm_snapshot_async(db: Session, user: User) -> bool:
         return False
     if getattr(user, 'trading_mode', 'paper') != 'live' or getattr(user, 'sim_enabled', 0):
         return False
+    # Only while FYERS's positions are TODAY's session: from 09:00 IST on a market day until midnight. After midnight
+    # (and before the open) FYERS still lists the PREVIOUS session's positions, which the page would show as today's.
+    from radar.utils import is_market_day, now_ist
+    _now = now_ist()
+    if not is_market_day(_now.date()) or _now.strftime('%H:%M') < '09:00':
+        return False
     uid = user.id
     with _LOCK:
         if time.monotonic() - _SNAP_AT.get(uid, -1e9) < SNAP_EVERY:
