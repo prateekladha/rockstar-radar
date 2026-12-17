@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="theme-color" content="#0a0e16" />
+
+  <title>Trades You Place Directly in FYERS: How Two-Way Sync Works in Rockstar Radar</title>
+  <meta name="description" content="What Rockstar Radar does with intraday trades you place directly in the FYERS app. With two-way sync on, they are adopted, given a stop, counted in your limits and squared off; with it off, new ones are left alone. Covers what is never touched and what to check yourself." />
+  <meta name="author" content="Rockstar Radar" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://intraday.live/blog/managing-trades-placed-in-fyers" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Rockstar Radar" />
+  <meta property="og:locale" content="en_IN" />
+  <meta property="og:url" content="https://intraday.live/blog/managing-trades-placed-in-fyers" />
+  <meta property="og:title" content="Trades You Place Directly in FYERS: How Two-Way Sync Works in Rockstar Radar" />
+  <meta property="og:description" content="What Rockstar Radar does with intraday trades you place directly in the FYERS app. With two-way sync on, they are adopted, given a stop, counted in your limits and squared off; with it off, new ones are left alone. Covers what is never touched and what to check yourself." />
+  <meta property="og:image" content="https://intraday.live/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="article:published_time" content="2026-12-17" />
+  <meta property="article:modified_time" content="2026-12-17" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Trades You Place Directly in FYERS: How Two-Way Sync Works in Rockstar Radar" />
+  <meta name="twitter:description" content="What Rockstar Radar does with intraday trades you place directly in the FYERS app. With two-way sync on, they are adopted, given a stop, counted in your limits and squared off; with it off, new ones are left alone. Covers what is never touched and what to check yourself." />
+  <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BlogPosting",
+    "headline": "Trades You Place Directly in FYERS: How Two-Way Sync Works in Rockstar Radar",
+    "description": "What Rockstar Radar does with intraday trades you place directly in the FYERS app. With two-way sync on, they are adopted, given a stop, counted in your limits and squared off; with it off, new ones are left alone. Covers what is never touched and what to check yourself.",
+    "url": "https://intraday.live/blog/managing-trades-placed-in-fyers",
+    "mainEntityOfPage": {
+      "@type": "WebPage",
+      "@id": "https://intraday.live/blog/managing-trades-placed-in-fyers"
+    },
+    "image": "https://intraday.live/og-cover.png",
+    "datePublished": "2026-12-17",
+    "dateModified": "2026-12-17",
+    "inLanguage": "en-IN",
+    "author": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/",
+      "logo": {
+        "@type": "ImageObject",
+        "url": "https://intraday.live/favicon.svg"
+      }
+    },
+    "wordCount": 1115
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Home",
+        "item": "https://intraday.live/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "Blog",
+        "item": "https://intraday.live/blog"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "name": "Trades placed in FYERS",
+        "item": "https://intraday.live/blog/managing-trades-placed-in-fyers"
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0a0e16; --panel: #121826; --border: #1f2838; --text: #e7ecf3;
+      --muted: #9aa7bd; --accent: #4f9dff; --accent-2: #6ee7b7; --code: #0e1422;
+      --maxw: 760px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .nav {
+      display: flex; align-items: center; gap: 10px; max-width: var(--maxw);
+      margin: 0 auto; padding: 18px 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+    .brand .mark { font-size: 20px; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); font-weight: 500; }
+    .spring { flex: 1; }
+    .btn {
+      display: inline-block; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      color: var(--text); font-weight: 600; font-size: 14px; cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #04101f; }
+    main { max-width: var(--maxw); margin: 0 auto; padding: 8px 20px 64px; }
+    .crumbs { font-size: 13px; color: var(--muted); margin: 8px 0 18px; }
+    .crumbs a { color: var(--muted); }
+    h1 { font-size: 32px; line-height: 1.25; margin: 6px 0 10px; letter-spacing: -0.02em; }
+    h2 { font-size: 22px; margin: 38px 0 12px; letter-spacing: -0.01em; }
+    h3 { font-size: 17px; margin: 22px 0 6px; }
+    .lede { font-size: 18px; color: var(--muted); margin: 0 0 8px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 26px; }
+    .callout {
+      background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 14px 16px; margin: 18px 0; color: var(--text);
+    }
+    .callout.warn { border-left-color: #f0b429; }
+    .callout.safe { border-left-color: var(--accent-2); }
+    ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 10px 0; }
+    ol.steps > li {
+      counter-increment: s; position: relative; padding: 18px 18px 18px 60px; margin: 14px 0;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    ol.steps > li::before {
+      content: counter(s); position: absolute; left: 16px; top: 18px; width: 30px; height: 30px;
+      display: grid; place-items: center; background: var(--accent); color: #04101f;
+      border-radius: 50%; font-weight: 700;
+    }
+    ol.steps h3 { margin-top: 0; }
+    code, kbd {
+      background: var(--code); border: 1px solid var(--border); border-radius: 6px;
+      padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+      color: var(--accent-2); overflow-wrap: anywhere;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
+    th, td { text-align: left; padding: 10px 12px; border: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--panel); }
+    details {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 16px; margin: 10px 0;
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 10px 0 2px; color: var(--muted); }
+    article ul, article ol { padding-left: 22px; }
+    article li { margin: 6px 0; }
+    ol.steps { padding-left: 0; }
+    ol.steps > li ul { margin: 8px 0; }
+    .src a { overflow-wrap: anywhere; }
+    .tscroll { overflow-x: auto; }
+    .more { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 14px 0; }
+    .more a { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; color: var(--text); font-size: 14.5px; font-weight: 600; }
+    .more a:hover { border-color: var(--accent); text-decoration: none; }
+    .cta {
+      text-align: center; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px 20px; margin: 40px 0 10px;
+    }
+    footer { max-width: var(--maxw); margin: 0 auto; padding: 24px 20px 48px; color: var(--muted); font-size: 13px; }
+    footer a { color: var(--muted); }
+    .disc { margin-top: 10px; }
+    @media (max-width: 520px) { h1 { font-size: 26px; } main { padding-bottom: 48px; } }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
+    <span class="spring"></span>
+    <a class="btn primary" href="/login">Sign in</a>
+  </nav>
+
+  <main>
+    <div class="crumbs"><a href="/">Home</a> › <a href="/blog">Blog</a> › Trades placed in FYERS</div>
+
+    <article>
+      <h1>Trades You Place Directly in FYERS: How Two-Way Sync Works in Rockstar Radar</h1>
+      <p class="lede">If you trade in the FYERS app as well as through Rockstar Radar, read this before you go live.</p>
+      <p class="meta">Live trading · ~6 min · Updated 17 December 2026</p>
+
+      <p>Many people use both: <a href="/">Rockstar Radar</a> for its signals, and the FYERS app for trades of
+      their own. That raises a fair question. What does Rockstar Radar do about a position it did not open?</p>
+
+      <p>The answer is one setting on <strong>My settings</strong>, under <strong>Trades you place in
+      FYERS</strong>:</p>
+      <p><strong>Manage trades I place in FYERS (two-way sync)</strong></p>
+
+      <p>It applies to <strong>live trading only</strong>. In paper mode and in the practice simulation, nothing
+      in your FYERS account is read for this purpose or touched.</p>
+
+      <div class="callout warn">
+        <strong>It is ON by default.</strong> Unless you have turned it off, the app will place and cancel real
+        orders for positions <em>you</em> opened in FYERS, and it will close them at your square-off time. Open
+        My settings and look at the tick box before your first live session. If that is not what you want, turn
+        it off. The Stop trading switch does not pause it.
+      </div>
+
+      <h2>When two-way sync is ON</h2>
+      <p>The app treats your FYERS intraday account as one book. In the words of the setting itself: intraday
+      positions you place in the FYERS app are adopted, given a stop, counted in your limits and squared off
+      with the rest.</p>
+
+      <h3>A position you open in FYERS</h3>
+      <ul>
+        <li>It appears on the Trades page with a <strong>FYERS</strong> tag, and you are told it is now managed
+        by the platform.</li>
+        <li>If you placed your own stop-loss or target order for it in FYERS, the app uses them as its stop and
+        target when they clearly match the position (see the second setting, below).</li>
+        <li>If it has no stop, the app places a default one, set at a distance based on the stock's daily
+        volatility.</li>
+        <li>It counts towards your max open positions.</li>
+        <li>Its profit or loss counts towards your daily loss limit.</li>
+        <li>It is closed at your <strong>Close everything at</strong> time.</li>
+      </ul>
+
+      <h3>Shares you add in FYERS to a position the app already holds</h3>
+      <p>They are merged into the same position, at the average price FYERS reports. The stop and target then
+      cover the whole quantity. On the Trades page the row is marked <strong>+FYERS</strong>.</p>
+
+      <h3>A stop or target you change in the FYERS app</h3>
+      <p>If you move the stop trigger or the target price of an app position inside the FYERS app, the app
+      takes your new price. It does not move it back.</p>
+
+      <h3>At square-off</h3>
+      <p>Everything intraday is closed, including positions you opened in FYERS. Your own pending intraday
+      orders in FYERS, for stocks where you hold no position, are cancelled too, so that a late fill does not
+      leave you with a new position after the cut-off.</p>
+
+      <h3>At the daily loss limit</h3>
+      <p>The limit looks at the whole intraday account. When it is hit, every intraday position is closed,
+      including the ones you placed in FYERS, and no new trade is opened that day.</p>
+
+      <h2>When two-way sync is OFF</h2>
+      <ul>
+        <li>New positions you open in FYERS are <strong>not</strong> adopted. The app places no stop for them
+        and does not square them off. They are yours to manage in FYERS.</li>
+        <li>Positions that were already adopted while it was on <strong>stay protected</strong> until they
+        close. Turning the setting off in the middle of the day does not strip their stops.</li>
+        <li>The app carries on managing the positions it opened itself.</li>
+      </ul>
+      <p>With sync off, remember that your own FYERS positions sit outside the app's limits. The app's max open
+      positions and its square-off do not cover them.</p>
+
+      <h2>Your own stop-loss orders: one more choice</h2>
+      <p>Next to the tick box is a second setting, <strong>Your own stop-loss orders in FYERS</strong>. It only
+      matters while two-way sync is on.</p>
+      <table>
+        <thead><tr><th>Option</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td>Use as the stop when it clearly matches</td><td>For a position the app adopts, your stop-loss
+          order becomes its stop, but only when it is the only such order and it is no bigger than the
+          holding.</td></tr>
+          <tr><td>Never treat as a stop</td><td>Your stop-loss orders are left alone and the app places its own
+          stop. Choose this if you use such orders to <em>enter</em> a reversal trade, not to protect a
+          position.</td></tr>
+        </tbody>
+      </table>
+
+      <h2>What is never touched</h2>
+      <ul>
+        <li><strong>Delivery holdings.</strong> Only intraday cash-equity positions are in scope.</li>
+        <li><strong>Swing holdings.</strong> The swing module's delivery positions are separate.</li>
+        <li><strong>Anything outside market hours.</strong> Adoption only runs during the trading session.</li>
+      </ul>
+
+      <h2>How carefully it decides</h2>
+      <p>Acting on a position the app did not open is a serious step, so the app is deliberately slow to do it.
+      A difference between your FYERS positions and the app's own records has to be seen on two separate reads
+      and then agree with a fresh third one. Nothing of the app's own may be in flight in that stock at the
+      time. An empty or incomplete reply from the broker never causes a position to be adopted or closed.</p>
+
+      <p>In practice that means a position you open in FYERS is usually picked up within a minute or two, not
+      instantly. During that gap it has only whatever protection you gave it yourself.</p>
+
+      <h2>Where the P&amp;L comes from</h2>
+      <p>In live mode the Trades page shows your FYERS account's own intraday figures, labelled FYERS, with
+      the app's trades as a separate line. The account figures include the trades you placed in the FYERS app.
+      If the FYERS figure cannot be read at that moment, the page says so and shows only the trades placed
+      through the app. Charges per trade are estimates; FYERS's actual charges for the day appear after the
+      close.</p>
+
+      <h2>What to check yourself</h2>
+      <p>Two-way sync is a convenience and a safety net. It is not a substitute for looking.</p>
+      <ul>
+        <li>After placing a trade in FYERS, confirm on the Trades page that it shows with a FYERS tag and a
+        stop.</li>
+        <li>If you use bracket, cover or other special order types, watch how they appear the first time. Do
+        not assume.</li>
+        <li>Two people logged in to Rockstar Radar on the same FYERS account is a special case. Avoid it.</li>
+        <li>Before the market closes, open FYERS and confirm you are flat.</li>
+        <li>If the app, the feed or the broker's API is having a bad day, manage your positions in FYERS
+        directly.</li>
+      </ul>
+
+      <div class="callout warn">
+        <strong>Risk note.</strong> Intraday trading can lose money quickly. Rockstar Radar is software that applies
+        fixed rules to market data. It is not investment advice, it is not a SEBI-registered investment adviser or
+        research analyst, and nothing on this page promises a profit or a result. You decide what to trade and you
+        are responsible for every order in your broker account.
+      </div>
+
+      <p>Related: <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a> ·
+      <a href="/blog/risk-management-on-rockstar-radar">Risk settings explained</a></p>
+
+      <h2>More guides</h2>
+      <div class="more">
+        <a href="/blog/getting-started">Getting started</a>
+        <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a>
+        <a href="/blog/smc-radar-explained">SMC radar explained</a>
+        <a href="/blog/risk-management-on-rockstar-radar">Risk settings</a>
+        <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>
+        <a href="/blog/rockstar-radar-vs-alternatives">Comparison</a>
+        <a href="/blog/how-to-connect-fyers">Connect your FYERS account</a>
+      </div>
+
+      <div class="cta">
+        <h2 style="margin-top:0">Try it on paper first</h2>
+        <p class="lede" style="margin-bottom:16px">Sign in free and start in paper mode. No money moves until you choose live trading.</p>
+        <a class="btn primary" href="/login">Sign in</a>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
+    company named on this page; their names are trademarks of their owners.</div>
+  </footer>
+</body>
+</html>

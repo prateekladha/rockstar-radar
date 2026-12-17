@@ -80,6 +80,7 @@ from .routers import (alerts, brokers, charts, family, insights,  # noqa: E402
                       simulation, stream, support, symbols, trading, watchlist)
 from .routers import swing as swing_router  # noqa: E402
 from .routers import pipeline as pipeline_router  # noqa: E402
+from .routers import analytics_proxy  # noqa: E402
 app.include_router(stream.router)
 app.include_router(brokers.router)
 app.include_router(alerts.router)
@@ -93,6 +94,7 @@ app.include_router(support.router)
 app.include_router(simulation.router)
 app.include_router(swing_router.router)
 app.include_router(pipeline_router.router)
+app.include_router(analytics_proxy.router)   # /ingest/* -> PostHog (first-party analytics)
 
 
 # ----------------------------------------------------------------- auth
@@ -853,9 +855,54 @@ def blog_index():
     return _blog_file('index.html') or HTMLResponse('<h1>Blog coming soon.</h1>', status_code=404)
 
 
-@app.get('/blog/how-to-connect-fyers', response_class=HTMLResponse)
-def blog_connect_fyers():
-    return _blog_file('how-to-connect-fyers.html') or HTMLResponse('<h1>Not found</h1>', status_code=404)
+def _blog_slug_ok(slug: str) -> bool:
+    """A post's slug: lowercase letters, digits and hyphens only - so it can never name a path, a dotfile or
+    anything outside web/dist/blog. ('index' is the listing at /blog, not a post.)"""
+    return (0 < len(slug) <= 80 and slug != 'index'
+            and all(c in 'abcdefghijklmnopqrstuvwxyz0123456789-' for c in slug))
+
+
+# A missing post gets a real 404 in the blog's own look (inline, so it needs no built file).
+_BLOG_404 = """<!doctype html>
+<html lang="en-IN"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex" /><link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<title>Page not found — Rockstar Radar</title>
+<style>
+body{margin:0;background:#0a0e16;color:#e7ecf3;font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+a{color:#4f9dff;text-decoration:none}a:hover{text-decoration:underline}
+.nav{display:flex;align-items:center;max-width:760px;margin:0 auto;padding:18px 20px;font-weight:700}
+.nav a{color:#e7ecf3}
+main{max-width:760px;margin:0 auto;padding:48px 20px 64px}
+h1{font-size:30px;margin:0 0 8px;letter-spacing:-.02em}
+p{color:#9aa7bd;margin:0 0 22px}
+.btn{display:inline-block;padding:9px 16px;border-radius:10px;border:1px solid #1f2838;color:#e7ecf3;font-weight:600;font-size:14px;margin-right:8px}
+.btn.primary{background:#4f9dff;border-color:#4f9dff;color:#04101f}
+</style></head>
+<body><nav class="nav"><a href="/">⚡ Rockstar&nbsp;Radar</a></nav>
+<main><h1>Page not found</h1>
+<p>There is no guide at this address. It may have been renamed.</p>
+<a class="btn primary" href="/blog">All guides</a><a class="btn" href="/">Home</a></main>
+</body></html>"""
+
+
+@app.get('/blog/{slug}', response_class=HTMLResponse)
+@app.get('/blog/{slug}/', response_class=HTMLResponse)
+def blog_post(slug: str):
+    """Any post: /blog/<slug> serves web/dist/blog/<slug>.html, so a new post is just a new file (no route to add).
+    The old `<slug>.html` address keeps working (each page's canonical link points at the clean URL); a trailing
+    slash serves the same post."""
+    if slug.endswith('.html'):
+        slug = slug[:-5]
+    page = _blog_file(slug + '.html') if _blog_slug_ok(slug) else None
+    return page or HTMLResponse(_BLOG_404, status_code=404)
+
+
+@app.get('/blog/{slug}/{rest:path}', response_class=HTMLResponse)
+def blog_nested(slug: str, rest: str):
+    """Posts are one level deep. Anything nested (/blog/a/b) is a real 404 in the blog's look, not the app shell
+    with a 200 (which the catch-all below would give it)."""
+    return HTMLResponse(_BLOG_404, status_code=404)
 
 
 # ----------------------------------------------------------------- SPA

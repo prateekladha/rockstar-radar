@@ -47,7 +47,12 @@ jobs:
       - name: Build + push image (amd64 + arm64)
         run: |
           echo "${{ secrets.OCIR_TOKEN }}" | docker login "${REGISTRY%%/*}" -u "${{ secrets.OCIR_USERNAME }}" --password-stdin
+          # PostHog PROJECT key comes from the repo variable VITE_POSTHOG_KEY (Settings -> Secrets and variables ->
+          # Actions -> Variables). It is a publishable client key (it ships in the browser bundle), but it is kept out
+          # of the repo. With the variable unset the web build simply has analytics switched off.
           docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg VITE_POSTHOG_KEY="${{ vars.VITE_POSTHOG_KEY }}" \
+            --build-arg VITE_POSTHOG_HOST="/ingest" \
             -t "$REGISTRY/app:$SHA" -t "$REGISTRY/app:latest" --push .
 
       - name: OCI auth + kubeconfig

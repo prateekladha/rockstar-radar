@@ -50,5 +50,6 @@ export function fmtDateTime(iso) {
 export const money = (x) => {
   if (x == null || x === '' || isNaN(Number(x))) return '—'
   const n = Math.round(Number(x) * 100) / 100        // round first, so -0.004 is ₹0.00, not -₹0.00
-  return (n < 0 ? '-₹' : '₹') + Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  // A true minus sign joined to the rupee sign with a WORD JOINER: a line can never break between them.
+  return (n < 0 ? '\u2212\u2060₹' : '₹') + Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }

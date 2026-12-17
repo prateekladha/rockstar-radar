@@ -3,6 +3,7 @@ import { api } from './api.js'
 import Chart from './Chart.jsx'
 import { Select, SearchInput, label } from './ui.jsx'
 import { SymbolSearch } from './Trades.jsx'
+import { track } from './analytics.js'
 
 export default function Watchlist() {
   const [data, setData] = useState(null)
@@ -29,12 +30,14 @@ export default function Watchlist() {
     if (!sym) return
     setPinBusy(true); setPinErr('')
     try {
-      setPins(await api('/api/smart-watchlist/pins', { method: 'POST', body: { symbol: sym } }))
+      const next = await api('/api/smart-watchlist/pins', { method: 'POST', body: { symbol: sym } })
+      setPins(next); track('watchlist_changed', { action: 'pin_added', pin_count: (next?.items || []).length })
       setPinSym(''); load()
     } catch (e) { setPinErr(e.message) } finally { setPinBusy(false) }
   }
   const removePin = async (sym) => {
-    setPins(await api('/api/smart-watchlist/pins/' + encodeURIComponent(sym), { method: 'DELETE' }))
+    const next = await api('/api/smart-watchlist/pins/' + encodeURIComponent(sym), { method: 'DELETE' })
+    setPins(next); track('watchlist_changed', { action: 'pin_removed', pin_count: (next?.items || []).length })
     load()
   }
 
@@ -94,7 +97,7 @@ export default function Watchlist() {
             {p.pinned && <span className="chip CONFIRMED" style={{ marginLeft: 6 }}>Pinned</span>}
             <span className="spring" />
             {p.pinned && <button className="btn" onClick={() => removePin(p.symbol)}>Unpin</button>}
-            <button className="btn" onClick={() => setChartSym('NSE:' + p.symbol + '-EQ')}>Chart</button>
+            <button className="btn" onClick={() => { track('chart_opened', { source: 'watchlist' }); setChartSym('NSE:' + p.symbol + '-EQ') }}>Chart</button>
           </div>
           <div className="panel-b">
             <div className="rlayout rl-even">

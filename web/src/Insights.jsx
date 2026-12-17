@@ -20,10 +20,48 @@ export default function Insights() {
   useEffect(() => { setS(null); api('/api/insights?mode=' + mode).then(setS).catch(() => {}) }, [mode])
   useEffect(() => { setRev(null); api('/api/insights/strategy-review?mode=' + mode).then(setRev).catch(() => {}) }, [mode])
   if (!s) return <div className="empty">Loading insights…</div>
-  if (!s.trades && !s.open) return <div className="empty"><div className="big">No trades yet</div>Your performance shows up here once you've taken a few trades.</div>
+  if (!s.trades && !s.open && !(s.live_view && s.fyers && s.fyers.days.length)) return <div className="empty"><div className="big">No trades yet</div>Your performance shows up here once you've taken a few trades.</div>
+
+  const fy = s.live_view ? s.fyers : null
+  const b = s.live_view ? s.broker_pnl : null
+  const bTot = b && b.eq_realized != null ? b.eq_realized + (b.eq_unrealized || 0) : (b ? b.total : null)
+  const bAsOf = b && b.as_of ? new Date(b.as_of + 'Z').toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false, hour: '2-digit', minute: '2-digit' }) : null
+  const bStale = b && b.as_of && (Date.now() - new Date(b.as_of + 'Z').getTime()) > 15 * 60000
+  const nDays = fy ? `${fy.charges_days} day${fy.charges_days === 1 ? '' : 's'} with FYERS charges` : ''
 
   return (
     <div>
+      {s.live_view ? (
+        <>
+          <div className="kpis">
+            {bTot != null
+              ? <Tile label={<>Today (gross) <span className="srcchip">FYERS</span></>} val={money(bTot)} num={bTot} cls={bStale ? '' : 'live'}
+                  sub={<span style={bStale ? { color: 'var(--warn-ink)' } : undefined}>intraday{bAsOf ? ` · as of ${bAsOf}` : ''}{bStale ? ' · may be out of date' : ''}</span>} />
+              : <Tile label="Today · app trades only" val={money(s.app_today_gross ?? 0)} num={s.app_today_gross ?? 0} sub="FYERS figure unavailable · before charges" />}
+            {fy && fy.charges_days > 0
+              ? <Tile label={<>Net P&L <span className="srcchip">FYERS</span></>} val={money(fy.net_actual)} num={fy.net_actual} sub={nDays} />
+              : <Tile label="Net P&L · app trades only" val={money(s.realised)} num={s.realised} sub="estimated charges · no FYERS days yet" />}
+            {fy && fy.charges_days > 0
+              ? <Tile label={<>Charges <span className="srcchip">FYERS</span></>} val={money(fy.charges_actual)} sub={nDays} />
+              : <Tile label="Charges" val="—" sub="FYERS's actual charges not read yet" />}
+            <Tile label="Win rate" val={s.win_rate + '%'} cls="accent" sub={`${s.wins}W / ${s.losses}L · app trades`} />
+            <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub="per trade · app trades" />
+            <Tile label="Total R" val={s.total_r + 'R'} sub={`cumulative · ${s.trades} app trades`} />
+          </div>
+          <div className="fyline">
+            Live figures are FYERS's own. <b>Past days</b> (up to 90 days back) come from its realised P&L and charges reports: all your
+            equity trades, including trades you placed in the FYERS app and delivery (swing) sells. <b>Today</b> is the live
+            intraday figure, before charges. Win rate and R are measured on the trades placed through this app.
+            {fy && fy.broker === 'no_broker' && <> <b>Connect your own FYERS account</b> (Brokers page) to see FYERS's day figures here.</>}
+            {fy && fy.broker === 'no_login' && fy.pending_days > 0 && <> <b>Log in to FYERS today</b> to read the {fy.pending_days} day{fy.pending_days === 1 ? '' : 's'} still missing.</>}
+            {fy && fy.broker === 'ok' && fy.unread && fy.unread.unread > 0 && !fy.fetching
+              ? <> <b style={{ color: 'var(--warn-ink)' }}>Could not read {fy.unread.unread} day{fy.unread.unread === 1 ? '' : 's'} from FYERS</b> on the last try
+                ({fmtTime(fy.unread.at)}) — it did not answer. It is tried again automatically; the days already read are shown below.</>
+              : fy && fy.broker === 'ok' && (fy.fetching || fy.pending_days > 0) && <> <b>{fy.pending_days} day{fy.pending_days === 1 ? '' : 's'} still to read from FYERS</b> — a few at a time (older days outside market hours); reopen this page in a few minutes.</>}
+            {!fy && ' FYERS day figures are unavailable just now; the chart below adds up app trades only.'}
+          </div>
+        </>
+      ) : (
       <div className="kpis">
         <Tile label="Gross P&L" val={money(s.running_pnl_gross ?? s.running_pnl)} num={s.running_pnl_gross ?? s.running_pnl} cls="live" sub="this session · before charges" />
         <Tile label="Net P&L" val={money(s.running_pnl_net ?? s.running_pnl)} num={s.running_pnl_net ?? s.running_pnl} cls="live" sub="after charges · live" />
@@ -32,6 +70,7 @@ export default function Insights() {
         <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub="per trade" />
         <Tile label="Total R" val={s.total_r + 'R'} sub={`cumulative · ${s.trades} trades`} />
       </div>
+      )}
 
       <div className="note" style={{ marginTop: 0, marginBottom: 16 }}>
         <strong>What's “R”?</strong> R is your result measured in units of the risk you took.
@@ -41,12 +80,22 @@ export default function Insights() {
       </div>
 
       <div className="panel" style={{ marginBottom: 16 }}>
-        <div className="panel-h"><h2>Daily P&L</h2><span className="hint">{s.sim ? 'practice ₹ per session' : 'realised ₹ per ended trading day'}</span>
+        <div className="panel-h"><h2>Daily P&L</h2><span className="hint">{s.sim ? 'practice ₹ per session' : fy ? "net ₹ per ended trading day · FYERS's figures where read" : 'realised ₹ per ended trading day'}</span>
           <span className="spring" /><ChartToggle v={pnlKind} set={setPnlKind} /></div>
         <div className="panel-b">{s.daily_pnl?.length
-          ? <TradeChart points={s.daily_pnl.map(d => ({ label: d.day, value: d.pnl }))} kind={pnlKind} unit="₹" />
+          ? <>
+            <TradeChart points={s.daily_pnl.map(d => ({ label: d.day, value: d.pnl, basis: fy ? d.basis : null,
+              name: fy && d.basis ? fmtDay(d.day) + ' · ' + BASIS[d.basis] : undefined }))} kind={pnlKind} unit="₹" />
+            {fy && <div className="chartlegend">
+              <span><i />FYERS net (after actual charges)</span>
+              {s.daily_pnl.some(d => d.basis === 'fyers_gross') && <span><i className="prov" />FYERS gross — charges still to come</span>}
+              {s.daily_pnl.some(d => d.basis === 'app') && <span><i className="est" />app trades only, estimated charges — FYERS's figure not read</span>}
+            </div>}
+          </>
           : <div className="empty">{s.sim ? 'No completed practice sessions yet.' : 'No realised days yet — today books after the 3:30 PM close.'}</div>}</div>
       </div>
+
+      {fy && fy.days.length > 0 && <FyersDays fy={fy} />}
 
       <div className="panel" style={{ marginBottom: 16 }}>
         <div className="panel-h"><h2>Equity curve</h2><span className="hint">cumulative R by trade number · hover a point</span></div>
@@ -75,6 +124,12 @@ export default function Insights() {
           <div className="panel-h"><h2>Strategy review</h2>
             <span className="hint">real-cost P&amp;L, exits &amp; SMC score edge · {rev.mode}</span></div>
           <div className="panel-b">
+            {fy && fy.charges_days > 0 && (
+              <div className="fyline" style={{ margin: '0 0 12px' }}>
+                The three figures below are the app's own trades with <b>estimated</b> charges. FYERS's actual for the last 90 days
+                ({nDays}, hand-placed and delivery trades included): gross <b>{money(fy.gross_actual)}</b> ·
+                charges <b>{money(fy.charges_actual)}</b> · net <b>{money(fy.net_actual)}</b>.
+              </div>)}
             <div className="kpis">
               <Tile label="Gross P&L" val={money(rev.costs.gross_pnl)} sub="before costs" />
               <Tile label="Charges" val={money(-rev.costs.charges)} cls="down"
@@ -106,10 +161,119 @@ export default function Insights() {
   )
 }
 
+const BASIS = { fyers_net: 'FYERS net', fyers_gross: 'FYERS gross (provisional)', app: 'app trades only (estimate)' }
+const inr = (v) => v == null ? '—' : money(v)
+const inkOf = (v) => v == null ? undefined : { color: v >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }
+
+// LIVE: FYERS's figures per day (gross / actual charges / net) next to what the app's own trades made, and the
+// per-strategy groups that add up to FYERS's total. A day row opens the hand-placed trades and charge lines.
+function FyersDays({ fy }) {
+  const [open, setOpen] = useState(null)
+  const [detail, setDetail] = useState({})
+  const [asked, setAsked] = useState({})
+  const days = [...fy.days].reverse()
+  const load = (day) => api('/api/insights/fyers-day/' + day).then(x => setDetail(m => ({ ...m, [day]: x }))).catch(() => {})
+  const toggle = (d) => {
+    if (open === d.day) return setOpen(null)
+    setOpen(d.day)
+    if (!detail[d.day]) load(d.day)
+  }
+  const reread = (day) => {
+    setAsked(m => ({ ...m, [day]: 'asking' }))
+    api('/api/insights/fyers-day/' + day + '/reread', { method: 'POST' })
+      .then(r => setAsked(m => ({ ...m, [day]: r && r.ok ? 'queued' : (r && r.reason) || 'failed' })))
+      .catch(() => setAsked(m => ({ ...m, [day]: 'failed' })))
+  }
+  const sum = fy.groups.reduce((a, g) => a + g.gross, 0)
+  const x = open ? detail[open] : null
+  const hints = {
+    'Manual (FYERS)': "FYERS's total minus everything else here",
+    'Swing (delivery)': 'stocks traded only as delivery that day',
+    'F&O': 'futures and options, from FYERS\'s report',
+    'Other products': 'stocks traded only in a product type this app does not know',
+    'Unexplained difference': 'days with no hand-placed fill: prices / rounding',
+  }
+  return (
+    <div className="rlayout rl-wide" style={{ marginBottom: 16 }}>
+      <div className="panel">
+        <div className="panel-h"><h2>Day by day</h2><span className="hint">FYERS's gross, actual charges and net · click a day for details<span className="scrollhint"> · scroll sideways for more →</span></span></div>
+        <div className="tbl-wrap fytable" style={{ maxHeight: 420, borderRadius: open ? 0 : undefined }}>
+          <table>
+            <thead><tr><th>Day</th><th className="num">Gross</th><th className="num">Charges</th><th className="num">Net</th>
+              <th className="num" title="Gross P&L of the trades placed through this app that day">App trades</th>
+              <th className="num" title="FYERS's gross minus swing, F&O and the app trades' gross: intraday trades you placed in the FYERS app">Manual (FYERS)</th></tr></thead>
+            <tbody>
+              {days.map(d => {
+                const clickable = d.source === 'fyers' || d.stored
+                return (
+                  <tr key={d.day} className={(clickable ? 'clickable' : '') + (open === d.day ? ' open' : '')} onClick={clickable ? () => toggle(d) : undefined}>
+                    <td>{fmtDay(d.day)}
+                      {d.source === 'fyers_live' && <span className="tag" title="Today's live intraday figure from FYERS's positions, before charges">today · live</span>}
+                      {d.source === 'fyers' && !d.final && <span className="tag">provisional</span>}
+                      {d.source === 'app' && <span className="tag" title="FYERS's report has not published this day yet">app trades only</span>}</td>
+                    <td className="num" style={inkOf(d.gross)}>{d.gross == null ? <span className="faint">{d.source === 'app' ? 'not published' : '—'}</span> : money(d.gross)}</td>
+                    <td className="num">{d.charges != null ? money(d.charges) : <span className="faint">{d.source === 'fyers_live' ? (d.report_charges != null ? money(d.report_charges) : 'after close') : 'pending'}</span>}</td>
+                    <td className="num" style={inkOf(d.net)}><b>{inr(d.net)}</b></td>
+                    <td className="num" style={inkOf(d.app_gross)}>{inr(d.app_gross)}</td>
+                    <td className="num" style={inkOf(d.manual_gross)}>{d.manual_gross == null ? '—' : money(d.manual_gross)}
+                      {d.manual_kind === 'difference' && Math.abs(d.manual_gross) >= 0.01 && <span className="tag" title="No hand-placed fill was found for this day, so this is a pricing or rounding difference">diff</span>}</td>
+                  </tr>)
+              })}
+            </tbody>
+          </table>
+        </div>
+        {open && (
+          <div className="fydetail">
+            <div className="planrow"><span className="pk"><b>{fmtDay(open)}</b></span>
+              <span className="pv" style={{ fontWeight: 400 }}>
+                {!x ? 'Loading…' : !x.found ? 'No stored detail.' : <>
+                  {x.final ? 'Final' : 'Provisional'}{x.fetched_at ? ` · read from FYERS ${fmtDay(x.fetched_at + 'Z')}` : ''}{x.reverified && x.final ? ' · re-checked' : ''}
+                  {' · '}
+                  {asked[open] === 'queued' ? <span className="dim">Queued — reopen this page in a minute. The figures change only if FYERS's new answer is complete.</span>
+                    : asked[open] === 'no_login' ? <span style={{ color: 'var(--warn-ink)' }}>Log in to FYERS today first; nothing was changed.</span>
+                      : asked[open] === 'busy' ? <span style={{ color: 'var(--warn-ink)' }}>A read is already running; try again in a minute. Nothing was changed.</span>
+                        : asked[open] && asked[open] !== 'asking' ? <span style={{ color: 'var(--warn-ink)' }}>Could not queue it; try again in a minute.</span>
+                      : <a href="#" onClick={(e) => { e.preventDefault(); if (asked[open] !== 'asking') reread(open) }}>Re-read from FYERS</a>}
+                </>}</span></div>
+            {x && x.found && (
+              <>
+                <div className="planrow"><span className="pk">Charges (FYERS)</span><span className="pv mono">
+                  {Object.entries(x.charges_breakdown || {}).filter(([k, v]) => k !== 'turnover' && v).map(([k, v]) => `${k.replace(/_/g, ' ')} ${money(v)}`).join('  ·  ') || '—'}</span></div>
+                <div className="planrow"><span className="pk">By stock</span><span className="pv mono">
+                  {(x.per_symbol || []).map(r => `${r.symbol} ${money(r.pnl)}`).join('  ·  ') || '—'}</span></div>
+                <div className="planrow"><span className="pk">Hand-placed fills</span><span className="pv mono">
+                  {(x.manual_trades || []).length
+                    ? x.manual_trades.map((t, i) => <div key={i}>{(t.time || '').slice(-8)} · {t.side} {t.qty} {t.symbol} @ {t.price}{t.product && !/^intraday$/i.test(t.product) ? ` · ${t.product}` : ''}</div>)
+                    : 'none found (every intraday fill matched an app order)'}</span></div>
+                {Math.abs(x.swing_gross || 0) >= 0.01 && <div className="planrow"><span className="pk">Swing (delivery)</span><span className="pv mono">{money(x.swing_gross)}</span></div>}
+                {Math.abs(x.fo_gross || 0) >= 0.01 && <div className="planrow"><span className="pk">F&amp;O</span><span className="pv mono">{money(x.fo_gross)}</span></div>}
+                {Math.abs(x.other_gross || 0) >= 0.01 && <div className="planrow"><span className="pk">Other products</span><span className="pv mono">{money(x.other_gross)}</span></div>}
+                {x.notes && <div className="planrow"><span className="pk">Note</span><span className="pv" style={{ color: 'var(--warn-ink)', fontWeight: 400 }}>{x.notes}</span></div>}
+              </>)}
+          </div>)}
+      </div>
+      <div className="panel">
+        <div className="panel-h"><h2>By strategy</h2><span className="hint">gross ₹ · {fy.days_covered} day{fy.days_covered === 1 ? '' : 's'} with FYERS figures</span></div>
+        <div className="panel-b fygroups">
+          {fy.groups.map(g => (
+            <div className="planrow" key={g.group}>
+              <span className="pk">{g.group}{hints[g.group] && <div className="faint" style={{ fontSize: 11, fontWeight: 400 }}>{hints[g.group]}</div>}</span>
+              <span className="dim" style={{ fontSize: 12 }}>{g.trades ? `${g.trades} trade${g.trades === 1 ? '' : 's'}` : g.fills ? `${g.fills} fill${g.fills === 1 ? '' : 's'}` : ''}</span>
+              <span className="pv" style={inkOf(g.gross)}>{money(g.gross)}</span>
+            </div>))}
+          <div className="planrow total"><span className="pk">FYERS total, gross · {fy.days_covered} day{fy.days_covered === 1 ? '' : 's'}</span><span className="pv" style={inkOf(fy.total_gross)}>{money(fy.total_gross)}</span></div>
+          {Math.abs(sum - fy.total_gross) >= 0.01 && <div className="hint">Groups differ from the total by {money(sum - fy.total_gross)}.</div>}
+          {fy.charges_days > 0 && <div className="hint" style={{ marginTop: 10 }}>On the {fy.charges_days} day{fy.charges_days === 1 ? '' : 's'} with FYERS charges: gross <b>{money(fy.gross_actual)}</b>, charges <b>{money(fy.charges_actual)}</b>, net <b>{money(fy.net_actual)}</b>. Charges are per day; FYERS does not report them per trade, so per-trade charges elsewhere are estimates.</div>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 const Tile = ({ label, val, sub, cls, num }) => (
   <div className={'kpi ' + (cls || '')}><div className="label">{label}</div>
     <div className="val" style={num != null ? { color: num >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' } : undefined}>{val}</div>
-    <div className="sub">{sub}</div></div>
+    <div className="sub multi">{sub}</div></div>
 )
 
 function useWidth() {
@@ -124,8 +288,10 @@ function useWidth() {
   return [ref, Math.max(320, w)]
 }
 const fmtDay = (iso) => { const d = new Date(iso); return isNaN(d) ? String(iso) : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }) }
-const kfmt = (v) => { const a = Math.abs(v); return (v < 0 ? '-' : '') + (a >= 1000 ? (a / 1000).toFixed(a >= 10000 ? 0 : 1) + 'k' : Math.round(a)) }
-const H = 240, PADL = 10, PADR = 52, PADT = 20, PADB = 30
+const fmtTime = (iso) => { const d = new Date(iso + 'Z'); return isNaN(d) ? '' : d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false, hour: '2-digit', minute: '2-digit' }) + ' IST' }
+const kabs = (v) => { const a = Math.abs(v); return a >= 1000 ? (a / 1000).toFixed(a >= 10000 ? 0 : 1) + 'k' : String(Math.round(a)) }
+// H: the plot is PADB above the bottom edge. PADB leaves a row for a negative bar's value label ABOVE the row of dates.
+const H = 256, PADL = 10, PADR = 52, PADT = 20, PADB = 46
 
 // One chart for both Daily P&L (bars or line) and the Equity curve (line). Hovering any point shows
 // its x (date / trade) and y (value) in a tooltip.
@@ -138,7 +304,8 @@ function TradeChart({ points, kind, unit }) {
   const span = (vmax - vmin) || 1
   const y = (v) => PADT + ih * (vmax - v) / span
   const zeroY = y(0)
-  const lab = (v) => (unit === '₹' ? '₹' + kfmt(v) : (v.toFixed(2) + 'R'))
+  // amounts as money() writes them: a true minus before the rupee sign (−₹1.4k), never "₹-1.4k"
+  const lab = (v) => (unit === '₹' ? (v < 0 ? '\u2212\u2060₹' : '₹') + kabs(v) : (v.toFixed(2) + 'R'))
   const col = (v) => v >= 0 ? '#34d399' : '#f87171'
   const slot = iw / n
   const cxBar = (i) => PADL + slot * i + slot / 2
@@ -160,7 +327,10 @@ function TradeChart({ points, kind, unit }) {
             const top = Math.min(yv, zeroY), h = Math.max(1, Math.abs(yv - zeroY)), bw = Math.min(44, slot * 0.62)
             return (
               <g key={i}>
-                <rect x={cx - bw / 2} y={top} width={bw} height={h} rx={3} fill={col(p.value)} opacity={hi == null || hi === i ? 1 : 0.5} />
+                <rect x={cx - bw / 2} y={top} width={bw} height={h} rx={3}
+                  fill={p.basis === 'app' ? 'transparent' : col(p.value)} stroke={p.basis === 'app' ? col(p.value) : undefined}
+                  strokeDasharray={p.basis === 'app' ? '4 3' : undefined} strokeWidth={p.basis === 'app' ? 1.5 : undefined}
+                  opacity={(hi == null || hi === i ? 1 : 0.5) * (p.basis === 'fyers_gross' ? 0.55 : 1)} />
                 {n <= 24 && <text x={cx} y={p.value >= 0 ? top - 5 : top + h + 13} textAnchor="middle" fill={col(p.value)} fontSize="11" fontWeight="700">{lab(p.value)}</text>}
                 {i % step === 0 && <text x={cx} y={H - 9} textAnchor="middle" fill="#97a4ba" fontSize="11">{xlabel(p, i)}</text>}
               </g>

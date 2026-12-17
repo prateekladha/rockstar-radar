@@ -2,8 +2,10 @@
 
 **Your intraday co-pilot for the Indian (NSE) markets.** A real-time opening-range breakout (ORB)
 radar: connect your own broker, get ranked intraday setups with entry / stop-loss / targets, a smart
-daily watchlist, and a full trade journal. You review and confirm every trade — nothing fires on its
-own, and paper-trading is the default.
+daily watchlist, and a full trade journal. You choose how trades are placed, per strategy: **Manual**
+(signals only, you place the order), **Semi** (the app prepares the order and waits for your Confirm) or
+**Auto** (the app places it within your risk limits). Paper-trading is the default; live trading uses your
+own broker account.
 
 > **Not investment advice.** Short-term trading is risky. This is a personal tooling project; every
 > rule in it exists to *limit* damage, not to guarantee gains. Backtest and paper-trade first.

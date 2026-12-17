@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api } from './api.js'
 import { Select } from './ui.jsx'
+import { track, markPending, takePending } from './analytics.js'
 
 const ERRORS = {
   credentials: 'Save your App ID and Secret first, then click Connect.',
@@ -39,8 +40,15 @@ export default function Brokers() {
 
   useEffect(() => {
     load().then(() => {
-      if (params.get('connected')) setMsg({ ok: true, t: 'Connected — your broker is now streaming live data.' })
-      else if (params.get('error')) setMsg({ ok: false, t: ERRORS[params.get('error')] || 'Login failed. Please try again.' })
+      if (params.get('connected')) {
+        setMsg({ ok: true, t: 'Connected — your broker is now streaming live data.' })
+        // 'first' = the first connect, 'daily' = the morning login (noted before the redirect to the broker).
+        track('broker_connect_completed', { mode: 'auto', kind: takePending('broker_connect') || 'unknown' })
+      } else if (params.get('error')) {
+        setMsg({ ok: false, t: ERRORS[params.get('error')] || 'Login failed. Please try again.' })
+        takePending('broker_connect')
+        track('broker_connect_failed', { mode: 'auto', reason: ERRORS[params.get('error')] ? params.get('error') : 'other' })
+      }
       if (params.get('connected') || params.get('error')) { params.delete('connected'); params.delete('error'); setParams(params, { replace: true }) }
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -55,18 +63,20 @@ export default function Brokers() {
   const putBroker = () => api('/api/brokers', { method: 'PUT', body: { platform, app_id: appId, secret, redirect_uri: manual ? redirect : '' } })
 
   const save = async () => {
-    try { const r = await putBroker(); setMsg({ ok: true, t: 'Broker saved (' + r.status + ')' }); setSecret(''); await load() }
+    try { const r = await putBroker(); setMsg({ ok: true, t: 'Broker saved (' + r.status + ')' }); setSecret(''); track('broker_credentials_saved', { platform }); await load() }
     catch (e) { setMsg({ ok: false, t: e.message }) }
   }
   const test = async () => {
     setMsg({ ok: true, t: 'Testing…' })
-    try { const r = await api('/api/brokers/test', { method: 'POST', body: { platform, app_id: appId, secret } }); setMsg({ ok: r.ok, t: r.message }) }
+    try { const r = await api('/api/brokers/test', { method: 'POST', body: { platform, app_id: appId, secret } }); setMsg({ ok: r.ok, t: r.message }); track('broker_connection_tested', { ok: !!r.ok }) }
     catch (e) { setMsg({ ok: false, t: e.message }) }
   }
   // Automatic flow — broker redirects back to us.
   const connectAuto = async () => {
     try {
       if (appId.trim() && secret.trim()) await putBroker()
+      const kind = data.active?.has_token ? 'daily' : 'first'
+      markPending('broker_connect', kind); track('broker_connect_started', { source: 'broker_page', mode: 'auto', kind })
       window.location.href = '/api/brokers/login'
     } catch (e) { setMsg({ ok: false, t: e.message }) }
   }
@@ -78,12 +88,13 @@ export default function Brokers() {
       await putBroker()
       const r = await api('/api/brokers/login-url', { method: 'POST' })
       setLinkOpened(true)
+      track('broker_connect_started', { source: 'broker_page', mode: 'manual', kind: data.active?.has_token ? 'daily' : 'first' })
       window.open(r.url, '_blank', 'noopener')
     } catch (e) { setMsg({ ok: false, t: e.message }) }
   }
   const finishManual = async () => {
-    try { await api('/api/brokers/login-finish', { method: 'POST', body: { response_url: pasted } }); setMsg({ ok: true, t: 'Connected — your broker is now streaming live data.' }); setPasted(''); setLinkOpened(false); await load() }
-    catch (e) { setMsg({ ok: false, t: e.message }) }
+    try { await api('/api/brokers/login-finish', { method: 'POST', body: { response_url: pasted } }); setMsg({ ok: true, t: 'Connected — your broker is now streaming live data.' }); setPasted(''); setLinkOpened(false); track('broker_connect_completed', { mode: 'manual', kind: data.active?.has_token ? 'daily' : 'first' }); await load() }
+    catch (e) { setMsg({ ok: false, t: e.message }); track('broker_connect_failed', { mode: 'manual', reason: 'other' }) }
   }
   const copyCallback = async () => {
     try { await navigator.clipboard.writeText(data.callback_uri); setCopied(true); setTimeout(() => setCopied(false), 1500) } catch { /* clipboard blocked */ }
@@ -170,11 +181,11 @@ export default function Brokers() {
               {isOauth && !data.active.fresh_today && (
                 <div style={{ marginTop: 12 }}>
                   <button className="btn accent" style={{ width: '100%', justifyContent: 'center' }} onClick={manual ? openManualLogin : connectAuto}>{data.active.has_token ? 'Log in for today' : 'Connect ' + (meta.label || '')}</button>
-                  <div className="hint" style={{ marginTop: 8 }}>SEBI requires a fresh broker login every trading day — tokens can't be auto-renewed. Log in each morning (ideally before 9:15 IST) to start the scan. It's one tap on {meta.label}'s own page; we never see your password.</div>
+                  <div className="hint" style={{ marginTop: 8 }}>Indian brokers require a fresh login each trading day — the app can't renew the token for you. Log in each morning (ideally before 9:15 IST) to start the scan. It's one tap on {meta.label}'s own page; we never see your password.</div>
                 </div>
               )}
               {isOauth && data.active.fresh_today && (
-                <div className="hint" style={{ marginTop: 12 }}>You're logged in for today. The scan runs through the session; you'll log in again tomorrow (SEBI requirement).</div>
+                <div className="hint" style={{ marginTop: 12 }}>You're logged in for today. The scan runs through the session; you'll log in again tomorrow (brokers require a fresh login each trading day).</div>
               )}
             </>
           ) : <div className="empty">No broker connected yet. Fill in the form to get started.</div>}

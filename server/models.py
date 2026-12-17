@@ -220,6 +220,10 @@ class Order(Base):
     # NULL = not counted yet (rows from before this column): set from the order book on first sight.
     user_fills_absorbed = Column(Integer)
     fyers_merged = Column(Integer, default=0)   # shares added in the FYERS app were merged into this row (one book)
+    # Every broker order id ever attached to this row (entry, stop, target, exit), comma-separated: a leg that was
+    # replaced or dropped after filling keeps its id here, so its fills are still known as the app's (reports).
+    # Kept by the attribute listeners below; nothing in the engine reads it.
+    past_order_ids = Column(Text)
     stop_sent_at = Column(DateTime)          # the STOP leg was sent and its reply lost (wait before re-placing)
     target_sent_at = Column(DateTime)        # same, for the TARGET leg
     fill_price = Column(Float)               # actual entry fill price (set when it fills -> open)
@@ -268,6 +272,30 @@ class Order(Base):
             'ltp': last_price,   # live price (open positions) so the UI can show it next to entry
             'gross_pnl': self.gross_pnl, 'charges': self.charges, 'exit_reason': self.exit_reason, 'closing': bool(self.exit_order_id),
         }
+
+
+_PAST_IDS_MAX = 200     # a stop the broker keeps rejecting is re-placed every pass: the list must not grow without end
+
+
+def _remember_order_id(target, value, _old, _initiator):
+    """Keep every broker order id ever set on the row in `past_order_ids`. Bookkeeping for reports only: it must
+    never be able to break the assignment it rides on (order handling), so any failure here is swallowed."""
+    try:
+        v = str(value or '')
+        if len(v) > 1 and ',' not in v:                 # a real broker id, never the 'W' / '?' markers
+            ids = [x for x in (target.past_order_ids or '').split(',') if x]   # (loads it if the row was expired)
+            if v not in ids:
+                ids.append(v)
+                if len(ids) > _PAST_IDS_MAX:            # bounded: the first id (the entry) and the most recent ones
+                    ids = ids[:1] + ids[-(_PAST_IDS_MAX - 1):]
+                target.past_order_ids = ','.join(ids)
+    except Exception:
+        pass
+
+
+from sqlalchemy import event as _sa_event   # noqa: E402
+for _attr in (Order.broker_order_id, Order.stop_order_id, Order.target_order_id, Order.exit_order_id):
+    _sa_event.listen(_attr, 'set', _remember_order_id)
 
 
 class SmartPick(Base):
@@ -391,6 +419,33 @@ class AccountDay(Base):
     intraday = Column(Float)
     taken_at = Column(DateTime, default=_now)
     __table_args__ = (UniqueConstraint('user_id', 'day', 'mode', name='uq_account_day'),)
+
+
+class FyersDayPnl(Base):
+    """FYERS's own figures for one user's trading day (live): gross realised P&L (realised P&L report), the
+    ACTUAL charges (charges report) and net. Fetched lazily by server/fyers_pnl.py, never by the engine. A past
+    day is immutable once `final`; until then the row is provisional and is fetched again."""
+    __tablename__ = 'fyers_day_pnl'
+    id = Column(Integer, Identity(), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), index=True, nullable=False)
+    day = Column(String(10), index=True)            # YYYY-MM-DD (IST)
+    gross = Column(Float)
+    charges = Column(Float)                         # None = FYERS's charges report has no entry for the day yet
+    net = Column(Float)
+    per_symbol = Column(DecimalSafeJSON, default=list)          # [{symbol, pnl, buy_qty, sell_qty, ...}]
+    charges_breakdown = Column(DecimalSafeJSON, default=dict)   # brokerage, stt, gst, ... as FYERS reports them
+    manual_trades = Column(DecimalSafeJSON, default=list)       # intraday fills whose order is not one of the app's
+    swing_gross = Column(Float, default=0.0)        # part of `gross` from stocks traded only as DELIVERY that day
+    report_charges = Column(Float)                  # the realised report's own charges figure (must equal `charges`)
+    confirmed = Column(Integer, default=0)          # a zero day: on how many DIFFERENT days both reports were empty
+    zero_seen = Column(String(10))                  # ... and the (IST) day of the last such run
+    fo_gross = Column(Float, default=0.0)           # part of `gross` from rows outside the equity cash segment (F&O)
+    other_gross = Column(Float, default=0.0)        # part of `gross` from stocks traded only in a product we don't know
+    reverified = Column(Integer, default=0)         # the one automatic re-read a week later has been done
+    notes = Column(Text)                            # anything the reader should know (e.g. trade history cut short)
+    fetched_at = Column(DateTime, default=_now)
+    final = Column(Integer, default=0)
+    __table_args__ = (UniqueConstraint('user_id', 'day', name='uq_fyers_day_pnl'),)
 
 
 class EngineLease(Base):

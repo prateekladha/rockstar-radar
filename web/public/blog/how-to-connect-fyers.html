@@ -6,8 +6,8 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <meta name="theme-color" content="#0a0e16" />
 
-  <title>How to Connect Your FYERS Account to Rockstar Radar (2026 Step-by-Step Guide)</title>
-  <meta name="description" content="A first-timer's step-by-step guide to connecting your FYERS broker account to Rockstar Radar: create a FYERS API app at myapi.fyers.in, copy the App ID and Secret, set the redirect URL, and log in — in about 5 minutes. Includes the daily-login (SEBI) rule, troubleshooting and FAQs." />
+  <title>How to connect your FYERS account to Rockstar Radar — Step-by-Step Guide</title>
+  <meta name="description" content="A first-timer's step-by-step guide to connecting your FYERS broker account to Rockstar Radar: create a FYERS API app at myapi.fyers.in, copy the App ID and Secret, set the redirect URL, and log in — in about 5 minutes. Includes the daily login, troubleshooting and FAQs." />
   <meta name="keywords" content="connect FYERS API, FYERS App ID Secret, myapi.fyers.in, FYERS redirect URL, FYERS Rockstar Radar setup, NSE intraday broker API, FYERS OAuth login, intraday trading India" />
   <meta name="author" content="Rockstar Radar" />
   <meta name="robots" content="index, follow" />
@@ -16,13 +16,13 @@
   <meta property="og:type" content="article" />
   <meta property="og:site_name" content="Rockstar Radar" />
   <meta property="og:url" content="https://intraday.live/blog/how-to-connect-fyers" />
-  <meta property="og:title" content="How to Connect Your FYERS Account to Rockstar Radar — Step-by-Step" />
+  <meta property="og:title" content="How to connect your FYERS account to Rockstar Radar" />
   <meta property="og:description" content="Create a FYERS API app, copy the App ID and Secret, set the redirect URL, and log in — connect your broker to Rockstar Radar in about 5 minutes." />
   <meta property="og:image" content="https://intraday.live/og-cover.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="How to Connect FYERS to Rockstar Radar — Step-by-Step" />
+  <meta name="twitter:title" content="How to connect your FYERS account to Rockstar Radar" />
   <meta name="twitter:description" content="Connect your own FYERS account to the NSE intraday radar in ~5 minutes. We never see your password." />
   <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
 
@@ -31,7 +31,7 @@
     "@context": "https://schema.org",
     "@type": "HowTo",
     "name": "How to connect your FYERS account to Rockstar Radar",
-    "description": "Connect your own FYERS broker account to Rockstar Radar so the NSE intraday radar can stream live market data and prepare orders for you to confirm.",
+    "description": "Connect your own FYERS broker account to Rockstar Radar so the NSE intraday radar can stream live market data.",
     "totalTime": "PT5M",
     "image": "https://intraday.live/og-cover.png",
     "supply": [
@@ -69,7 +69,7 @@
       {
         "@type": "HowToStep",
         "name": "Log in again each trading morning",
-        "text": "SEBI requires a fresh broker login every trading day for Indian brokers. Tap Connect once each morning (ideally before 9:15 IST) to start the scan.",
+        "text": "Indian brokers require a fresh login each trading day. Tap Connect once each morning (ideally before 9:15 IST) to start the scan.",
         "url": "https://intraday.live/blog/how-to-connect-fyers#step-5"
       }
     ]
@@ -84,27 +84,42 @@
       {
         "@type": "Question",
         "name": "Does Rockstar Radar see my FYERS password?",
-        "acceptedAnswer": { "@type": "Answer", "text": "No. You log in on FYERS' own page via OAuth. Rockstar Radar never sees or stores your FYERS password — only a daily access token, which is encrypted." }
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. You log in on FYERS's own page. Rockstar Radar never sees or stores your FYERS password. It stores your App ID, your API secret and a daily access token; the secret and the token are encrypted."
+        }
       },
       {
         "@type": "Question",
         "name": "Why do I have to log in to FYERS every day?",
-        "acceptedAnswer": { "@type": "Answer", "text": "SEBI rules require a fresh broker login each trading day for all Indian brokers, and programmatic token renewal is not permitted. So you tap Connect once each morning; it takes a few seconds." }
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Indian brokers require a fresh login each trading day. The access token lasts one day and the app cannot renew it for you, so you tap Connect once each morning; it takes a few seconds."
+        }
       },
       {
         "@type": "Question",
         "name": "Is a paid FYERS API plan required?",
-        "acceptedAnswer": { "@type": "Answer", "text": "No. Creating an API app at myapi.fyers.in and using it for market data and your own orders is included with a FYERS account at no extra charge." }
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. Creating an API app at myapi.fyers.in and using it for market data and your own orders is included with a FYERS account at no extra charge."
+        }
       },
       {
         "@type": "Question",
         "name": "Will Rockstar Radar place trades on its own?",
-        "acceptedAnswer": { "@type": "Answer", "text": "No. It is semi-automatic: it prepares ranked setups with entry, stop-loss and target. You confirm every order. Paper trading is the default and it never fires real orders autonomously." }
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Only if you set a strategy to Auto. In Manual it shows signals only. In Semi it prepares the order with quantity, entry and stop-loss and waits for you to tap Confirm. New accounts start in paper mode, where no money moves."
+        }
       },
       {
         "@type": "Question",
-        "name": "What if I get a redirect URL mismatch error?",
-        "acceptedAnswer": { "@type": "Answer", "text": "The Redirect URL in your FYERS app must exactly match the one Rockstar Radar shows (https://intraday.live/api/brokers/callback), including https and no trailing slash. Fix it in the FYERS app and connect again." }
+        "name": "Which other brokers are supported?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "FYERS is the only broker supported today. Zerodha Kite, Upstox, Angel One, Dhan, Groww, Paytm Money and 5paisa are planned and appear as \"coming soon\" on the Broker page."
+        }
       }
     ]
   }
@@ -178,7 +193,7 @@
     code, kbd {
       background: var(--code); border: 1px solid var(--border); border-radius: 6px;
       padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
-      color: var(--accent-2); word-break: break-all;
+      color: var(--accent-2); overflow-wrap: anywhere;
     }
     table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
     th, td { text-align: left; padding: 10px 12px; border: 1px solid var(--border); vertical-align: top; }
@@ -187,7 +202,7 @@
       background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
       padding: 12px 16px; margin: 10px 0;
     }
-    details summary { cursor: pointer; font-weight: 600; }
+    details summary { cursor: pointer; font-weight: 600; list-style-position: outside; margin-left: 18px; }
     details p { margin: 10px 0 2px; color: var(--muted); }
     .cta {
       text-align: center; background: var(--panel); border: 1px solid var(--border);
@@ -212,13 +227,14 @@
     <article>
       <h1>How to connect your FYERS account to Rockstar Radar</h1>
       <p class="lede">A first-timer's step-by-step guide — about 5 minutes, start to finish.</p>
-      <p class="meta">Updated November 2026 · For new Rockstar Radar users on the NSE (Indian market)</p>
+      <p class="meta">Updated December 2026 · For new Rockstar Radar users on the NSE (Indian market)</p>
 
       <p><a href="/">Rockstar Radar</a> is a real-time NSE intraday opening-range breakout radar. It works
       with <strong>your own</strong> broker account: you connect FYERS once, log in each morning, and the
       radar streams live market data to rank intraday setups with entry, stop-loss and target levels. It
-      never sees your password and never fires real orders on its own — you confirm every trade, and paper
-      trading is the default.</p>
+      never sees your FYERS password. New accounts start in paper mode, and the app places an order on its own
+      only if you later set a strategy to Auto. New here? Start with
+      <a href="/blog/getting-started">Getting started</a>.</p>
 
       <div class="callout safe">
         <strong>What you'll need:</strong> a FYERS trading account, and a Rockstar Radar account
@@ -231,7 +247,7 @@
         <li>Set the redirect URL to <code>https://intraday.live/api/brokers/callback</code></li>
         <li>Paste the App ID &amp; Secret into Rockstar Radar → Broker</li>
         <li>Click <strong>Connect</strong> and log in on the FYERS page</li>
-        <li>Log in again each trading morning (a SEBI rule)</li>
+        <li>Log in again each trading morning</li>
       </ol>
 
       <h2>Step-by-step</h2>
@@ -269,8 +285,8 @@
         </li>
         <li id="step-5">
           <h3>Log in again each trading morning</h3>
-          <p>SEBI requires a fresh broker login every trading day for all Indian brokers, and tokens can't
-          be auto-renewed. So each morning you tap <strong>Connect</strong> once — ideally before
+          <p>Indian brokers require a fresh login each trading day, and the app cannot renew the token for
+          you. So each morning you tap <strong>Connect</strong> once — ideally before
           <strong>9:15 IST</strong> — to start the day's scan. It's one tap on FYERS' own page; you never
           re-enter the App ID or Secret.</p>
         </li>
@@ -314,33 +330,36 @@
       <h2>Frequently asked questions</h2>
       <details>
         <summary>Does Rockstar Radar see my FYERS password?</summary>
-        <p>No. You log in on FYERS' own page via OAuth. Rockstar Radar never sees or stores your password —
-        only an encrypted daily access token.</p>
+        <p>No. You log in on FYERS's own page. Rockstar Radar never sees or stores your FYERS password. It stores your App ID, your API secret and a daily access token; the secret and the token are encrypted.</p>
       </details>
       <details>
         <summary>Why do I have to log in to FYERS every day?</summary>
-        <p>SEBI rules require a fresh broker login each trading day for all Indian brokers, and programmatic
-        token renewal isn't permitted. So you tap Connect once each morning; it takes a few seconds.</p>
+        <p>Indian brokers require a fresh login each trading day. The access token lasts one day and the app cannot renew it for you, so you tap Connect once each morning; it takes a few seconds.</p>
       </details>
       <details>
         <summary>Is a paid FYERS API plan required?</summary>
-        <p>No. Creating an API app at <code>myapi.fyers.in</code> and using it for market data and your own
-        orders is included with a FYERS account at no extra charge.</p>
+        <p>No. Creating an API app at myapi.fyers.in and using it for market data and your own orders is included with a FYERS account at no extra charge.</p>
       </details>
       <details>
         <summary>Will Rockstar Radar place trades on its own?</summary>
-        <p>No. It's semi-automatic: it prepares ranked setups with entry, stop-loss and target, and you
-        confirm every order. Paper trading is the default, and it never fires real orders autonomously.</p>
+        <p>Only if you set a strategy to Auto. In Manual it shows signals only. In Semi it prepares the order with quantity, entry and stop-loss and waits for you to tap Confirm. New accounts start in paper mode, where no money moves. See <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>.</p>
       </details>
       <details>
         <summary>Which other brokers are supported?</summary>
-        <p>FYERS is fully supported today. Zerodha Kite, Upstox, Angel One, Dhan, Groww, Paytm Money and
-        5paisa are planned and appear as "coming soon" in the Broker page.</p>
+        <p>FYERS is the only broker supported today. Zerodha Kite, Upstox, Angel One, Dhan, Groww, Paytm Money and 5paisa are planned and appear as "coming soon" on the Broker page.</p>
       </details>
+
+      <div class="callout warn">
+        <strong>Risk note.</strong> Intraday trading can lose money quickly. Rockstar Radar is software that applies
+        fixed rules to market data. It is not investment advice, it is not a SEBI-registered investment adviser or
+        research analyst, and nothing on this page promises a profit or a result. You decide what to trade and you
+        are responsible for every order in your broker account.
+      </div>
 
       <div class="cta">
         <h2 style="margin-top:0">Ready to connect your broker?</h2>
-        <p class="lede" style="margin-bottom:16px">Sign in free, link FYERS once, and start in paper mode.</p>
+        <p class="lede" style="margin-bottom:16px">Sign in free, link FYERS once, and start in paper mode.
+        Next: <a href="/blog/getting-started">Getting started</a>.</p>
         <a class="btn primary" href="/login">Get started — sign in</a>
       </div>
     </article>
@@ -348,8 +367,10 @@
 
   <footer>
     <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
-    <div class="disc">Short-term trading is risky. This is a personal tool, not investment advice. Rockstar
-    Radar is not affiliated with FYERS; FYERS is a trademark of its respective owner.</div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS; FYERS is a
+    trademark of its respective owner.</div>
   </footer>
 </body>
 </html>

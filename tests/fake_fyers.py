@@ -34,6 +34,7 @@ class FakeFyers:
         self._hidden: dict[str, int] = {}
         self.cancel_lag_reads = 0         # an accepted cancel only shows in the book after this many reads
         self._cancelling: dict[str, int] = {}
+        self.order_time = None            # fixed orderDateTime for new orders (see _order_time); None = the clock
         self.empty_positions = False      # positions() answers ok with an empty list
         self.report_pnl = False           # positions() reports unrealised P&L (see _unreal)
         self.available = 174000.0         # funds(): Available Balance
@@ -50,8 +51,10 @@ class FakeFyers:
         want = o['qty'] - o['filledQty'] if qty is None else qty
         px = price if price is not None else (o['limitPrice'] or o['stopPrice']
                                               or self.ltp.get(o['symbol'], self.default_ltp))
+        # (as FYERS's trade book: each fill carries its order's product and tag - verified 2026-12-17)
         self.trades.append({'orderNumber': o['id'], 'symbol': o['symbol'], 'tradedQty': want, 'tradePrice': px,
-                            'side': o['side']})
+                            'side': o['side'], 'productType': o.get('productType', 'INTRADAY'),
+                            'orderTag': o.get('orderTag', '')})
         o['filledQty'] += want
         if self.truncate_traded_price:
             fills = [t for t in self.trades if t['orderNumber'] == o['id']]
@@ -74,6 +77,12 @@ class FakeFyers:
         """The broker accepted the order (returned an id) and then RMS/exchange rejected it."""
         self.orders[oid]['status'] = REJECTED
 
+    def _order_time(self) -> str:
+        """The orderDateTime a new order is stamped with: `order_time` when the test set one ('DD-Mon-YYYY hh:mm:ss'
+        IST - a test about a time of day must say when its orders were placed, never depend on the wall clock),
+        else now."""
+        return self.order_time or _ist_now()
+
     def by_tag(self, tag: str) -> list[dict]:
         return [o for o in self.orders.values() if o['orderTag'] == f'1:{tag}']
 
@@ -84,7 +93,7 @@ class FakeFyers:
         self.orders[oid] = {
             'id': oid, 'symbol': symbol, 'qty': int(qty), 'type': 2, 'side': side, 'limitPrice': 0,
             'stopPrice': 0, 'productType': product, 'status': WORKING, 'filledQty': 0, 'tradedPrice': 0,
-            'orderTag': '2:Untagged', 'source': 'M', 'orderDateTime': _ist_now()}
+            'orderTag': '2:Untagged', 'source': 'M', 'orderDateTime': self._order_time()}
         self.fill(oid, price)
         return oid
 
@@ -96,7 +105,7 @@ class FakeFyers:
         self.orders[oid] = {
             'id': oid, 'symbol': symbol, 'qty': int(qty), 'type': type, 'side': side, 'limitPrice': limit,
             'stopPrice': stop, 'productType': product, 'status': WORKING, 'filledQty': 0, 'tradedPrice': 0,
-            'orderTag': '2:Untagged', 'source': 'M', 'orderDateTime': _ist_now()}
+            'orderTag': '2:Untagged', 'source': 'M', 'orderDateTime': self._order_time()}
         return oid
 
     def working(self) -> list[dict]:
@@ -121,7 +130,7 @@ class FakeFyers:
             'side': data['side'], 'limitPrice': data.get('limitPrice') or 0,
             'stopPrice': data.get('stopPrice') or 0, 'productType': data.get('productType'),
             'status': WORKING, 'filledQty': 0, 'tradedPrice': 0,
-            'orderTag': f'1:{tag}' if tag else '2:Untagged', 'orderDateTime': _ist_now()}
+            'orderTag': f'1:{tag}' if tag else '2:Untagged', 'orderDateTime': self._order_time()}
         if self.hide_new_for_reads:
             self._hidden[oid] = self.hide_new_for_reads
         if data['type'] == 3 and self.stop_limit_conversion:

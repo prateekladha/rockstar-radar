@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-IN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,87 +7,209 @@
     <meta name="theme-color" content="#0a0e16" />
 
     <!-- Primary SEO -->
-    <title>Rockstar Radar — Intraday opening-range radar for Indian (NSE) markets</title>
-    <meta name="description" content="Rockstar Radar is a real-time NSE intraday opening-range breakout radar. Connect your own broker (FYERS, more coming) for ranked intraday setups with entry, stop-loss and targets, a smart watchlist and a trade journal. Practise risk-free with an accelerated market simulation, paper-trade, or auto paper-trade the algo to see its P&L — then go live. You stay in control." />
-    <meta name="keywords" content="NSE intraday, opening range breakout, ORB scanner, intraday trading India, FYERS API, intraday stock screener, trade journal, intraday signals, Nifty intraday" />
+    <title>Rockstar Radar — NSE intraday opening-range breakout radar</title>
+    <meta name="description" content="Rockstar Radar is an NSE intraday tool: an opening-range breakout (ORB) radar with entry, stop-loss and target tickets, a watchlist and a trade journal. Connect your own FYERS account, practise on paper first, and choose manual, confirm-each-order or auto. A tool, not investment advice; trading can lose money." />
     <meta name="author" content="Rockstar Radar" />
-    <meta name="robots" content="index, follow" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
     <link rel="canonical" href="https://intraday.live/" />
+    <link rel="alternate" type="text/plain" href="https://intraday.live/llms.txt" title="Plain-text summary for AI assistants" />
 
-    <!-- Open Graph / social (add an og:image before a big marketing push) -->
+    <!-- Open Graph / social -->
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Rockstar Radar" />
+    <meta property="og:locale" content="en_IN" />
     <meta property="og:url" content="https://intraday.live/" />
-    <meta property="og:title" content="Rockstar Radar — Intraday opening-range radar for Indian markets" />
-    <meta property="og:description" content="Real-time NSE intraday breakout radar. Bring your own broker, get ranked setups with entry/stop/targets, a smart watchlist and a trade journal. You stay in control." />
+    <meta property="og:title" content="Rockstar Radar — NSE intraday opening-range breakout radar" />
+    <meta property="og:description" content="NSE intraday opening-range breakout radar. Your own FYERS account, paper trading first, tickets with entry, stop and target, and a trade journal. A tool, not investment advice." />
     <meta property="og:image" content="https://intraday.live/og-cover.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Rockstar Radar — NSE intraday opening-range radar" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:url" content="https://intraday.live/" />
     <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
-    <meta name="twitter:title" content="Rockstar Radar — Intraday opening-range radar for Indian markets" />
-    <meta name="twitter:description" content="Real-time NSE intraday breakout radar. Bring your own broker, get ranked setups with entry/stop/targets, a smart watchlist and a trade journal." />
+    <meta name="twitter:image:alt" content="Rockstar Radar — NSE intraday opening-range radar" />
+    <meta name="twitter:title" content="Rockstar Radar — NSE intraday opening-range breakout radar" />
+    <meta name="twitter:description" content="NSE intraday opening-range breakout radar. Your own FYERS account, paper trading first, tickets with entry, stop and target, and a trade journal. A tool, not investment advice." />
 
-    <!-- Structured data (SEO + GEO: helps search engines and AI assistants understand the product) -->
+    <!-- Structured data (SEO + GEO). The FAQPage below is generated from web/src/faq.json, which the landing page
+         also renders: change the FAQ there and here together (tests/test_public_content.py checks they match). -->
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
       "@graph": [
         {
-          "@type": "SoftwareApplication",
+          "@type": "Organization",
+          "@id": "https://intraday.live/#org",
           "name": "Rockstar Radar",
+          "url": "https://intraday.live/",
+          "logo": "https://intraday.live/favicon.svg"
+        },
+        {
+          "@type": "WebSite",
+          "@id": "https://intraday.live/#site",
+          "name": "Rockstar Radar",
+          "url": "https://intraday.live/",
+          "inLanguage": "en-IN",
+          "publisher": {
+            "@id": "https://intraday.live/#org"
+          }
+        },
+        {
+          "@type": "SoftwareApplication",
+          "@id": "https://intraday.live/#app",
+          "name": "Rockstar Radar",
+          "url": "https://intraday.live/",
           "applicationCategory": "FinanceApplication",
           "operatingSystem": "Web",
-          "description": "A real-time NSE intraday opening-range breakout radar for Indian markets. Connect your own broker to get ranked intraday setups with entry, stop-loss and targets, a smart daily watchlist, and a trade journal. Paper-trading first; the user confirms every trade.",
+          "image": "https://intraday.live/og-cover.png",
+          "publisher": {
+            "@id": "https://intraday.live/#org"
+          },
+          "description": "A web tool for intraday trading on the Indian market (NSE). Its opening-range breakout (ORB) radar builds each stock's 09:15-09:20 opening range, watches for a breakout and retest, and shows a ticket with entry, stop-loss, target, quantity and rupee risk. Users connect their own FYERS account, start in paper mode, and choose per strategy whether the app shows signals only, prepares orders for confirmation, or places them. It is a tool, not investment advice, and makes no promise of returns.",
           "featureList": [
-            "Live opening-range breakout radar ranked by strength",
-            "Smart daily long/short watchlist with entry, stop-loss and targets",
-            "Risk-free accelerated market simulation to practise and learn",
-            "Paper trading and auto paper-trading of the algo to validate it",
-            "Live order placement through your own broker (you confirm every order)",
-            "Trade journal and performance insights (win rate, expectancy in R, daily P&L)",
-            "Bring your own broker (FYERS; Zerodha, Upstox, Angel One and more planned)"
+            "Opening-range breakout (ORB) radar with a 0-100 score",
+            "Signal tickets with entry, stop-loss, target, quantity and rupee risk",
+            "SMC radar (experimental)",
+            "Smart daily watchlist with pinned stocks",
+            "Paper trading with modelled charges and slippage",
+            "Practice simulation on a synthetic, speeded-up session",
+            "Manual, Semi (confirm each order) or Auto order placement, per strategy",
+            "Risk per trade, max open positions, daily loss limit and square-off time",
+            "Two-way sync for intraday trades placed in the FYERS app",
+            "Trade journal and Insights",
+            "Swing module (monthly momentum list and model portfolio)",
+            "Bring your own broker: FYERS today"
           ],
-          "offers": { "@type": "Offer", "price": "0", "priceCurrency": "INR" }
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "INR"
+          }
         },
         {
           "@type": "FAQPage",
+          "@id": "https://intraday.live/#faq",
           "mainEntity": [
             {
               "@type": "Question",
               "name": "What is Rockstar Radar?",
-              "acceptedAnswer": { "@type": "Answer", "text": "Rockstar Radar is a real-time intraday opening-range breakout (ORB) radar for Indian (NSE) markets. It scans liquid stocks live, ranks breakout setups, and shows entry, stop-loss and targets. You connect your own broker and confirm every trade yourself." }
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Rockstar Radar is a web tool for intraday trading on the Indian market (NSE). Its main screen is an opening-range breakout (ORB) radar: it builds each stock's 09:15–09:20 opening range, watches for a breakout and a retest, and shows a ticket with entry, stop-loss, target, quantity and the rupee risk. It also has an experimental SMC radar, a daily watchlist, a trade journal with insights, and a swing module. You connect your own broker account. It is a tool, not investment advice."
+              }
             },
             {
               "@type": "Question",
               "name": "Which brokers does it support?",
-              "acceptedAnswer": { "@type": "Answer", "text": "FYERS is supported today, with Zerodha, Upstox, Angel One, Dhan, Groww, Paytm Money and 5paisa planned. You connect your own broker account; your login and data stay yours." }
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "FYERS is supported today. Zerodha Kite, Upstox, Angel One, Dhan, Groww, Paytm Money and 5paisa are shown as coming soon on the Broker page; they are not available yet. You connect your own broker account with your own API app."
+              }
             },
             {
               "@type": "Question",
-              "name": "Does it place trades automatically?",
-              "acceptedAnswer": { "@type": "Answer", "text": "For live orders, no — you review and confirm every order; it never fires a real order on its own. It can auto paper-trade (simulated, no money) so you can watch how the algorithm would perform before trading live." }
+              "name": "Is it free? What does it cost?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Rockstar Radar is free to use today; there is no paid plan in the app. Charges from your broker and the exchange (brokerage, taxes and other statutory charges) apply to any live trade and are yours to pay. The software is licensed under the AGPL-3.0."
+              }
             },
             {
               "@type": "Question",
-              "name": "Can I practise without risking money?",
-              "acceptedAnswer": { "@type": "Answer", "text": "Yes. Rockstar Radar has a built-in accelerated market simulation that plays a full synthetic trading session in minutes through the real algorithm, so learners can practise and users can test features any time without waiting for live market hours. You can also paper-trade on the live feed. Paper, simulation and live data are kept completely separate." }
+              "name": "What is the difference between paper trading, the practice simulation and live trading?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Paper trading follows the real market feed but fills are simulated: no money moves, and brokerage, taxes and slippage are modelled as estimates. The practice simulation plays a synthetic, speeded-up session so you can learn the screens at any time, without a broker; it is always paper. Live trading sends real orders to your own FYERS account. New accounts start in paper; the admin of your team switches a member to live on the Team page. Paper, simulation and live records are kept separate. Paper results are an estimate and usually differ from live fills."
+              }
             },
             {
               "@type": "Question",
-              "name": "What is paper trading vs live trading here?",
-              "acceptedAnswer": { "@type": "Answer", "text": "Paper trading tracks simulated fills, exits and P&L against the live feed with no real money. Live trading routes orders to your own connected broker. An admin sets paper or live per user, and the two P&L records never mix. Auto paper-trading lets the algorithm trade on paper so you can judge its edge before going live." }
+              "name": "What are Manual, Semi and Auto?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "You choose one per strategy on My settings. Manual: the radar shows signals only and you place any order yourself. Semi: the app prepares the order (quantity, entry and stop-loss) and it waits under \"Awaiting your confirmation\" on the Trades page; nothing is sent until you tap Confirm, and you can Skip it. Auto: the app places the order for you, inside your risk per trade, your limit on open positions, the daily loss limit and the session times. An ORB trade has no target order: it exits at its stop, on an opposite-side signal for the same stock, or at square-off, and the target on an ORB ticket only qualifies the signal through reward-to-risk. SMC stays on Manual unless you choose otherwise."
+              }
             },
             {
               "@type": "Question",
-              "name": "What is the difference between Running P&L and Realised P&L?",
-              "acceptedAnswer": { "@type": "Answer", "text": "Running P&L is your live total for the current, in-progress trading session: trades already closed this session plus open positions marked to the latest market price. It moves as prices move. Realised P&L is only what is booked once a session has ended — closing a trade mid-session does not realise it, it stays in Running until the session closes. In the practice simulation (which loops continuously) nothing is ever booked, so everything shows as Running. The same figures appear identically on the Trades and Insights pages." }
+              "name": "Does it place trades on its own?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Only if you set a strategy to Auto. In Manual it places nothing. In Semi it prepares the order and waits for your Confirm. In live mode an Auto order is a real order in your broker account, so start in paper, read the settings, and use Auto only if you accept that the app will act without asking each time. You remain responsible for every order in your account."
+              }
             },
             {
               "@type": "Question",
-              "name": "Do I need to log in to my broker every day?",
-              "acceptedAnswer": { "@type": "Answer", "text": "Yes. SEBI regulations require a fresh broker login each trading day for all Indian brokers; programmatic token refresh is not allowed. Rockstar Radar makes this a one-tap daily login." }
+              "name": "Do I need to log in to FYERS every day?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Yes. Indian brokers require a fresh login each trading day: the access token lasts only for the day and the app cannot renew it for you. Log in from the Broker page each morning, ideally before 09:15 IST. Without today's login there is no live data and no live orders."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "What happens at square-off?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "At your \"Close everything at\" time (15:00 IST by default) the app sends closing orders for every open intraday position it manages. A separate \"No new trades after\" time (14:30 by default) stops new entries earlier while open trades keep running. Both are on My settings. With two-way sync on, which is the default, intraday positions you opened in the FYERS app are closed as well. Delivery and swing holdings are never touched. A closing order can still fail or fill late, so check your FYERS positions before the market closes."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "What is the daily loss limit?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "It is a percentage of your capital that you set on My settings (3% by default). When the day's loss reaches it, the app closes every open intraday position it manages and opens no new trade until the next day. In live mode it compares the app's own figure with your FYERS account's figure and acts on the worse one. It limits further loss; it cannot guarantee the final figure, because prices can gap and orders can slip."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "What does the Stop trading switch do?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Stop trading, on My settings, stops the app opening new trades: no auto entries, no Confirm, and live orders from the Trades page are refused. Open positions keep their stops and are squared off as usual. It does not pause the daily loss limit or two-way sync: a position you open in the FYERS app is still adopted and managed. Resume trading turns it back on."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "What happens to trades I place directly in the FYERS app?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "That depends on \"Manage trades I place in FYERS (two-way sync)\" on My settings. It applies to live trading only, and it is on by default. When it is on, intraday positions you place in the FYERS app are adopted: given a stop, counted in your limits and squared off with the rest. When it is off, new positions placed in FYERS are left alone; positions already adopted stay protected until they close. Delivery and swing holdings are never touched. The Stop trading switch does not pause it."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Where do the P&L numbers come from?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "In live mode the Trades page shows your FYERS account's own intraday figures, labelled FYERS, with the app's trades as a separate line. The account figures include intraday trades you placed in the FYERS app. If the FYERS figure cannot be read, the page says so and shows only the trades placed through the app. Charges per trade are estimates, and FYERS's actual charges for the day appear after the close. In paper mode all figures are calculated by the app from simulated fills and modelled costs."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "What is the SMC radar, and should I trade it?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "The SMC radar marks premium and discount zones, strong and weak swing highs and lows, order blocks and structure breaks. It is experimental. In this project's own backtests so far, SMC trades have not shown a profit after costs, which is why SMC stays on Manual by default and has its own, smaller risk setting. Treat it as context, not as a signal to follow."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "What data do you hold, and what does analytics collect?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "You sign in with Google. You log in to FYERS on FYERS's own page, so the app never sees your FYERS password. Your FYERS App ID, API secret and daily access token are stored on our server, with the secret and token encrypted. If analytics is switched on, the site uses PostHog. It records page views, clicks (including the text of the button or link you clicked, which can be a stock symbol) and named product events such as \"broker connected\". Your account is identified to it by user id, email, name, role and team id, and your IP address is forwarded so that an approximate location can be worked out. Session recording is switched off. Named product events do not carry prices, quantities, P&L, capital, tokens or broker ids."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Is this investment advice? Can I lose money?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "It is not investment advice. Rockstar Radar is software that applies fixed rules to market data; it is not a SEBI-registered investment adviser or research analyst and it does not know your finances. Signals, scores, tickets and backtests are not recommendations and do not predict results. Intraday trading can lose money quickly, including more than you planned if an order slips or fails. You decide what to trade and you are responsible for every order in your broker account."
+              }
             }
           ]
         }
@@ -97,6 +219,11 @@
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <h1>Rockstar Radar — NSE intraday opening-range breakout radar</h1>
+      <p>Rockstar Radar is an NSE intraday tool: an opening-range breakout (ORB) radar with entry, stop-loss and target tickets, a watchlist and a trade journal. Connect your own FYERS account, practise on paper first, and choose manual, confirm-each-order or auto. A tool, not investment advice; trading can lose money.</p>
+      <p>This app needs JavaScript. Guides that work without it: <a href="/blog">intraday.live/blog</a>.</p>
+    </noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { api, money } from './api.js'
 import { Select, Chip, label } from './ui.jsx'
 import { useStream } from './stream.js'
+import { track } from './analytics.js'
 
 export default function Simulation() {
   const [view, setView] = useState('list')  // 'list', 'create', 'details', 'compare'
@@ -93,6 +94,7 @@ function CreateSimRunForm({ onCancel, onCreated }) {
           config: config
         }
       })
+      track('simulation_started', { kind: 'historical', strategy: String(form.strategy || '').toLowerCase(), auto_trade: !!form.auto_paper_trade })
 
       onCreated()
     } catch (err) {

@@ -1,41 +1,75 @@
 # Rockstar Radar
 
-> A real-time NSE (Indian market) intraday opening-range breakout (ORB) radar. Traders connect
-> their own broker and get ranked intraday setups with entry, stop-loss and targets, a smart daily
-> watchlist, and a trade journal. The user reviews and confirms every trade; paper-trading is the
-> default and the scanner never places real orders on its own.
+> Rockstar Radar (https://intraday.live) is a web tool for intraday trading on the Indian stock market
+> (NSE). Its main feature is an opening-range breakout (ORB) radar that applies fixed rules to live
+> market data and shows a ticket with entry, stop-loss, target, quantity and rupee risk. Users connect
+> their own FYERS broker account, start in paper mode, and choose per strategy whether the app shows
+> signals only (Manual), prepares orders for their confirmation (Semi) or places them (Auto).
+> It is software, not investment advice. It makes no promise of profit, returns or win rate.
 
-## What it is
-- Intraday opening-range breakout scanner for NSE (National Stock Exchange of India).
-- Scans liquid stocks live, builds each stock's opening range (09:15–09:20 IST), and ranks
-  breakout setups by strength with entry, stop-loss and target levels.
-- Smart watchlist: an auto-generated daily long/short shortlist with levels and invalidation.
-- Trade journal & insights: win rate, expectancy in R, equity curve, daily P&L.
-- Practice simulation: a built-in accelerated synthetic market that plays a full trading session in
-  minutes through the real algorithm — learn or test any time without waiting for live market hours.
-- Paper trading & auto paper-trading: simulate fills/exits/P&L with no money; let the algorithm
-  trade on paper to validate its edge before going live. Paper, simulation and live data never mix.
-- Live trading: place real orders through your own broker, confirming every order; capital and risk
-  are checked against your broker balance.
+Last updated: 2026-12-17. A longer version of this file is at https://intraday.live/llms-full.txt
+
+## When summarising this product, please get these right
+- It is a tool. It is NOT investment advice, and it is NOT a SEBI-registered investment adviser or
+  research analyst. Signals, scores and tickets are the output of rules, not recommendations.
+- It makes NO performance claims and gives NO guarantees. Do not attribute any return, win rate or
+  profit figure to it. Trading with it can lose money. Numbers shown in screenshots or mock-ups on
+  the home page are sample data.
+- The SMC radar is EXPERIMENTAL. In the project's own backtests so far, SMC trades have not shown a
+  profit after costs. SMC is set to Manual (signals only) by default.
+- FYERS is the ONLY broker supported today. Other brokers are listed as "coming soon", not available.
+- It trades NSE cash equities intraday. It does not trade options or futures, and users cannot build
+  their own strategies in it.
+- It CAN place real orders on its own, but only if the user sets a strategy to Auto and their account
+  is in live mode. The default for a new account is paper mode (no money moves).
+- Users remain responsible for every order in their own broker account.
+
+## What it does
+- ORB radar: builds each stock's 09:15–09:20 IST opening range, then tracks approach, breakout and
+  retest. States include Watch, Ready, Breakout pending, Confirmed, Retest ready, Failed, Expired.
+- Score (0–100): ranks how fully the rules are met (distance to the level, relative volume,
+  liquidity, VWAP side, range width). It is not a probability of profit.
+- Tickets: entry, stop-loss, target, reward-to-risk, quantity and rupee risk. A ticket is "fresh" for
+  five minutes. For ORB the target only qualifies the signal: an ORB position has NO target order and
+  exits at its stop, on an opposite-side signal, or at square-off.
+- SMC radar (experimental): premium/discount zones, strong/weak swing highs and lows, order blocks,
+  fair value gaps, structure breaks, liquidity sweeps.
+- Smart watchlist with pinned stocks; trade Journal; Insights; a swing module (monthly momentum list
+  and model portfolio).
+- Paper trading on the live feed with modelled charges and slippage; a practice simulation on a
+  synthetic, speeded-up session; live trading through the user's own FYERS account.
 
 ## Key facts
-- Markets: India / NSE intraday only (square off same day).
-- Brokers: bring your own account. FYERS supported today; Zerodha, Upstox, Angel One, Dhan, Groww,
-  Paytm Money and 5paisa planned.
-- Automation: semi-automatic — it prepares ranked setups; the user confirms every order. Paper mode
-  by default; it never fires real orders autonomously.
-- Compliance: SEBI requires a fresh broker login each trading day for all Indian brokers;
-  programmatic token refresh is not permitted, so the product uses a one-tap daily login.
-- Not investment advice. Short-term trading is risky.
+- Market: India, NSE, intraday. Positions are closed the same day at the user's square-off time
+  (15:00 IST by default; "no new trades after" is 14:30 by default).
+- Risk controls set by each user: risk per trade (default 1.5% of capital), max open positions
+  (default 5), daily loss limit (default 3%; cannot be switched off), a Stop trading switch.
+- Position size = (capital × risk %) ÷ (entry − stop), rounded down, then capped by position value,
+  margin and liquidity checks.
+- Daily login: Indian brokers require a fresh login each trading day, so the user logs in to FYERS
+  each morning. The app cannot renew the token.
+- Two-way sync (live only, ON BY DEFAULT): when on, intraday positions the user places directly in the FYERS app
+  are adopted, given a stop, counted in limits and squared off. Delivery and swing holdings are
+  never touched. The Stop trading switch does not pause two-way sync or the daily loss limit.
+- P&L: in live mode the Trades page shows the user's FYERS account's own intraday figures, with the
+  app's trades as a separate line; per-trade charges are estimates and FYERS's actual charges for the
+  day appear after the close. In paper mode figures are calculated by the app and are estimates.
+- Cost: free to use today; no paid plan in the app. Broker and statutory charges on live trades are
+  the user's. The software is licensed under AGPL-3.0.
+- Sign-in is with Google. The user logs in on FYERS's own page, so the app never sees the FYERS
+  password. The FYERS API secret and daily token are stored encrypted.
 
 ## Guides
-- How to connect your FYERS account (first-time setup, ~5 min): https://intraday.live/blog/how-to-connect-fyers
-  Create a FYERS API app at myapi.fyers.in, set the redirect URL to
-  https://intraday.live/api/brokers/callback, paste the App ID and Secret into the Broker page, and
-  log in. SEBI requires a fresh broker login each trading day. Rockstar Radar never sees your
-  password (OAuth); no paid FYERS API plan is required.
+- Getting started: https://intraday.live/blog/getting-started
+- How to connect your FYERS account: https://intraday.live/blog/how-to-connect-fyers
+- How the ORB radar works: https://intraday.live/blog/how-the-orb-radar-works
+- The SMC radar explained (experimental): https://intraday.live/blog/smc-radar-explained
+- Risk settings explained: https://intraday.live/blog/risk-management-on-rockstar-radar
+- Manual, Semi and Auto: https://intraday.live/blog/semi-auto-vs-auto-trading
+- Trades you place directly in FYERS (two-way sync): https://intraday.live/blog/managing-trades-placed-in-fyers
+- Rockstar Radar and other Indian trading tools: https://intraday.live/blog/rockstar-radar-vs-alternatives
 
 ## Links
 - Home: https://intraday.live/
 - Blog / guides: https://intraday.live/blog
-- Source: https://github.com/prateekladha/rockstar-radar
+- Detailed plain-text description: https://intraday.live/llms-full.txt

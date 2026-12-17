@@ -69,6 +69,10 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
     _today = _now.date()
     _ended = _now.strftime('%H:%M') >= '15:30'
     daily = defaultdict(float)
+    from radar.utils import load_config as _load_config
+    from .. import charges as _charges
+    from .trading import net_pnl
+    _rates = _charges.rates_from_config(_load_config())
     for o in closed:
         if o.closed_at is None or o.pnl is None:
             continue
@@ -77,16 +81,35 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
         # so skip today's in-progress session in normal mode. (Sim loops perpetually -> show all.)
         if (not user.sim_enabled) and d == _today and not _ended:
             continue
-        daily[d.isoformat()] += o.pnl
+        daily[d.isoformat()] += net_pnl(o, _rates)        # NET, as the Trades page: live = gross less estimated charges
     daily_pnl = [{'day': k, 'pnl': round(v, 2)} for k, v in sorted(daily.items())]
-
-    best = max(closed, key=lambda o: o.result_r or 0, default=None)
-    worst = min(closed, key=lambda o: o.result_r or 0, default=None)
     # Headline P&L uses the SAME Running/Realised rule as the Trades page (realisation only after the
     # session ends; sim is perpetual so nothing is realised) — so the two pages can never disagree.
     pnl = compute_pnl(db, user, mode)
+    # LIVE (owner's rule 2026-12-17): the day figures are FYERS's own - gross from its realised P&L report, the
+    # ACTUAL charges from its charges report - kept per day in fyers_day_pnl. This request makes no broker call:
+    # it reads what is stored and at most starts one background refresh (server/fyers_pnl.py).
+    fyers = None
+    if pnl.get('live_view'):
+        try:
+            from datetime import timedelta
+            from .. import fyers_pnl
+            frm = _today - timedelta(days=fyers_pnl.MAX_DAYS)
+            started = fyers_pnl.refresh_async(db, user, frm, _today)
+            fyers = fyers_pnl.day_view(db, user, frm, _today, today_snapshot=pnl.get('broker_pnl'),
+                                       open_gross=pnl.get('app_unrealised') or 0.0, now=_now)
+            fyers['fetching'] = bool(fyers['fetching'] or started)
+            fyers['broker'] = fyers_pnl.broker_state(db, user)      # 'no_broker': nothing will ever be read
+            daily_pnl = _merge_daily(daily_pnl, fyers['days'], _today.isoformat(), _ended)
+        except Exception as e:
+            print(f'[insights] FYERS day view unavailable: {type(e).__name__}')
+            fyers = None
+
+    best = max(closed, key=lambda o: o.result_r or 0, default=None)
+    worst = min(closed, key=lambda o: o.result_r or 0, default=None)
     return {
         'daily_pnl': daily_pnl,
+        'fyers': fyers, 'live_view': bool(pnl.get('live_view')),
         'trades': len(closed),
         'wins': len(wins), 'losses': len(closed) - len(wins),
         'win_rate': round(100 * len(wins) / len(closed), 1) if closed else 0,
@@ -96,6 +119,8 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
         'realised': pnl['realised'], 'running_pnl': pnl['running_pnl'],
         'running_pnl_gross': pnl.get('running_pnl_gross'), 'running_pnl_net': pnl.get('running_pnl_net'),
         'broker_pnl': pnl.get('broker_pnl'),   # live truth from FYERS (realized/unrealized/net), cache-only
+        # the app's own trades TODAY (IST day; not zeroed when the session ends), for the app-only fallback tile
+        'app_today_gross': pnl.get('app_today_gross'), 'app_today_net': pnl.get('app_today_net'),
 
         'sim': pnl['sim'],
         'open': pnl['open'],
@@ -104,6 +129,57 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
         'best': {'symbol': best.symbol, 'r': best.result_r} if best else None,
         'worst': {'symbol': worst.symbol, 'r': worst.result_r} if worst else None,
     }
+
+
+def _merge_daily(app_daily: list, fyers_days: list, today: str, ended: bool) -> list:
+    """The Daily P&L bars for a live account: per ended day FYERS's NET where its reports have both gross and
+    charges ('fyers_net'), FYERS's GROSS where the charges are still to come ('fyers_gross', provisional), and the
+    app's own figure where FYERS has published nothing for the day ('app', an estimate from app trades only). Every
+    bar carries its `basis`; today's session is left out until it has ended."""
+    merged = {d['day']: dict(d, basis='app') for d in app_daily}
+    for r in fyers_days:
+        k = r['day']
+        if r.get('source') != 'fyers' or (k == today and not ended):
+            continue
+        if r.get('net') is not None:
+            merged[k] = {'day': k, 'pnl': r['net'], 'basis': 'fyers_net'}
+        elif r.get('gross') is not None:
+            merged[k] = {'day': k, 'pnl': r['gross'], 'basis': 'fyers_gross'}
+    return [merged[k] for k in sorted(merged)]
+
+
+@router.post('/api/insights/fyers-day/{day}/reread')
+def fyers_day_reread(day: str, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """Read one of the signed-in user's stored days from FYERS again: the day stops being final and is queued (in
+    the background, throttled). For a day whose figures look wrong."""
+    from datetime import date as _date
+    from .. import fyers_pnl
+    try:
+        _date.fromisoformat(day)
+    except ValueError:
+        return {'ok': False, 'error': 'bad day'}
+    why = fyers_pnl.request_reread(db, user, day)     # 'queued' | 'none' | 'no_login' | 'busy'
+    return {'ok': why == 'queued', 'reason': why, 'day': day}
+
+
+@router.get('/api/insights/fyers-day/{day}')
+def fyers_day(day: str, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """One stored FYERS day for the signed-in user: per-symbol realised P&L, the charges as FYERS reports them, and
+    the trades whose order is not one of the app's (hand-placed). Reads the database only."""
+    from datetime import date as _date
+    from ..models import FyersDayPnl
+    try:
+        day = _date.fromisoformat(day).isoformat()
+    except ValueError:
+        return {'day': day, 'found': False, 'error': 'bad day'}
+    r = db.query(FyersDayPnl).filter(FyersDayPnl.user_id == user.id, FyersDayPnl.day == day).first()
+    if r is None:
+        return {'day': day, 'found': False}
+    return {'day': day, 'found': True, 'gross': r.gross, 'charges': r.charges, 'net': r.net, 'final': bool(r.final),
+            'per_symbol': r.per_symbol or [], 'charges_breakdown': r.charges_breakdown or {},
+            'manual_trades': r.manual_trades or [], 'swing_gross': r.swing_gross or 0.0, 'notes': r.notes,
+            'fo_gross': r.fo_gross or 0.0, 'other_gross': r.other_gross or 0.0, 'reverified': bool(r.reverified),
+            'fetched_at': r.fetched_at.isoformat() if r.fetched_at else None}
 
 
 def _acted_symbols(db, user_id, day):

@@ -670,33 +670,296 @@ def _account_decision(*, halted, day_pnl, capital, loss_pct, open_count, max_con
     return False, '', False
 
 
-def _day_pnl(db: Session, user: User, pm: dict) -> float:
+def _day_pnl(db: Session, user: User, pm: dict, limit: float | None = None) -> float:
     """Today's net P&L for the kill switch: realised on trades closed today plus mark-to-market on what is
     still open. Only the book the user is actually trading counts: live rows for a live user, paper rows
     otherwise, and never practice-simulation rows. (A sim loss must not flatten real positions, and a
-    paper profit must not hide a real loss.)"""
+    paper profit must not hide a real loss.)
+
+    `limit` (the breach level in rupees, negative) is given by the account gate. It enables ONE narrow relief for a
+    live account, and nothing else: see _tradebook_relief. Without it the figure is exactly the rule above."""
     from radar.utils import now_ist
     today = now_ist().date()
     mode = 'live' if (getattr(user, 'trading_mode', 'paper') == 'live' and not user.sim_enabled) else 'paper'
     total = 0.0
+    per: dict = {}                                    # the same rows per stock (for the relief only; `total` is not built from it)
     for o in db.query(Order).filter(Order.user_id == user.id, Order.sim == 0, Order.mode == mode,
                                     Order.status.in_(('closed', 'open'))).all():
+        v = 0.0
         if o.status == 'closed':
             if _ist_date(o.closed_at) == today:
                 total += (o.pnl or 0.0)
+                v = (o.pnl or 0.0)
         else:
             px = pm.get(watchpins.bare(o.symbol))
             ref = o.fill_price if o.fill_price is not None else o.entry
             total += (o.booked_pnl or 0.0)
+            v = (o.booked_pnl or 0.0)
             if px and ref:
                 total += (px - ref) * _remaining(o) * (1 if o.side == 'LONG' else -1)
+                v += (px - ref) * _remaining(o) * (1 if o.side == 'LONG' else -1)
+        per[watchpins.bare(o.symbol)] = per.get(watchpins.bare(o.symbol), 0.0) + v
     if mode == 'live':
         # Owner's rule (2026-12-16): the daily loss limit covers the WHOLE FYERS intraday account, manual trades
         # included. Never less protective than the app's own figure: the worse of the two counts.
         acct = _broker_day_pnl(db, user)
         if acct is not None:
+            if limit is not None and total <= limit < acct:
+                # The breach comes from the app's ROWS alone; FYERS's own account figure does not breach. The rows
+                # may be out of date about stocks the user has since traded by hand (owner's case 2026-12-17: rows
+                # -6,372, account -1,692 after a hand recovery). Work the account figure out again from today's FILLS.
+                # Lifting the block takes BOTH that fill-derived figure and FYERS's own to be above the limit.
+                relief = _tradebook_relief(db, user, pm, per)
+                if relief is not None:
+                    # FYERS's own figure once more: the relief may have re-read the positions, and a breach that
+                    # fresher read shows must count in THIS call, not the next one.
+                    again = _broker_day_pnl(db, user)
+                    fig = min(relief, acct) if again is None else min(relief, acct, again)
+                    if fig <= limit:
+                        _relief_forget(user)
+                    return fig
             total = min(total, acct)
+            if limit is not None and total <= limit:
+                _relief_forget(user)                  # a breach without relief (also one FYERS's own figure shows)
     return total
+
+
+_RELIEF_SECONDS = 31            # at most one ROUTINE trade-book read per user in this time (a failed read counts)
+# FYERS's last price is used for a held hand-touched stock (one the app's feed has no price for) only from a positions
+# read this recent; an older one is re-read. A position held off the feed needs this EVERY pass, so that routine
+# refresh has its OWN allowance - one read per 20 s - apart from the extra reads that settle a failed guard: hand
+# fills arriving while such a position is held must not find the allowance already spent on prices (the relief would
+# drop: block and flatten). Worst case per user and pod: 2 routine trade-book reads + 3 price reads + 8 settle reads
+# a minute.
+_RELIEF_LTP_SECONDS = 20
+_RELIEF_EXTRA_PER_MINUTE = 8    # extra reads (trade book or positions) a minute per user to settle a failed guard
+_RELIEF_PRICE_AT: dict = {}     # user id -> monotonic time of the last positions re-read made only for a fresh price
+import threading as _threading  # noqa: E402  (kept with the relief so HEAD's import block is untouched)
+_RELIEF_LOCK = _threading.Lock()
+_RELIEF_BOOK: dict = {}         # user id -> (monotonic time, fills or None): the last trade-book read for the relief
+_RELIEF_EXTRA: dict = {}        # user id -> [monotonic times of the extra reads in the last minute]
+_RELIEF_LAST: dict = {}         # user id -> (IST day, figure): the last relief figure worked out in market hours
+
+
+def _relief_read_book(db: Session, user: User):
+    """ONE governed read of today's trade book, kept (a failure too) as the user's latest."""
+    import time as _time
+    app_id, token = _live_creds(db, user)
+    if not (app_id and token):
+        return None
+    fills = None
+    try:
+        from .broker_orders import fetch_tradebook_fills
+        fills = fetch_tradebook_fills(app_id, token, protective=False)   # breaker open -> fails fast -> no relief
+    except Exception:
+        fills = None
+    with _RELIEF_LOCK:
+        _RELIEF_BOOK[user.id] = (_time.monotonic(), fills)
+    return fills
+
+
+def _relief_fills(db: Session, user: User):
+    """(fills or None, age in seconds) of the trade book for the relief: the kept read while it is younger than
+    _RELIEF_SECONDS, else a new one."""
+    import time as _time
+    with _RELIEF_LOCK:
+        hit = _RELIEF_BOOK.get(user.id)
+    if hit and _time.monotonic() - hit[0] < _RELIEF_SECONDS:
+        return hit[1], _time.monotonic() - hit[0]
+    return _relief_read_book(db, user), 0.0
+
+
+def _relief_extra_read(uid) -> bool:
+    """May one more extra read be made for this user now (at most _RELIEF_EXTRA_PER_MINUTE a minute)? Counts it."""
+    import time as _time
+    now = _time.monotonic()
+    with _RELIEF_LOCK:
+        recent = [t for t in _RELIEF_EXTRA.get(uid, ()) if now - t < 60.0]
+        ok = len(recent) < _RELIEF_EXTRA_PER_MINUTE
+        if ok:
+            recent.append(now)
+        _RELIEF_EXTRA[uid] = recent
+    return ok
+
+
+def _relief_price_read(uid) -> bool:
+    """May the positions be re-read now just to refresh FYERS's last price (at most once per _RELIEF_LTP_SECONDS)?
+    Counts it."""
+    import time as _time
+    now = _time.monotonic()
+    with _RELIEF_LOCK:
+        ok = now - _RELIEF_PRICE_AT.get(uid, -1e9) >= _RELIEF_LTP_SECONDS
+        if ok:
+            _RELIEF_PRICE_AT[uid] = now
+    return ok
+
+
+def _relief_forget(user: User) -> None:
+    """In market hours the figure has breached without relief: the verdict kept for after hours is dropped, so a later
+    after-hours read (FYERS's positions list emptied in the evening, say) cannot bring an old relief back."""
+    try:
+        if _book_hours():
+            with _RELIEF_LOCK:
+                _RELIEF_LAST.pop(user.id, None)
+    except Exception:
+        pass
+
+
+def _relief_figure(db: Session, user: User, pm: dict, app_per: dict, fills, snap):
+    """(figure, None) from the given trade book and positions read, or (None, what failed):
+      'none'       nothing to work from: no readable book, or no hand-placed fill in it
+      'book'       the trade book is BEHIND the app: an order the app's rows know has filled is missing from it
+      'positions'  the trade book and FYERS's positions disagree on what is held in a hand-touched stock
+      'price'      a hand-touched stock is held and no usable price is known for it
+    The last three may be a cached read lagging the other: the caller re-reads before giving up."""
+    import math
+    import time as _time
+    from radar.utils import now_ist
+    from .broker_orders import EQUITY_INTRADAY_PRODUCTS
+    if not fills:
+        return None, 'none'
+    by_sym: dict = {}
+    by_order: dict = {}
+    for f in fills:
+        sym = str(f.get('symbol') or '')
+        if not (sym.startswith('NSE:') and sym.endswith('-EQ')) or f.get('product') not in EQUITY_INTRADAY_PRODUCTS:
+            continue
+        s = by_sym.setdefault(watchpins.bare(sym), {'buy': 0.0, 'sell': 0.0, 'net': 0, 'hand': False})
+        val = f['qty'] * f['price']
+        if f['side'] > 0:
+            s['buy'] += val; s['net'] += f['qty']
+        else:
+            s['sell'] += val; s['net'] -= f['qty']
+        if not _app_tagged(f.get('tag')):
+            s['hand'] = True
+        if f.get('order_id'):
+            by_order[f['order_id']] = by_order.get(f['order_id'], 0) + f['qty']
+    hand = {k for k, v in by_sym.items() if v['hand']}
+    if not hand:
+        return None, 'none'
+    # Staleness guard: every fill the app's rows know of in a hand-touched stock must be in the trade book.
+    today = now_ist().date()
+    for o in db.query(Order).filter(Order.user_id == user.id, Order.mode == 'live', Order.sim == 0,
+                                    Order.status.in_(('open', 'closed'))).all():
+        if watchpins.bare(o.symbol) not in hand:
+            continue
+        if o.status == 'closed' and _ist_date(o.closed_at) != today:
+            continue
+        if o.source != 'fyers' and o.broker_order_id:                # the app's own entry (an adopted row has none)
+            need = 1 if o.fyers_merged else int(o.qty or 0)
+            if by_order.get(str(o.broker_order_id), 0) < max(1, need):
+                return None, 'book'
+        if o.status == 'closed':
+            leg = {'stop': o.stop_order_id, 'target': o.target_order_id}.get(o.exit_reason)
+            for bid in (leg, o.exit_order_id):
+                if bid and bid not in (_EXIT_WANTED, _EXIT_UNCONFIRMED) and by_order.get(str(bid), 0) < 1:
+                    return None, 'book'
+    pos = (snap or {}).get('eq_per_symbol')
+    if pos is None:
+        return None, 'positions'
+    try:
+        snap_age = _time.time() - float(snap.get('ts') or 0)
+    except (TypeError, ValueError):
+        return None, 'positions'
+    total = 0.0
+    for sym in sorted(hand):
+        s = by_sym[sym]
+        row = pos.get(sym)
+        try:
+            if row is None or int(row.get('net_qty') or 0) != s['net']:
+                return None, 'positions'                             # the book and the positions disagree: one is behind
+        except (TypeError, ValueError):
+            return None, 'positions'
+        pnl = s['sell'] - s['buy']
+        if s['net']:
+            px = pm.get(sym)
+            try:
+                if px:
+                    px = float(px)                                   # the app's own feed price
+                elif snap_age <= _RELIEF_LTP_SECONDS:
+                    px = float((row or {}).get('ltp') or 0)          # FYERS's last price, from a read of the last seconds
+                else:
+                    return None, 'price'                             # only an old snapshot's price: not usable
+            except (TypeError, ValueError):
+                return None, 'price'
+            if not (math.isfinite(px) and px > 0):
+                return None, 'price'
+            pnl += s['net'] * px
+        total += pnl
+    for sym, v in app_per.items():
+        if sym not in hand:
+            total += v
+    return (total, None) if math.isfinite(total) else (None, 'none')
+
+
+def _tradebook_relief(db: Session, user: User, pm: dict, app_per: dict) -> float | None:
+    """The day figure worked out from HARD FILL DATA - today's trade book, never FYERS's P&L numbers - or None when
+    it cannot be worked out with certainty (then nothing changes: the limit stays as it was).
+
+    Only cash-equity intraday fills (NSE *-EQ; INTRADAY / CO / BO) count. A stock is HAND-TOUCHED when the trade book
+    has at least one FILL in it whose order tag is not the app's (rr... / sw...). For a hand-touched stock:
+        P&L = sell value - buy value + net quantity x price
+    (the mark-to-market identity; price = the app's feed price, else FYERS's last price if above 0 and from a positions
+    read of the last few seconds). Every other stock keeps the app rows' own figure. The result is the sum.
+
+    None - no relief - when anything is unknown, failed, empty or not a finite number:
+      * the trade book can't be read, or has no hand-placed fill at all (nothing the rows could be out of date about);
+      * the trade book is BEHIND the app for a hand-touched stock: an order the app's rows know has filled (their own
+        entry; the stop / target / exit a closed row closed on) is missing from it or shows fewer shares;
+      * the trade book disagrees with FYERS's positions on the net quantity of a hand-touched stock;
+      * a hand-touched stock is still held and no price is known for it.
+    The trade book is read at most once in 31 s and the positions come from the shared ~45 s snapshot, so right after a
+    new fill one of them lags the other and a guard fails on CACHED data. That must not flip the limit back on for half
+    a minute (nor flatten the position just opened): a guard that fails on a KEPT read is checked again on a read made
+    in the same call - the trade book first, then the positions - at most 8 such extra reads a minute per user (the routine refresh of
+    FYERS's last price for a stock held off the feed has its own allowance: one positions read per 20 s). Only a
+    failure on data read in this call, or with no extra read left, means no relief.
+
+    Outside market hours nothing is read: the figure last worked out in market hours TODAY stands (a block the relief
+    had lifted must not come back at 15:31 just because the reads stop)."""
+    try:
+        return _tradebook_relief_unsafe(db, user, pm, app_per)
+    except Exception as e:                            # the relief is an extra: any error in it = no relief
+        print(f'[order-engine] loss-limit relief skipped (user {user.id}): {type(e).__name__}')
+        return None
+
+
+def _tradebook_relief_unsafe(db: Session, user: User, pm: dict, app_per: dict) -> float | None:
+    import time as _time
+    from radar.utils import now_ist
+    uid, today = user.id, now_ist().date().isoformat()
+    if not _book_hours():
+        with _RELIEF_LOCK:
+            last = _RELIEF_LAST.get(uid)
+        return last[1] if (last and last[0] == today) else None
+    fills, book_age = _relief_fills(db, user)
+    snap = _broker_intraday(db, user)
+    book_fresh, snap_fresh = book_age == 0.0, False   # read during THIS call? (a kept read may lag the other one)
+    fig, why = _relief_figure(db, user, pm, app_per, fills, snap)
+    for _ in range(2):                                # at most: the trade book again, then the positions again
+        if fig is not None or why == 'none':
+            break
+        if why in ('book', 'positions') and not book_fresh and _relief_extra_read(uid):
+            fills, book_fresh = _relief_read_book(db, user), True
+        elif not snap_fresh and ((why == 'price' and (_relief_price_read(uid) or _relief_extra_read(uid)))
+                                 or (why == 'positions' and _relief_extra_read(uid))):
+            try:
+                from .broker_orders import invalidate_broker_pnl
+                own = scanners._own_broker(db, user)
+                if own is not None:
+                    invalidate_broker_pnl(own.app_id)
+            except Exception:
+                pass
+            snap, snap_fresh = _broker_intraday(db, user), True
+        else:
+            break                                     # both were read in this call (or no extra read is left): a real failure
+        fig, why = _relief_figure(db, user, pm, app_per, fills, snap)
+    with _RELIEF_LOCK:
+        if fig is not None:
+            _RELIEF_LAST[uid] = (today, fig)
+        else:
+            _RELIEF_LAST.pop(uid, None)
+    return fig
 
 
 def _realized_today(db: Session, user: User) -> float:
@@ -1004,7 +1267,8 @@ def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: floa
         loss_pct = float(cfg.get('daily_max_loss_pct', 0) or 0) or 3.0
     return _account_decision(
         halted=bool(g('trading_halted', False)),
-        day_pnl=_day_pnl(db, user, pm) if loss_pct > 0 else 0.0,
+        day_pnl=_day_pnl(db, user, pm, (-(loss_pct / 100.0) * capital) if (capital or 0) > 0 else None)
+        if loss_pct > 0 else 0.0,
         capital=capital or 0.0, loss_pct=loss_pct,
         open_count=len(open_orders) + len(_manual_positions(db, user)) + len(_fyers_held(db, user)),   # manual too
         max_concurrent=int(g('max_concurrent_positions', 0) or 0),

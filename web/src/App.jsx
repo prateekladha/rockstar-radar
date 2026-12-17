@@ -4,7 +4,7 @@ import { api } from './api.js'
 import { Select } from './ui.jsx'
 import { useViewMode, setViewMode } from './viewmode.js'
 import { useUpdateAvailable } from './useAppVersion.js'
-import { initAnalytics, identify, resetIdentity, pageview } from './analytics.js'
+import { initAnalytics, identify, resetIdentity, pageview, track, markPending, takePending } from './analytics.js'
 import Login from './Login.jsx'
 import Radar from './Radar.jsx'
 import SMCRadar from './SMCRadar.jsx'
@@ -54,6 +54,8 @@ export default function App() {
       loadedOnce.current = true
       if (r.__unauth) { setUser(null); return }   // a real 401 — genuinely logged out
       setUser(r); identify(r)
+      const signin = takePending('signin')     // set by the Login page just before the sign-in redirect
+      if (signin) track('sign_in_completed', { method: signin, new_user: !r.onboarded })
     } catch {
       // Transient network/timeout/5xx (common on mobile under load): do NOT flip to the marketing
       // page — that briefly logs out a signed-in user. Keep whatever we have; if we've never loaded
@@ -74,6 +76,7 @@ export default function App() {
   const logout = async () => {
     signingOutRef.current = true
     setSigningOut(true)                      // take the signed-in app off screen at once
+    track('signed_out')
     try { await api('/auth/logout', { method: 'POST' }) } catch { /* the reload below settles it */ }
     resetIdentity()
     // A full reload, not a state change: it stops every poll, stream and in-flight reply of the signed-in
@@ -206,7 +209,7 @@ function Shell({ user, onLogout }) {
                 <button key={p} className="mitem" onClick={() => go(p)}><span>{icon}</span>{lbl}</button>
               ))}
               <div className="msep" />
-              <button className="mitem" onClick={() => { setMenu(false); setSupport(true) }}><span>💬</span>Contact &amp; support</button>
+              <button className="mitem" onClick={() => { setMenu(false); setSupport(true); track('support_opened') }}><span>💬</span>Contact &amp; support</button>
               <button className="mitem danger" onClick={onLogout}><span>⎋</span>Log out</button>
             </div>
           )}
@@ -304,7 +307,11 @@ function Onboarding({ onDone }) {
     try {
       if (withBroker) await api('/api/brokers', { method: 'PUT', body: { ...b, redirect_uri: manual ? redirect : '' } })
       await api('/api/onboarding', { method: 'POST', body: { first_name: first, last_name: last } })
-      if (withBroker && !manual) { window.location.href = '/api/brokers/login'; return }
+      track('onboarding_completed', { broker: withBroker ? (manual ? 'manual' : 'auto') : 'skipped' })
+      if (withBroker && !manual) {
+        markPending('broker_connect', 'first'); track('broker_connect_started', { source: 'onboarding', mode: 'auto', kind: 'first' })
+        window.location.href = '/api/brokers/login'; return
+      }
       onDone()
     } catch (e) { setErr(e.message); setBusy(false) }
   }
@@ -323,7 +330,7 @@ function Onboarding({ onDone }) {
             <div className="field"><label>First name</label><input autoFocus value={first} onChange={e => setFirst(e.target.value)} placeholder="Your first name" /></div>
             <div className="field"><label>Last name</label><input value={last} onChange={e => setLast(e.target.value)} placeholder="Your last name" /></div>
             <button className="btn primary btn-lg" style={{ width: '100%', justifyContent: 'center' }}
-              disabled={!first.trim()} onClick={() => setStep(2)}>Continue</button>
+              disabled={!first.trim()} onClick={() => { track('onboarding_profile_done'); setStep(2) }}>Continue</button>
           </div>
         ) : (
           <div style={{ textAlign: 'left' }}>

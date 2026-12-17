@@ -1,7 +1,10 @@
 # Rockstar Radar
+# The public pages are the home page and the guides under /blog. Everything else is the signed-in app.
 User-agent: *
 Allow: /
 Disallow: /api/
 Disallow: /auth/
+Disallow: /ingest/
 
+# Plain-text summaries for AI assistants: /llms.txt (short) and /llms-full.txt (detailed)
 Sitemap: https://intraday.live/sitemap.xml

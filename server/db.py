@@ -117,6 +117,7 @@ _ADDED_COLUMNS = {
         'exit_attempt': 'INTEGER DEFAULT 0',
         'user_fills_absorbed': 'INTEGER',    # one book: user exit fills already reflected in the row (NULL = not counted)
         'fyers_merged': 'INTEGER DEFAULT 0', # one book: FYERS-placed shares were merged into this row
+        'past_order_ids': 'TEXT',            # every broker order id ever attached to the row (reports)
         'stop_sent_at': 'TIMESTAMP',
         'target_sent_at': 'TIMESTAMP',
         "order_type": "VARCHAR(8) DEFAULT 'limit'",

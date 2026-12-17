@@ -873,6 +873,21 @@ def _capital_today(db: Session, user: User, mode: str = ''):
         return None
 
 
+def net_pnl(o, rates) -> float:
+    """A closed order's NET P&L as the pages show it. A live close books FYERS's GROSS result (FYERS charges at the
+    broker and its API reports no per-trade charges), so an ESTIMATE of the charges is subtracted - labelled as such in
+    the UI. Paper / practice rows already carry their modelled charges."""
+    from .. import charges
+    p = o.pnl or 0
+    g = o.gross_pnl if o.gross_pnl is not None else p
+    if o.mode == 'live' and not (o.charges or 0) and o.exit_price is not None:
+        try:
+            return g - charges.row_charges(o, o.exit_price, rates).get('total', 0.0)   # the parts actually traded
+        except Exception:
+            pass
+    return p
+
+
 def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     """Single source of truth for Running vs Realised P&L — used by both /api/pnl (Trades) and
     /api/insights so the two pages can never disagree.
@@ -907,16 +922,13 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     rates = charges.rates_from_config(load_config())
 
     realised = today_closed = today_closed_gross = 0.0
+    day_gross = day_net = 0.0     # every close whose session date is TODAY (IST), whether or not the session has ended
     for o in closed:
-        p = o.pnl or 0                                    # NET (charges already deducted at close)
-        g = o.gross_pnl if o.gross_pnl is not None else p  # pre-cost
-        if o.mode == 'live' and not (o.charges or 0) and o.exit_price is not None:
-            # A live close books FYERS's gross result (FYERS charges at the broker and its API reports no per-trade
-            # charges), so the NET view subtracts an ESTIMATE of them here - labelled as such in the UI.
-            try:
-                p = g - charges.row_charges(o, o.exit_price, rates).get('total', 0.0)   # the parts actually traded
-            except Exception:
-                pass
+        g = o.gross_pnl if o.gross_pnl is not None else (o.pnl or 0)   # pre-cost
+        p = net_pnl(o, rates)                             # NET (live: gross less an ESTIMATE of the charges)
+        if not sim_ctx and _sess_date(o) == today:
+            day_gross += g
+            day_net += p
         ended = (not sim_ctx) and (_sess_date(o) < today or
                                    (_sess_date(o) == today and real_session_ended))
         if ended:
@@ -947,7 +959,31 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             broker_pnl = broker_pnl_cached(own.app_id)
     except Exception:
         broker_pnl = None
+    # LIVE (owner's rule 2026-12-17): FYERS's account figures are THE numbers; the app's own trades are shown as
+    # a part of them. `fyers_today` carries FYERS's ACTUAL charges for today once its reports have the day.
+    live_view = (not sim_ctx) and mode == 'live' and getattr(user, 'trading_mode', 'paper') == 'live'
+    fyers_today = None
+    broker = None                 # 'ok' | 'no_login' (not logged in to FYERS yet today) | 'no_broker'
+    if live_view:
+        try:
+            from datetime import timedelta as _td
+            from .. import fyers_pnl
+            broker = fyers_pnl.broker_state(db, user)
+            fyers_today = fyers_pnl.today_row(db, user, now)
+            # After the close this also asks FYERS's reports for today (throttled, in the background), so the
+            # actual charges show here without the Insights page being opened.
+            fyers_pnl.refresh_async(db, user, today - _td(days=5), today, slot='recent')   # its own throttle slot
+        except Exception:
+            fyers_today = None
     return {'capital': _capital_today(db, user, mode),
+            'live_view': live_view, 'fyers_today': fyers_today, 'broker': broker,
+            # The app's own trades TODAY (IST day), for the "of which app trades" lines and the app-only tiles. NOT
+            # the running/realised split below: that moves today's closes to "realised" at 15:30, which made these
+            # read 0.00 all evening. Charges are an estimate.
+            'app_realised_today': round(day_gross, 2), 'app_unrealised': round(open_gross, 2),
+            'app_charges_est': round((day_gross - day_net) + open_charges, 2),
+            'app_today_gross': round(day_gross + open_gross, 2),
+            'app_today_net': round(day_net + open_gross - open_charges, 2),
             'realised': round(realised, 2), 'running_pnl': round(today_closed + open_gross, 2),
             'running_pnl_gross': round(today_closed_gross + open_gross, 2),
             'running_pnl_net': round(today_closed + open_gross - open_charges, 2),

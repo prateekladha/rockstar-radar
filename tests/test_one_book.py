@@ -32,6 +32,12 @@ class OneBookTest(unittest.TestCase):
         self.fy = FakeFyers(ltp=100.0)
         self.fy.auto_fill_market = False
         self.fy.stop_limit_conversion = True; self.fy.strict_modify_type = True
+        # Every order in these tests is PLACED at 11:00 IST today, whatever the wall clock says: hours before the
+        # square-off times the tests patch in (15:17 / 15:25) and before the 15:00 cut-off. (Stamped with the real
+        # clock, the "placed before the cut-off" tests failed whenever the suite ran after 15:00.) A test about an
+        # order placed at another time sets its orderDateTime itself.
+        from radar.utils import now_ist as _now_ist
+        self.fy.order_time = _now_ist().replace(hour=11, minute=0, second=0).strftime('%d-%b-%Y %H:%M:%S')
         bo._GOVS.clear(); bo._BREAKERS.clear(); bo._FUNDS_CACHE.clear(); bo._PNL_CACHE.clear()
         bo._FUNDS_EVENT_AT.clear(); bo._MANUAL_WORKING.clear(); bo.OWN_LEG_QTY.clear()
         for d in (oe._ALERTED, oe._STOP_LEG_REJECTS, oe._ENTRY_COOLDOWN, oe._STOP_PLACE_REFUSALS, oe._EXIT_REFUSED,
@@ -1777,7 +1783,8 @@ class FreshNineTest(OneBookTest):
         self.fy.hide_new_for_reads = 6                                       # FYERS lists the user's new stop late
         u = self.fy.manual_order(X, SELL, 5, type=4, stop=97.0, limit=96.5)
         from radar.utils import now_ist
-        self.fy.orders[u]['orderDateTime'] = (now_ist() - timedelta(minutes=1)).strftime('%d-%b-%Y %H:%M:%S')
+        # placed a minute before the square-off time this test patches in (15:25), whatever the wall clock says
+        self.fy.orders[u]['orderDateTime'] = now_ist().replace(hour=15, minute=24, second=0).strftime('%d-%b-%Y %H:%M:%S')
         self.fy.hide_new_for_reads = 0
         self.fy._hidden[u] = 6
         self.fy.auto_fill_market = True
@@ -1820,6 +1827,7 @@ class FreshTenTest(OneBookTest):
     def test_I1_new_orders_placed_after_a_close_all_are_never_cancelled(self):
         self.flatten_midday()
         self.sweep(2)
+        self.fy.order_time = None                                            # these are placed NOW: after the close-all
         short_entry = self.fy.manual_order(X, SELL, 5, type=1, limit=101.0)
         breakdown = self.fy.manual_order(X, SELL, 5, type=3, stop=95.0)
         e = self.fy.manual_order(X, BUY, 5, type=1, limit=99.0)

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-IN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,15 +7,112 @@
   <meta name="theme-color" content="#0a0e16" />
 
   <title>Rockstar Radar Blog — Guides for NSE intraday traders</title>
-  <meta name="description" content="Guides and how-tos for Rockstar Radar: connecting your broker, understanding opening-range breakout signals, paper trading, and trading the Indian (NSE) market intraday." />
+  <meta name="description" content="Guides for Rockstar Radar, the NSE intraday opening-range breakout radar: getting started, connecting FYERS, how the ORB and SMC radars work, risk settings, Manual vs Semi vs Auto, trades placed in FYERS, and a comparison with other tools." />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://intraday.live/blog" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Rockstar Radar" />
   <meta property="og:url" content="https://intraday.live/blog" />
   <meta property="og:title" content="Rockstar Radar Blog — Guides for NSE intraday traders" />
-  <meta property="og:description" content="How-tos for connecting your broker and trading the NSE intraday with Rockstar Radar." />
+  <meta property="og:description" content="Plain-language guides to how Rockstar Radar works and the settings you control." />
   <meta property="og:image" content="https://intraday.live/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Rockstar Radar Blog — Guides for NSE intraday traders" />
+  <meta name="twitter:description" content="Plain-language guides to how Rockstar Radar works and the settings you control." />
+  <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "CollectionPage",
+        "@id": "https://intraday.live/blog",
+        "url": "https://intraday.live/blog",
+        "name": "Rockstar Radar Blog — Guides for NSE intraday traders",
+        "description": "Guides for Rockstar Radar, the NSE intraday opening-range breakout radar: getting started, connecting FYERS, how the ORB and SMC radars work, risk settings, Manual vs Semi vs Auto, trades placed in FYERS, and a comparison with other tools.",
+        "inLanguage": "en-IN",
+        "isPartOf": {
+          "@type": "WebSite",
+          "name": "Rockstar Radar",
+          "url": "https://intraday.live/"
+        }
+      },
+      {
+        "@type": "ItemList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "url": "https://intraday.live/blog/getting-started",
+            "name": "Getting started with Rockstar Radar"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "url": "https://intraday.live/blog/how-to-connect-fyers",
+            "name": "How to connect your FYERS account to Rockstar Radar"
+          },
+          {
+            "@type": "ListItem",
+            "position": 3,
+            "url": "https://intraday.live/blog/how-the-orb-radar-works",
+            "name": "How the ORB radar works"
+          },
+          {
+            "@type": "ListItem",
+            "position": 4,
+            "url": "https://intraday.live/blog/smc-radar-explained",
+            "name": "The SMC radar explained (experimental)"
+          },
+          {
+            "@type": "ListItem",
+            "position": 5,
+            "url": "https://intraday.live/blog/risk-management-on-rockstar-radar",
+            "name": "Risk settings explained"
+          },
+          {
+            "@type": "ListItem",
+            "position": 6,
+            "url": "https://intraday.live/blog/semi-auto-vs-auto-trading",
+            "name": "Manual, Semi and Auto"
+          },
+          {
+            "@type": "ListItem",
+            "position": 7,
+            "url": "https://intraday.live/blog/managing-trades-placed-in-fyers",
+            "name": "Trades you place directly in FYERS"
+          },
+          {
+            "@type": "ListItem",
+            "position": 8,
+            "url": "https://intraday.live/blog/rockstar-radar-vs-alternatives",
+            "name": "Rockstar Radar and other Indian trading tools"
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "Home",
+            "item": "https://intraday.live/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Blog",
+            "item": "https://intraday.live/blog"
+          }
+        ]
+      }
+    ]
+  }
+  </script>
 
   <style>
     :root { --bg:#0a0e16; --panel:#121826; --border:#1f2838; --text:#e7ecf3; --muted:#9aa7bd; --accent:#4f9dff; --maxw:760px; }
@@ -38,6 +135,8 @@
     .tag { font-size:12px; color:var(--muted); }
     footer { max-width:var(--maxw); margin:0 auto; padding:24px 20px 48px; color:var(--muted); font-size:13px; }
     footer a { color:var(--muted); }
+    .risk { color:var(--muted); font-size:13.5px; margin-top:22px; }
+    .disc { margin-top:10px; }
   </style>
 </head>
 <body>
@@ -50,15 +149,63 @@
     <h1>Guides &amp; how-tos</h1>
     <p class="lede">Getting started and trading the NSE intraday with Rockstar Radar.</p>
 
+    <a class="post" href="/blog/getting-started">
+      <span class="tag">Getting started · ~7 min</span>
+      <h2>Getting started with Rockstar Radar</h2>
+      <p>What a new user has to do, in order: sign in, connect FYERS, the daily login, reading the radar, paper trading first, and the settings to check before going live.</p>
+    </a>
+
     <a class="post" href="/blog/how-to-connect-fyers">
       <span class="tag">Getting started · ~5 min</span>
       <h2>How to connect your FYERS account to Rockstar Radar</h2>
-      <p>Create a FYERS API app, copy the App ID and Secret, set the redirect URL, and log in — a
-      step-by-step guide for first-time users, with troubleshooting and FAQs.</p>
+      <p>Create a FYERS API app, copy the App ID and Secret, set the redirect URL, and log in — a step-by-step guide for first-time users, with troubleshooting and FAQs.</p>
     </a>
+
+    <a class="post" href="/blog/how-the-orb-radar-works">
+      <span class="tag">Strategy rules · ~8 min</span>
+      <h2>How the ORB radar works</h2>
+      <p>The rules behind each signal: the opening range, the breakout candle, the retest, RVOL, the 0–100 score, entry, stop and target, and the five-minute freshness window.</p>
+    </a>
+
+    <a class="post" href="/blog/smc-radar-explained">
+      <span class="tag">Strategy rules · experimental · ~7 min</span>
+      <h2>The SMC radar explained (experimental)</h2>
+      <p>Premium and discount zones, strong and weak highs and lows, order blocks and liquidity sweeps as the software defines them — and why SMC is experimental.</p>
+    </a>
+
+    <a class="post" href="/blog/risk-management-on-rockstar-radar">
+      <span class="tag">Risk · ~7 min</span>
+      <h2>Risk settings explained</h2>
+      <p>Risk per trade, how position size is calculated, max open positions, the daily loss limit, square-off, where capital comes from, and paper versus live.</p>
+    </a>
+
+    <a class="post" href="/blog/semi-auto-vs-auto-trading">
+      <span class="tag">How trades are placed · ~6 min</span>
+      <h2>Manual, Semi and Auto</h2>
+      <p>What each mode does, how the Confirm flow works, what is re-checked when you confirm, and what the app will and will not do.</p>
+    </a>
+
+    <a class="post" href="/blog/managing-trades-placed-in-fyers">
+      <span class="tag">Live trading · ~6 min</span>
+      <h2>Trades you place directly in FYERS</h2>
+      <p>Two-way sync: what the app does with intraday trades you place in the FYERS app when it is on, and when it is off.</p>
+    </a>
+
+    <a class="post" href="/blog/rockstar-radar-vs-alternatives">
+      <span class="tag">Comparison · checked 17 Dec 2026 · ~7 min</span>
+      <h2>Rockstar Radar and other Indian trading tools</h2>
+      <p>A neutral, sourced comparison with Tradetron, Chartink, AlgoTest and Sensibull. Checked on 17 Dec 2026.</p>
+    </a>
+
+    <p class="risk"><strong>Risk note.</strong> Intraday trading can lose money. These guides describe how the
+    software works; they are not investment advice and promise no result.</p>
   </main>
   <footer>
     <div>⚡ Rockstar Radar · <a href="/">Home</a></div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
+    company named on this page; their names are trademarks of their owners.</div>
   </footer>
 </body>
 </html>

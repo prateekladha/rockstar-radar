@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { api, bare } from './api.js'
 import { label, Toast } from './ui.jsx'
 import { useStream } from './stream.js'
+import { track } from './analytics.js'
 
 const okTime = (t) => !t || /^([01]?\d|2[0-3]):[0-5]\d$/.test(t)
 
@@ -34,16 +35,17 @@ export default function Alerts() {
   // Master on/off — instant enable/disable of your alert (post-setup control).
   const setEnabled = async (val) => {
     setA({ ...a, enabled: val })
-    try { await api('/api/alerts', { method: 'PUT', body: payload({ enabled: val }) }); setMsg(val ? 'Alerts turned on' : 'Alerts paused') }
+    try { await api('/api/alerts', { method: 'PUT', body: payload({ enabled: val }) }); setMsg(val ? 'Alerts turned on' : 'Alerts paused'); track('alerts_toggled', { enabled: !!val }) }
     catch (e) { setMsg(e.message); load() }
   }
   const save = async () => {
-    try { await api('/api/alerts', { method: 'PUT', body: payload() }); setMsg('Alert rule saved'); load() }
+    try { await api('/api/alerts', { method: 'PUT', body: payload() }); setMsg('Alert rule saved'); track('alerts_saved', { smc_alerts: !!a.smc_alerts_enabled }); load() }
     catch (e) { setMsg(e.message) }
   }
   const test = async () => {
     const r = await api('/api/alerts/test', { method: 'POST' })
     setMsg(r.ok ? 'Test alert sent ✓' : 'Failed: ' + r.message)
+    track('alerts_test_sent', { ok: !!r.ok })
   }
   // Telegram never tells a bot which groups it is in; it only reports chats it has seen activity
   // in. So this is a lookup, not a list — hence the explicit button and the retry guidance.

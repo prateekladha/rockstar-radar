@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="theme-color" content="#0a0e16" />
+
+  <title>The SMC Radar Explained (Experimental): Zones, Order Blocks and Liquidity Sweeps</title>
+  <meta name="description" content="How Rockstar Radar defines Smart Money Concepts terms in its SMC radar: premium and discount zones, strong and weak highs and lows, structure breaks, order blocks, fair value gaps and liquidity sweeps. The SMC radar is experimental and has not shown a profit after costs in the project&#x27;s own backtests." />
+  <meta name="author" content="Rockstar Radar" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://intraday.live/blog/smc-radar-explained" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Rockstar Radar" />
+  <meta property="og:locale" content="en_IN" />
+  <meta property="og:url" content="https://intraday.live/blog/smc-radar-explained" />
+  <meta property="og:title" content="The SMC Radar Explained (Experimental): Zones, Order Blocks and Liquidity Sweeps" />
+  <meta property="og:description" content="How Rockstar Radar defines Smart Money Concepts terms in its SMC radar: premium and discount zones, strong and weak highs and lows, structure breaks, order blocks, fair value gaps and liquidity sweeps. The SMC radar is experimental and has not shown a profit after costs in the project&#x27;s own backtests." />
+  <meta property="og:image" content="https://intraday.live/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="article:published_time" content="2026-12-17" />
+  <meta property="article:modified_time" content="2026-12-17" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="The SMC Radar Explained (Experimental): Zones, Order Blocks and Liquidity Sweeps" />
+  <meta name="twitter:description" content="How Rockstar Radar defines Smart Money Concepts terms in its SMC radar: premium and discount zones, strong and weak highs and lows, structure breaks, order blocks, fair value gaps and liquidity sweeps. The SMC radar is experimental and has not shown a profit after costs in the project&#x27;s own backtests." />
+  <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BlogPosting",
+    "headline": "The SMC Radar Explained (Experimental): Zones, Order Blocks and Liquidity Sweeps",
+    "description": "How Rockstar Radar defines Smart Money Concepts terms in its SMC radar: premium and discount zones, strong and weak highs and lows, structure breaks, order blocks, fair value gaps and liquidity sweeps. The SMC radar is experimental and has not shown a profit after costs in the project's own backtests.",
+    "url": "https://intraday.live/blog/smc-radar-explained",
+    "mainEntityOfPage": {
+      "@type": "WebPage",
+      "@id": "https://intraday.live/blog/smc-radar-explained"
+    },
+    "image": "https://intraday.live/og-cover.png",
+    "datePublished": "2026-12-17",
+    "dateModified": "2026-12-17",
+    "inLanguage": "en-IN",
+    "author": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/",
+      "logo": {
+        "@type": "ImageObject",
+        "url": "https://intraday.live/favicon.svg"
+      }
+    },
+    "wordCount": 1113
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Home",
+        "item": "https://intraday.live/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "Blog",
+        "item": "https://intraday.live/blog"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "name": "SMC radar explained",
+        "item": "https://intraday.live/blog/smc-radar-explained"
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0a0e16; --panel: #121826; --border: #1f2838; --text: #e7ecf3;
+      --muted: #9aa7bd; --accent: #4f9dff; --accent-2: #6ee7b7; --code: #0e1422;
+      --maxw: 760px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .nav {
+      display: flex; align-items: center; gap: 10px; max-width: var(--maxw);
+      margin: 0 auto; padding: 18px 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+    .brand .mark { font-size: 20px; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); font-weight: 500; }
+    .spring { flex: 1; }
+    .btn {
+      display: inline-block; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      color: var(--text); font-weight: 600; font-size: 14px; cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #04101f; }
+    main { max-width: var(--maxw); margin: 0 auto; padding: 8px 20px 64px; }
+    .crumbs { font-size: 13px; color: var(--muted); margin: 8px 0 18px; }
+    .crumbs a { color: var(--muted); }
+    h1 { font-size: 32px; line-height: 1.25; margin: 6px 0 10px; letter-spacing: -0.02em; }
+    h2 { font-size: 22px; margin: 38px 0 12px; letter-spacing: -0.01em; }
+    h3 { font-size: 17px; margin: 22px 0 6px; }
+    .lede { font-size: 18px; color: var(--muted); margin: 0 0 8px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 26px; }
+    .callout {
+      background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 14px 16px; margin: 18px 0; color: var(--text);
+    }
+    .callout.warn { border-left-color: #f0b429; }
+    .callout.safe { border-left-color: var(--accent-2); }
+    ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 10px 0; }
+    ol.steps > li {
+      counter-increment: s; position: relative; padding: 18px 18px 18px 60px; margin: 14px 0;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    ol.steps > li::before {
+      content: counter(s); position: absolute; left: 16px; top: 18px; width: 30px; height: 30px;
+      display: grid; place-items: center; background: var(--accent); color: #04101f;
+      border-radius: 50%; font-weight: 700;
+    }
+    ol.steps h3 { margin-top: 0; }
+    code, kbd {
+      background: var(--code); border: 1px solid var(--border); border-radius: 6px;
+      padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+      color: var(--accent-2); overflow-wrap: anywhere;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
+    th, td { text-align: left; padding: 10px 12px; border: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--panel); }
+    details {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 16px; margin: 10px 0;
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 10px 0 2px; color: var(--muted); }
+    article ul, article ol { padding-left: 22px; }
+    article li { margin: 6px 0; }
+    ol.steps { padding-left: 0; }
+    ol.steps > li ul { margin: 8px 0; }
+    .src a { overflow-wrap: anywhere; }
+    .tscroll { overflow-x: auto; }
+    .more { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 14px 0; }
+    .more a { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; color: var(--text); font-size: 14.5px; font-weight: 600; }
+    .more a:hover { border-color: var(--accent); text-decoration: none; }
+    .cta {
+      text-align: center; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px 20px; margin: 40px 0 10px;
+    }
+    footer { max-width: var(--maxw); margin: 0 auto; padding: 24px 20px 48px; color: var(--muted); font-size: 13px; }
+    footer a { color: var(--muted); }
+    .disc { margin-top: 10px; }
+    @media (max-width: 520px) { h1 { font-size: 26px; } main { padding-bottom: 48px; } }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
+    <span class="spring"></span>
+    <a class="btn primary" href="/login">Sign in</a>
+  </nav>
+
+  <main>
+    <div class="crumbs"><a href="/">Home</a> › <a href="/blog">Blog</a> › SMC radar explained</div>
+
+    <article>
+      <h1>The SMC Radar Explained (Experimental): Zones, Order Blocks and Liquidity Sweeps</h1>
+      <p class="lede">What each column on the SMC Radar means, as the software defines it.</p>
+      <p class="meta">Strategy rules · experimental · ~7 min · Updated 17 December 2026</p>
+
+      <div class="callout warn">
+        <strong>Experimental.</strong> In this project's own backtests so far, SMC trades have not shown a
+        profit after costs. For that reason SMC is set to Manual by default (signals only) and has its own,
+        smaller risk setting. Read the SMC Radar as context for your own judgement, not as a list of trades to
+        take.
+      </div>
+
+      <p>"Smart Money Concepts" (SMC) is a way of reading a chart through swing structure, zones and liquidity.
+      Traders use the terms loosely, and two people can mark the same chart differently. This page explains
+      what the terms mean on the <strong>SMC Radar</strong> tab of <a href="/">Rockstar Radar</a>, where each
+      one is a fixed rule.</p>
+
+      <p>The detectors follow the conventions of a widely used public SMC chart indicator, so the levels should
+      look familiar if you already chart this way.</p>
+
+      <h2>Swing highs and lows: strong and weak</h2>
+      <p>The radar tracks the most recent swing high and swing low for each stock on five-minute candles.</p>
+      <ul>
+        <li>A new swing high is <strong>strong</strong> if it is higher than the swing high before it.
+        Otherwise it is <strong>weak</strong>.</li>
+        <li>A new swing low is <strong>strong</strong> if it is lower than the swing low before it. Otherwise
+        it is <strong>weak</strong>.</li>
+      </ul>
+      <p>That is the whole definition in the software. The table shows the price of each in its own column:
+      Strong High, Strong Low, Weak High, Weak Low.</p>
+
+      <h2>Premium, discount and equilibrium</h2>
+      <p>The latest swing high and swing low mark a dealing range. The radar splits it at the halfway line:</p>
+      <ul>
+        <li><strong>Premium</strong>: price is in the upper half.</li>
+        <li><strong>Discount</strong>: price is in the lower half.</li>
+        <li><strong>Equilibrium</strong>: a thin band around the midline.</li>
+      </ul>
+      <p>The trade plan only ever looks for a short in premium and a long in discount. Equilibrium is never
+      given a trade plan.</p>
+
+      <h2>Structure breaks</h2>
+      <p>When price closes beyond a previous swing point, the radar records a structure break and whether it was
+      bullish or bearish. The <strong>Structure</strong> column shows the most recent one with its time. A break
+      in the same direction as the zone's plan (bullish in discount, bearish in premium) adds to the score.</p>
+
+      <h2>Order blocks</h2>
+      <p>An order block is the candle zone that price left from just before a structure break. The radar keeps a
+      short list for each stock and tracks two things about each:</p>
+      <ul>
+        <li><strong>Bias</strong>: bullish or bearish.</li>
+        <li><strong>Fresh or mitigated</strong>: an order block is fresh until price trades back through it.
+        After that it is mitigated and carries less weight.</li>
+      </ul>
+      <p>Only a fresh order block of the matching bias counts toward a plan: a bullish one in discount, a
+      bearish one in premium.</p>
+
+      <h2>Fair value gaps</h2>
+      <p>A fair value gap is a three-candle pattern where the first and third candles do not overlap, leaving a
+      gap. The radar tracks whether each gap has been filled. An unfilled gap of the matching bias adds to the
+      score.</p>
+
+      <h2>Liquidity and sweeps</h2>
+      <p>Stops tend to collect just beyond obvious levels, such as equal highs, equal lows and swing points. The
+      radar treats those levels as liquidity pools.</p>
+
+      <p>A <strong>liquidity sweep</strong>, as the software defines it, is a candle that pushes through such a
+      level and then closes back on the original side. For a long, the candle's low goes below the level and its
+      close is back at or above it. A short is the mirror image.</p>
+
+      <p>Stops in an SMC plan are placed beyond the nearby pool where possible, so that a sweep of that level
+      does not take the stop out on its way.</p>
+
+      <h2>The SMC score</h2>
+      <p>The score on the SMC Radar is separate from the ORB score. The page itself summarises it:</p>
+      <table>
+        <thead><tr><th>Score</th><th>What produced it</th></tr></thead>
+        <tbody>
+          <tr><td>90–100</td><td>Premium with a strong high, or discount with a strong low.</td></tr>
+          <tr><td>70–85</td><td>Premium with a weak high, or discount with a weak low.</td></tr>
+          <tr><td>40–70</td><td>Equilibrium, or a partial setup.</td></tr>
+          <tr><td>Extra points</td><td>A nearby order block, an unfilled gap, a recent structure break.</td></tr>
+        </tbody>
+      </table>
+      <p>A high score means more of these conditions are present at once. It is not a probability, and in the
+      project's own testing a high SMC score has not been enough to make the trades profitable after costs.</p>
+
+      <h2>When a row has a Trade button</h2>
+      <p>Most rows are zone context only: they have Chart and Replay but no Trade button. A row becomes
+      tradeable only when it carries a full ticket with entry, stop and target, which happens when price taps a
+      fresh order block or sweeps a liquidity level inside the right zone.</p>
+
+      <p>For that ticket:</p>
+      <ul>
+        <li>The <strong>stop</strong> sits beyond the order block or the nearby structure, with a minimum
+        distance based on the stock's volatility.</li>
+        <li>The <strong>target</strong> is a level ahead, such as the next swing or the liquidity on the other
+        side.</li>
+        <li>The plan must clear a minimum reward-to-risk after estimated costs (2 to 1 by default), or it is
+        not offered as a trade.</li>
+      </ul>
+
+      <h2>The Confluence column</h2>
+      <p>The last analytical column stacks other readings next to the SMC view: pivots, volume-profile levels,
+      RSI, cumulative RVOL and trend. It is there so you can see everything in one place. The code comments
+      describe it as decision support, not as a signal.</p>
+
+      <h2>Why it is switched to Manual by default</h2>
+      <p>SMC has its own line under <strong>How trades are placed</strong> on My settings, and it stays on
+      Manual unless you change it. It also has its own <strong>SMC risk per trade</strong>, which is kept
+      smaller than the main risk setting. If you set it higher, the main risk per trade is used instead.</p>
+
+      <p>If you change SMC to Semi or Auto in live mode, real orders follow rules that have not shown a profit
+      in testing. That is your decision and your risk. The project keeps working on this strategy and reports
+      its findings honestly, including the negative ones.</p>
+
+      <h2>A note on early-session gaps</h2>
+      <p>SMC needs a fair amount of candle history before its structure is reliable. Early in the session, or
+      after the scanner restarts, the SMC Radar can show few rows or none while it builds that history. An
+      empty table is not a signal in either direction.</p>
+
+      <div class="callout warn">
+        <strong>Risk note.</strong> Intraday trading can lose money quickly. Rockstar Radar is software that applies
+        fixed rules to market data. It is not investment advice, it is not a SEBI-registered investment adviser or
+        research analyst, and nothing on this page promises a profit or a result. You decide what to trade and you
+        are responsible for every order in your broker account.
+      </div>
+
+      <p>Next: <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a>, or
+      <a href="/blog/risk-management-on-rockstar-radar">Risk settings explained</a>.</p>
+
+      <h2>More guides</h2>
+      <div class="more">
+        <a href="/blog/getting-started">Getting started</a>
+        <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a>
+        <a href="/blog/risk-management-on-rockstar-radar">Risk settings</a>
+        <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>
+        <a href="/blog/managing-trades-placed-in-fyers">Trades placed in FYERS</a>
+        <a href="/blog/rockstar-radar-vs-alternatives">Comparison</a>
+        <a href="/blog/how-to-connect-fyers">Connect your FYERS account</a>
+      </div>
+
+      <div class="cta">
+        <h2 style="margin-top:0">Try it on paper first</h2>
+        <p class="lede" style="margin-bottom:16px">Sign in free and start in paper mode. No money moves until you choose live trading.</p>
+        <a class="btn primary" href="/login">Sign in</a>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
+    company named on this page; their names are trademarks of their owners.</div>
+  </footer>
+</body>
+</html>

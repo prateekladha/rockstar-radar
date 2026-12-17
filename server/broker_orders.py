@@ -676,6 +676,161 @@ def fetch_trade_averages(app_id: str, access_token: str) -> dict:
     return {oid: (q, v / q) for oid, (q, v) in acc.items() if q}
 
 
+def _report(label: str, app_id: str, access_token: str, method: str, data: dict | None = None):
+    """One read-only REPORT call (trade history, charges, realised P&L). Background jobs only: it queues for the
+    separate data allowance and uses the data breaker, so a slow report can never pause order placement."""
+    fy = _model(app_id, access_token)
+    fn = getattr(fy, method, None)
+    if fn is None:                                      # an older SDK without this report: unavailable, not a crash
+        raise OrderError(f'{label}: not supported by the installed FYERS SDK')
+    resp = _call(label, app_id, (lambda: fn(data=data)) if data is not None else fn, retries=0, data=True, block=True)
+    if not isinstance(resp, dict) or resp.get('s') != 'ok':
+        raise OrderError(str((resp if isinstance(resp, dict) else {}).get('message', f'{label} failed'))[:160])
+    return resp
+
+
+def fetch_realised_report(app_id: str, access_token: str, *, from_date: str, to_date: str) -> dict:
+    """FYERS's realised P&L report for closed positions in the date range (YYYY-MM-DD, inclusive):
+    {'rows': [{symbol, pnl, buy_qty, buy_rate, sell_qty, sell_rate, segment}], 'gross', 'charges', 'net'}
+    (the summary figures are None when FYERS sends none)."""
+    resp = _report('realised_profit_history', app_id, access_token, 'realised_profit_history',
+                   {'from_date': from_date, 'to_date': to_date})
+    rows = []
+    for r in (resp.get('data') or []):
+        if not isinstance(r, dict):
+            continue
+        try:
+            rows.append({'symbol': str(r.get('symbol_name') or r.get('symbol') or ''),
+                         'pnl': round(float(r.get('realized_pnl') or 0.0), 2),
+                         'buy_qty': int(float(r.get('buy_qty') or 0)), 'buy_rate': float(r.get('buy_rate') or 0.0),
+                         'sell_qty': int(float(r.get('sell_qty') or 0)), 'sell_rate': float(r.get('sell_rate') or 0.0),
+                         'segment': str(r.get('segment_name') or '')})
+        except (TypeError, ValueError):
+            continue
+    sm = resp.get('summary_data') or {}
+
+    def num(k):
+        try:
+            return round(float(sm[k]), 2) if sm.get(k) is not None else None
+        except (TypeError, ValueError):
+            return None
+    return {'rows': rows, 'gross': num('gross_pnl'), 'charges': num('charges'), 'net': num('net_pnl')}
+
+
+_CHARGE_KEYS = ('brokerage', 'gst', 'ipft', 'sebi_toc', 'stamp_duty', 'stt', 'transaction_charges')
+
+
+def fetch_charges_report(app_id: str, access_token: str, *, from_date: str, to_date: str) -> dict:
+    """FYERS's ACTUAL charges, one entry per traded day in the range: {'YYYY-MM-DD' (IST): {'total', 'turnover',
+    brokerage, gst, ipft, sebi_toc, stamp_duty, stt, transaction_charges}}."""
+    from datetime import timezone, timedelta
+    ist = timezone(timedelta(hours=5, minutes=30))
+    resp = _report('charges_history', app_id, access_token, 'charges_history',
+                   {'from_date': from_date, 'to_date': to_date})
+    out = {}
+    for r in (resp.get('data') or []):
+        try:
+            day = datetime.fromtimestamp(float(r.get('trade_date')) / 1000.0, ist).date().isoformat()
+            row = {k: round(float(r.get(k) or 0.0), 2) for k in _CHARGE_KEYS}
+            row['total'] = round(float(r.get('total') or 0.0), 2)
+            row['turnover'] = round(float(r.get('turnover') or 0.0), 2)
+        except (TypeError, ValueError):
+            continue
+        if day in out:                                  # FYERS may send one row per segment for a day: add them up
+            out[day] = {k: round(out[day].get(k, 0.0) + v, 2) for k, v in row.items()}
+        else:
+            out[day] = row
+    return out
+
+
+TRADE_HISTORY_MAX_PAGES = 50
+
+
+class TradeList(list):
+    """A list of fills that also says whether it is known to be incomplete (`truncated`)."""
+    truncated = False
+
+
+def fetch_trade_history(app_id: str, access_token: str, *, from_date: str, to_date: str,
+                        max_pages: int = TRADE_HISTORY_MAX_PAGES) -> TradeList:
+    """Executed fills in the date range from FYERS's trade history (all platforms): a list of {order_id, trade_id,
+    symbol, side (1 buy / -1 sell), qty, price, value, time 'DD-Mon-YYYY hh:mm:ss' IST, product}. Paged 100 a page.
+    A fill is counted once (same trade number on the same order), and reading stops at an empty page or one that adds
+    nothing new (FYERS answers an out-of-range page with no rows; a server that ignored the page number would repeat
+    page 1). A short page is NOT taken as the last one.
+    `.truncated` is True when the page cap was reached with a full page - the list is then known to be incomplete."""
+    out, seen = TradeList(), set()
+    for page in range(1, max_pages + 1):
+        resp = _report('tradehistory', app_id, access_token, 'tradehistory',
+                       {'from_date': from_date, 'to_date': to_date, 'page_no': page, 'page_size': 100})
+        rows = resp.get('data') or []
+        added = 0
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            key = (str(r.get('tradeNumber') or ''), str(r.get('orderNumber') or ''), str(r.get('symbol') or ''))
+            if not key[0]:                              # no trade number: the whole fill is its own key
+                key += (str(r.get('orderDateTime')), str(r.get('traded_qty')), str(r.get('trade_price')), str(r.get('side')))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                out.append({'order_id': str(r.get('orderNumber') or ''), 'trade_id': str(r.get('tradeNumber') or ''),
+                            'symbol': str(r.get('symbol') or ''),
+                            'side': int(r.get('side') or 0), 'qty': int(float(r.get('traded_qty') or 0)),
+                            'price': float(r.get('trade_price') or 0.0), 'value': float(r.get('trade_value') or 0.0),
+                            'time': str(r.get('orderDateTime') or ''), 'product': str(r.get('product_type') or '')})
+                added += 1
+            except (TypeError, ValueError):
+                continue
+        if not rows or not added:                       # an empty page, or nothing new: the end (never "fewer than 100")
+            break
+        if page == max_pages:
+            out.truncated = True
+    return out
+
+
+def fetch_tradebook_fills(app_id: str, access_token: str, *, protective: bool = True) -> list:
+    """Every fill on the account TODAY from FYERS's trade book (all platforms), one governed read:
+    [{order_id, symbol 'NSE:X-EQ', side (1 buy / -1 sell), qty, price, product 'INTRADAY', tag (FYERS's '1:' prefix
+    removed)}]. A row that cannot be read as a fill (no quantity, no price, not a number) raises OrderError: the
+    caller (the loss limit's relief) must never work from a partly understood book."""
+    import math
+    fy = _model(app_id, access_token)
+    # protective=False (the loss limit's relief): with the breaker open the read fails at once - no relief, the old
+    # rule - instead of adding calls to a broker that is already failing.
+    resp = _call('tradebook', app_id, fy.tradebook, protective=protective, retries=0)
+    if not isinstance(resp, dict) or resp.get('s') != 'ok':
+        raise OrderError(str((resp if isinstance(resp, dict) else {}).get('message', 'tradebook failed'))[:160])
+    rows = resp.get('tradeBook')
+    if not isinstance(rows, list):
+        raise OrderError('tradebook: no trade list in the reply')
+    out = []
+    for t in rows:
+        try:
+            raw_qty = t.get('tradedQty')
+            if isinstance(raw_qty, bool) or float(raw_qty) != int(float(raw_qty)):
+                raise ValueError('not a whole number of shares')       # 10.5 must never be read as 10
+            side, qty, price = int(t.get('side')), int(float(raw_qty)), float(t.get('tradePrice'))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            raise OrderError('tradebook: a fill could not be read')
+        if side not in (1, -1) or qty <= 0 or not math.isfinite(price) or price <= 0 or not t.get('symbol') \
+                or 'orderTag' not in t or not t.get('productType'):
+            raise OrderError('tradebook: a fill could not be read')   # (no tag field = can't tell whose fill it is)
+        out.append({'order_id': str(t.get('orderNumber') or ''), 'symbol': str(t.get('symbol')), 'side': side,
+                    'qty': qty, 'price': price, 'product': str(t.get('productType') or '').upper(),
+                    'tag': str(t.get('orderTag') or '').split(':', 1)[-1]})
+    return out
+
+
+def fetch_tradebook_tags(app_id: str, access_token: str) -> dict:
+    """{broker order id: orderTag (FYERS's '1:' prefix removed)} for TODAY's fills, from the trade book (the trade
+    history carries no tag). The app's orders are tagged rr... (intraday) and sw... (swing)."""
+    resp = _report('tradebook', app_id, access_token, 'tradebook')
+    return {str(t.get('orderNumber') or ''): str(t.get('orderTag') or '').split(':', 1)[-1]
+            for t in (resp.get('tradeBook') or []) if isinstance(t, dict) and t.get('orderNumber')}
+
+
 class LegNotAStop(OrderError):
     """The protective stop is no longer a working stop at the broker (it triggered and became a limit order,
     or it is not pending) - there is nothing to modify as a stop."""
@@ -1169,7 +1324,8 @@ def broker_pnl_snapshot(app_id: str, access_token: str, *, max_age: float | None
             'eq_unrealized': round(sum(float(v.get('unrealized') or 0.0) for v in eq.values()), 2),
             'eq_per_symbol': {k: {'realized': round(float(v.get('realized') or 0.0), 2),
                                   'unrealized': round(float(v.get('unrealized') or 0.0), 2),
-                                  'net_qty': int(v.get('net_qty') or 0)} for k, v in eq.items()},
+                                  'net_qty': int(v.get('net_qty') or 0), 'ltp': v.get('last_price')}
+                              for k, v in eq.items()},
             'eq_net': {k: int(v.get('net_qty') or 0) for k, v in eq.items()},
             'per_symbol': {k: {'realized': v.get('realized'), 'unrealized': v.get('unrealized'),
                                'net_qty': int(v.get('net_qty') or 0)}

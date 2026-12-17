@@ -5,6 +5,7 @@ import Replay from './Replay.jsx'
 import Chart from './Chart.jsx'
 import { Select, SearchInput, Chip, label, useNewRowHighlight } from './ui.jsx'
 import { useStream } from './stream.js'
+import { track } from './analytics.js'
 
 const fmtDay = (d) => { try { return new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short' }) } catch { return d } }
 
@@ -97,9 +98,9 @@ export default function Journal() {
                       <td>{s.acted ? <span className="chip CONFIRMED">traded</span> : <span className="chip">—</span>}</td>
                       <td className="num">
                         <div className="row" style={{ gap: 8, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
-                          <button className="btn" onClick={() => setChartFor(s)}>Chart</button>
-                          <button className="btn" onClick={() => setReplayFor(s)}>Replay</button>
-                          <button className="btn" onClick={() => setOpen(open === s.id ? null : s.id)}>{open === s.id ? 'Hide' : 'Timeline'}</button>
+                          <button className="btn" onClick={() => { track('chart_opened', { source: 'journal' }); setChartFor(s) }}>Chart</button>
+                          <button className="btn" onClick={() => { track('replay_opened', { source: 'journal' }); setReplayFor(s) }}>Replay</button>
+                          <button className="btn" onClick={() => { if (open !== s.id) track('journal_timeline_opened'); setOpen(open === s.id ? null : s.id) }}>{open === s.id ? 'Hide' : 'Timeline'}</button>
                         </div>
                       </td>
                     </tr>

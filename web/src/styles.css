@@ -405,3 +405,25 @@ tbody td.smc-note{white-space:normal;min-width:280px;max-width:360px;font-size:1
 .pipe-item{display:flex;gap:10px;align-items:baseline;padding:5px 0;font-size:12.5px;color:var(--dim);border-top:1px solid var(--border)}
 .pipe-item b{color:var(--text);min-width:150px;font-weight:600}
 .capbar-acct{font-size:12px;margin-bottom:8px;line-height:1.5}
+
+/* live P&L = FYERS's figures (2026-12-17) */
+.srcchip{display:inline-block;padding:1px 6px;border-radius:999px;border:1px solid var(--border-2);color:var(--accent-2);font-size:9.5px;font-weight:700;letter-spacing:.06em;vertical-align:1px;margin-left:4px}
+.kpi .sub.multi{white-space:normal;overflow:visible;line-height:1.4}
+.fyline{font-size:12px;color:var(--dim);margin:-8px 2px 18px;line-height:1.5}
+.fyline.stale{color:var(--warn-ink)}
+.fytable tbody tr.clickable{cursor:pointer}.fytable tbody tr.clickable:hover td{background:#101829}
+.fytable td .tag{font-size:10.5px;color:var(--faint);margin-left:6px;font-family:var(--sans)}
+.fygroups .planrow{border-bottom:1px solid #1a2130;padding:9px 0}.fygroups .planrow:last-child{border-bottom:0}
+.fygroups .pk{flex:1;min-width:0}.fygroups .pv{font-family:var(--mono);flex:none;white-space:nowrap;min-width:96px;text-align:right}.fygroups .planrow>.dim{flex:none;white-space:nowrap}
+.fygroups .planrow.total .pk,.fygroups .planrow.total .pv{color:var(--text);font-weight:750}
+.scrollhint{display:none}@media(max-width:700px){.scrollhint{display:inline}}
+.fytable thead th,.fytable tbody td{padding-left:10px;padding-right:10px}
+.kpi .val{white-space:nowrap}
+@media(max-width:480px){.kpi .val{font-size:21px;letter-spacing:-.6px}}
+.chartlegend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:11.5px;color:var(--dim);margin-top:8px}
+.chartlegend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px;background:#34d399}
+.chartlegend i.prov{opacity:.55}.chartlegend i.est{background:transparent;border:1.5px dashed #97a4ba}
+.fydetail{border-top:1px solid var(--border);padding:14px 18px;background:#0c1322;border-radius:0 0 var(--r) var(--r)}
+.fydetail .planrow{flex-wrap:wrap}.fydetail .pk{min-width:130px}.fydetail .pv{min-width:0;overflow-wrap:anywhere}
+.fytable tbody tr.open td{background:#101829}
+@media(max-width:480px){.kpi .sub{white-space:normal;overflow:visible;line-height:1.4}}

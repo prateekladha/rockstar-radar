@@ -6,6 +6,7 @@ import Replay from './Replay.jsx'
 import { PlaceOrder } from './Trades.jsx'
 import { Chip, Select, Checkbox, SearchInput, label } from './ui.jsx'
 import { useStream } from './stream.js'
+import { track } from './analytics.js'
 
 const ACTIVE = ['WATCH', 'READY', 'BREAKOUT_PENDING', 'CONFIRMED', 'RETEST_CANDIDATE', 'RETEST_READY']
 const NOISE = new Set(['NONE', 'WAIT_OR', 'NO_SETUP', 'FILTERED', 'WAIT_VOLUME', 'SESSION_CLOSED', ''])
@@ -55,7 +56,7 @@ export default function Radar() {
       <div style={{ fontSize: 34, marginBottom: 12 }}>🔗</div>
       <div className="big">Connect your broker to see today's opportunities</div>
       <div style={{ maxWidth: 440, margin: '6px auto 0' }}>{d.reason}</div>
-      <div style={{ marginTop: 20 }}><button className="btn primary btn-lg" onClick={() => nav('/brokers')}>Connect broker</button></div>
+      <div style={{ marginTop: 20 }}><button className="btn primary btn-lg" onClick={() => { track('radar_broker_prompt_clicked', { reason: 'need_broker' }); nav('/brokers') }}>Connect broker</button></div>
     </div></div></div>
   )
   if (d.need_login) return (
@@ -63,7 +64,7 @@ export default function Radar() {
       <div style={{ fontSize: 34, marginBottom: 12 }}>🔑</div>
       <div className="big">Log in to your broker for today</div>
       <div style={{ maxWidth: 460, margin: '6px auto 0' }}>{d.reason}</div>
-      <div style={{ marginTop: 20 }}><button className="btn primary btn-lg" onClick={() => nav('/brokers')}>Log in for today</button></div>
+      <div style={{ marginTop: 20 }}><button className="btn primary btn-lg" onClick={() => { track('radar_broker_prompt_clicked', { reason: 'need_login' }); nav('/brokers') }}>Log in for today</button></div>
     </div></div></div>
   )
   if (d.market_closed) return (
@@ -122,8 +123,9 @@ export default function Radar() {
 
       {tickets.length > 0 && (
         <div className="tickets">{tickets.map((r, i) => <Ticket key={i} r={r}
-          onChart={() => setChartFor(r)} onReplay={() => setReplayFor(r)}
-          onTrade={() => setOrderFor(r)} />)}</div>
+          onChart={() => { track('chart_opened', { source: 'radar' }); setChartFor(r) }}
+          onReplay={() => { track('replay_opened', { source: 'radar_ticket' }); setReplayFor(r) }}
+          onTrade={() => { track('radar_ticket_opened', { strategy: 'orb', state: r.state, side: r.side }); setOrderFor(r) }} />)}</div>
       )}
 
       <div className="rlayout">
@@ -148,7 +150,7 @@ export default function Radar() {
                 <th className="num">Entry / Stop / Target</th><th className="num">Qty · Risk</th></tr></thead>
               <tbody>
                 {off ? <tr><td colSpan="9"><div className="empty"><div className="big">{d.reason || 'Scanner idle'}</div>Starting up…</div></td></tr>
-                  : rows.length ? rows.map((r, i) => <Row key={i} r={r} onReplay={() => setReplayFor(r)} />)
+                  : rows.length ? rows.map((r, i) => <Row key={i} r={r} onReplay={() => { track('replay_opened', { source: 'radar_row' }); setReplayFor(r) }} />)
                     : <tr><td colSpan="9"><div className="empty">No opportunities right now. Breakouts appear here as they form.</div></td></tr>}
               </tbody>
             </table>

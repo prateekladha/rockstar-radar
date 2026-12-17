@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="theme-color" content="#0a0e16" />
+
+  <title>Getting Started with Rockstar Radar: What a New User Has to Do</title>
+  <meta name="description" content="What a new Rockstar Radar user has to do, step by step: sign in, connect FYERS, the daily login, choosing stocks to scan, reading the radar, paper trading first, Manual vs Semi vs Auto, risk settings, square-off and the Stop trading switch." />
+  <meta name="author" content="Rockstar Radar" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://intraday.live/blog/getting-started" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Rockstar Radar" />
+  <meta property="og:locale" content="en_IN" />
+  <meta property="og:url" content="https://intraday.live/blog/getting-started" />
+  <meta property="og:title" content="Getting Started with Rockstar Radar: What a New User Has to Do" />
+  <meta property="og:description" content="What a new Rockstar Radar user has to do, step by step: sign in, connect FYERS, the daily login, choosing stocks to scan, reading the radar, paper trading first, Manual vs Semi vs Auto, risk settings, square-off and the Stop trading switch." />
+  <meta property="og:image" content="https://intraday.live/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="article:published_time" content="2026-12-17" />
+  <meta property="article:modified_time" content="2026-12-17" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Getting Started with Rockstar Radar: What a New User Has to Do" />
+  <meta name="twitter:description" content="What a new Rockstar Radar user has to do, step by step: sign in, connect FYERS, the daily login, choosing stocks to scan, reading the radar, paper trading first, Manual vs Semi vs Auto, risk settings, square-off and the Stop trading switch." />
+  <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BlogPosting",
+    "headline": "Getting Started with Rockstar Radar: What a New User Has to Do",
+    "description": "What a new Rockstar Radar user has to do, step by step: sign in, connect FYERS, the daily login, choosing stocks to scan, reading the radar, paper trading first, Manual vs Semi vs Auto, risk settings, square-off and the Stop trading switch.",
+    "url": "https://intraday.live/blog/getting-started",
+    "mainEntityOfPage": {
+      "@type": "WebPage",
+      "@id": "https://intraday.live/blog/getting-started"
+    },
+    "image": "https://intraday.live/og-cover.png",
+    "datePublished": "2026-12-17",
+    "dateModified": "2026-12-17",
+    "inLanguage": "en-IN",
+    "author": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/",
+      "logo": {
+        "@type": "ImageObject",
+        "url": "https://intraday.live/favicon.svg"
+      }
+    },
+    "wordCount": 1177
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Home",
+        "item": "https://intraday.live/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "Blog",
+        "item": "https://intraday.live/blog"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "name": "Getting started",
+        "item": "https://intraday.live/blog/getting-started"
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0a0e16; --panel: #121826; --border: #1f2838; --text: #e7ecf3;
+      --muted: #9aa7bd; --accent: #4f9dff; --accent-2: #6ee7b7; --code: #0e1422;
+      --maxw: 760px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .nav {
+      display: flex; align-items: center; gap: 10px; max-width: var(--maxw);
+      margin: 0 auto; padding: 18px 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+    .brand .mark { font-size: 20px; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); font-weight: 500; }
+    .spring { flex: 1; }
+    .btn {
+      display: inline-block; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      color: var(--text); font-weight: 600; font-size: 14px; cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #04101f; }
+    main { max-width: var(--maxw); margin: 0 auto; padding: 8px 20px 64px; }
+    .crumbs { font-size: 13px; color: var(--muted); margin: 8px 0 18px; }
+    .crumbs a { color: var(--muted); }
+    h1 { font-size: 32px; line-height: 1.25; margin: 6px 0 10px; letter-spacing: -0.02em; }
+    h2 { font-size: 22px; margin: 38px 0 12px; letter-spacing: -0.01em; }
+    h3 { font-size: 17px; margin: 22px 0 6px; }
+    .lede { font-size: 18px; color: var(--muted); margin: 0 0 8px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 26px; }
+    .callout {
+      background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 14px 16px; margin: 18px 0; color: var(--text);
+    }
+    .callout.warn { border-left-color: #f0b429; }
+    .callout.safe { border-left-color: var(--accent-2); }
+    ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 10px 0; }
+    ol.steps > li {
+      counter-increment: s; position: relative; padding: 18px 18px 18px 60px; margin: 14px 0;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    ol.steps > li::before {
+      content: counter(s); position: absolute; left: 16px; top: 18px; width: 30px; height: 30px;
+      display: grid; place-items: center; background: var(--accent); color: #04101f;
+      border-radius: 50%; font-weight: 700;
+    }
+    ol.steps h3 { margin-top: 0; }
+    code, kbd {
+      background: var(--code); border: 1px solid var(--border); border-radius: 6px;
+      padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+      color: var(--accent-2); overflow-wrap: anywhere;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
+    th, td { text-align: left; padding: 10px 12px; border: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--panel); }
+    details {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 16px; margin: 10px 0;
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 10px 0 2px; color: var(--muted); }
+    article ul, article ol { padding-left: 22px; }
+    article li { margin: 6px 0; }
+    ol.steps { padding-left: 0; }
+    ol.steps > li ul { margin: 8px 0; }
+    .src a { overflow-wrap: anywhere; }
+    .tscroll { overflow-x: auto; }
+    .more { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 14px 0; }
+    .more a { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; color: var(--text); font-size: 14.5px; font-weight: 600; }
+    .more a:hover { border-color: var(--accent); text-decoration: none; }
+    .cta {
+      text-align: center; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px 20px; margin: 40px 0 10px;
+    }
+    footer { max-width: var(--maxw); margin: 0 auto; padding: 24px 20px 48px; color: var(--muted); font-size: 13px; }
+    footer a { color: var(--muted); }
+    .disc { margin-top: 10px; }
+    @media (max-width: 520px) { h1 { font-size: 26px; } main { padding-bottom: 48px; } }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
+    <span class="spring"></span>
+    <a class="btn primary" href="/login">Sign in</a>
+  </nav>
+
+  <main>
+    <div class="crumbs"><a href="/">Home</a> › <a href="/blog">Blog</a> › Getting started</div>
+
+    <article>
+      <h1>Getting Started with Rockstar Radar: What a New User Has to Do</h1>
+      <p class="lede">Twelve steps from your first sign-in to a setup you understand, in the order you will meet them.</p>
+      <p class="meta">Getting started · ~7 min · Updated 17 December 2026</p>
+
+      <p><a href="/">Rockstar Radar</a> is a tool for intraday trading on the NSE. It watches a shortlist of
+      liquid stocks, applies a fixed set of opening-range breakout rules, and shows a ticket with entry,
+      stop-loss, target, quantity and the rupee risk. It works with your own broker account and it starts in
+      paper mode, where no money moves.</p>
+
+      <p>This guide lists what you have to do. It does not tell you what to trade.</p>
+
+      <div class="callout warn">
+        <strong>Risk note.</strong> Intraday trading can lose money quickly. Rockstar Radar is software that applies
+        fixed rules to market data. It is not investment advice, it is not a SEBI-registered investment adviser or
+        research analyst, and nothing on this page promises a profit or a result. You decide what to trade and you
+        are responsible for every order in your broker account.
+      </div>
+
+      <h2>Set up once</h2>
+      <ol class="steps">
+        <li id="step-1">
+          <h3>Sign in with Google</h3>
+          <p>Open <a href="/login">the sign-in page</a> and continue with Google. The first time, you are asked
+          for your name and then offered the broker step. You can skip the broker step and come back to it.</p>
+        </li>
+        <li id="step-2">
+          <h3>Connect your FYERS account</h3>
+          <p>FYERS is the only broker supported today. You create an API app on the FYERS side, then paste its
+          App ID and Secret into the <strong>Broker</strong> page (profile menu, top right). The full walkthrough
+          is in <a href="/blog/how-to-connect-fyers">How to connect your FYERS account</a>.</p>
+          <p>You log in on FYERS's own page, so Rockstar Radar never sees your FYERS password. The API secret
+          and the daily access token are stored encrypted.</p>
+        </li>
+        <li id="step-3">
+          <h3>Choose the stocks to scan</h3>
+          <p>Open <strong>My settings</strong> from the profile menu. Under <strong>Stocks to scan</strong>, pick
+          the index group your radar draws from: large caps, mid caps, small caps, or all of the Nifty 500. The
+          change applies the next time the scanner starts, which is normally the next morning.</p>
+        </li>
+        <li id="step-4">
+          <h3>Set your risk before anything else</h3>
+          <p>On the same page, under <strong>Money at risk</strong>, check the risk per trade, the daily loss
+          limit and the maximum number of open positions. These decide how big each position is and when the
+          app stops for the day. <a href="/blog/risk-management-on-rockstar-radar">Risk settings explained</a>
+          covers each one.</p>
+        </li>
+      </ol>
+
+      <h2>Every trading morning</h2>
+      <ol class="steps" style="counter-reset: s 4">
+        <li id="step-5">
+          <h3>Log in to FYERS for the day</h3>
+          <p>Indian brokers require a fresh login each trading day: the access token lasts one day and the app
+          cannot renew it. Open the
+          <strong>Broker</strong> page and tap <strong>Log in for today</strong>, ideally before 09:15 IST.
+          Without today's login the radar has no live data and no live order can be placed.</p>
+        </li>
+        <li id="step-6">
+          <h3>Check the watchlist</h3>
+          <p>The <strong>Watchlist</strong> tab shows the day's shortlist with a long plan and a short plan for
+          each stock: entry, stop-loss, invalidation and targets. You can pin stocks you follow. Pinned stocks
+          are scanned with priority and stay at the top of the list.</p>
+        </li>
+        <li id="step-7">
+          <h3>Read the radar</h3>
+          <p>The <strong>Radar</strong> tab is the main screen. The tiles at the top show how many stocks are
+          monitored, how many have their opening range set, how many signals are ready, and whether the feed is
+          live. Below that:</p>
+          <ul>
+            <li><strong>Tickets</strong> are the signals you could act on now, each with entry, stop, target,
+            reward-to-risk, quantity and rupee risk.</li>
+            <li><strong>Opportunities</strong> is the full table, with each stock's state, opening range,
+            relative volume (RVOL) and score.</li>
+            <li><strong>Activity</strong> is the day's log of state changes.</li>
+          </ul>
+          <p>What the states and the score mean is in
+          <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a>.</p>
+        </li>
+      </ol>
+
+      <h2>Before you risk money</h2>
+      <ol class="steps" style="counter-reset: s 7">
+        <li id="step-8">
+          <h3>Stay in paper mode first</h3>
+          <p>New accounts start in <strong>paper</strong>. Paper trades follow the real market feed, but fills
+          are simulated and brokerage, taxes and slippage are modelled as estimates. Use it to learn how the
+          tickets, stops and square-off behave.</p>
+          <p>One thing to notice early: an ORB trade has no target order. The target on an ORB ticket is used
+          only to check reward-to-risk before the signal is shown. Once open, an ORB position exits at its stop, on an opposite-side signal for the same stock, or at square-off.</p>
+          <p>Paper results are an estimate. Live fills differ, and a good paper month does not mean a good live
+          month.</p>
+        </li>
+        <li id="step-9">
+          <h3>Use the practice simulation when the market is closed</h3>
+          <p>Under <strong>Practice &amp; alerts</strong> in the profile menu you can switch on the
+          <strong>Simulation feed</strong>. It replaces your radar with a synthetic, speeded-up session, so you
+          can practise at any hour. It needs no broker and it is always paper. Switch it off to return to the
+          real market.</p>
+        </li>
+        <li id="step-10">
+          <h3>Choose Manual, Semi or Auto for each strategy</h3>
+          <p>Under <strong>How trades are placed</strong> on My settings:</p>
+          <ul>
+            <li><strong>Manual</strong>: signals only. You place any order yourself.</li>
+            <li><strong>Semi</strong>: the app prepares the order and waits for your Confirm.</li>
+            <li><strong>Auto</strong>: the app places the order inside your limits.</li>
+          </ul>
+          <p>Start with Manual or Semi. The differences, and what the app will not do, are in
+          <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>.</p>
+        </li>
+        <li id="step-11">
+          <h3>Know your session times</h3>
+          <p>Two times on My settings shape the afternoon. <strong>No new trades after</strong> (14:30 by
+          default) stops new entries while open trades keep running. <strong>Close everything at</strong> (15:00
+          by default) is the square-off: every open intraday position the app manages is closed.</p>
+          <p>A closing order can still fail or fill late. Look at your FYERS positions before the market
+          closes; do not assume.</p>
+        </li>
+        <li id="step-12">
+          <h3>Find the Stop trading switch</h3>
+          <p>At the top of the trading settings there is a <strong>Stop trading</strong> button. It stops the
+          app opening new trades: no auto entries, no Confirm, and live orders from the Trades page are
+          refused. Open positions keep their stops and are squared off as usual. It does not pause the daily
+          loss limit or two-way sync: both keep working while trading is stopped. Know where the button is
+          before you need it.</p>
+        </li>
+      </ol>
+
+      <h2>Going live</h2>
+      <p>Live trading sends real orders to your FYERS account. The admin of your team switches a member from
+      Paper to Live on the <strong>Team</strong> page; if you signed up on your own, that admin is you.</p>
+
+      <p>In live mode your capital is read from your FYERS account each morning, and the Trades page shows your
+      FYERS account's own intraday figures. If you also place trades in the FYERS app, read
+      <a href="/blog/managing-trades-placed-in-fyers">Trades you place in FYERS</a> first: two-way sync is on
+      by default, so the app will manage those positions too unless you turn it off.</p>
+
+      <p>There is no rule for when to go live, and this guide does not give one. A sensible minimum is that you
+      can explain every setting on My settings and have watched the app handle a stop and a square-off on
+      paper.</p>
+
+      <h2>A short daily checklist</h2>
+      <table>
+        <thead><tr><th>When</th><th>What</th></tr></thead>
+        <tbody>
+          <tr><td>Before 09:15</td><td>Log in to FYERS for the day on the Broker page.</td></tr>
+          <tr><td>09:15–09:20</td><td>Opening ranges form. No signals yet.</td></tr>
+          <tr><td>After 09:20</td><td>Tickets appear as setups form. Review, then act or skip.</td></tr>
+          <tr><td>14:30 (default)</td><td>No new trades are opened.</td></tr>
+          <tr><td>15:00 (default)</td><td>Square-off. Check FYERS to confirm you are flat.</td></tr>
+          <tr><td>After the close</td><td>Review the day in Journal and Insights.</td></tr>
+        </tbody>
+      </table>
+
+      <h2>More guides</h2>
+      <div class="more">
+        <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a>
+        <a href="/blog/smc-radar-explained">SMC radar explained</a>
+        <a href="/blog/risk-management-on-rockstar-radar">Risk settings</a>
+        <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>
+        <a href="/blog/managing-trades-placed-in-fyers">Trades placed in FYERS</a>
+        <a href="/blog/rockstar-radar-vs-alternatives">Comparison</a>
+        <a href="/blog/how-to-connect-fyers">Connect your FYERS account</a>
+      </div>
+
+      <div class="cta">
+        <h2 style="margin-top:0">Try it on paper first</h2>
+        <p class="lede" style="margin-bottom:16px">Sign in free and start in paper mode. No money moves until you choose live trading.</p>
+        <a class="btn primary" href="/login">Sign in</a>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
+    company named on this page; their names are trademarks of their owners.</div>
+  </footer>
+</body>
+</html>

@@ -132,29 +132,95 @@ export default function Trades() {
           FYERS responding slowly/erroring — retrying. Trading continues; watch for the paused banner.
         </div>
       )}
-      {(pnl.broker_pnl || lastBroker) && (() => {
-        const b = pnl.broker_pnl || lastBroker
-        const asOf = b.as_of ? new Date(b.as_of + 'Z').toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : null
-        const eq = b.eq_realized != null                  // cash-equity intraday figures (newer snapshots)
-        const re = eq ? b.eq_realized : b.realized, un = eq ? b.eq_unrealized : b.unrealized
-        const to = eq ? (b.eq_realized + b.eq_unrealized) : b.total
+      {(() => {
+        // LIVE (owner's rule): FYERS's account figures are THE numbers; the app's own trades are a part of them.
+        // A figure kept from an earlier poll is used only if it is TODAY's (IST): yesterday's must never show as today.
+        const istDay = (iso) => iso ? new Date(iso + 'Z').toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : null
+        const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+        const b0 = pnl.broker_pnl || lastBroker
+        const b = b0 && (!b0.as_of || istDay(b0.as_of) === todayIst) ? b0 : null
+        const ink = (v) => ({ color: v >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' })
+        const tail = (
+          <>
+            <div className="kpi accent"><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub">{pnl.wins} winners{pnl.live_view ? ' · app trades' : ''}</div></div>
+            <div className="kpi"><div className="label">Working</div><div className="val">{pnl.working}</div><div className="sub">orders not yet filled</div></div>
+          </>)
+        const ft = pnl.fyers_today
+        const hhmm = (iso) => iso ? new Date(iso + 'Z').toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : null
+        const bStale = !b || (b.as_of && (Date.now() - new Date(b.as_of + 'Z').getTime()) > 15 * 60000)
+        if (pnl.live_view && bStale && ft && ft.gross != null) {
+          // No recent positions read (after hours): FYERS's own report for today, read after the close.
+          return (
+            <>
+              <div className="kpis k5">
+                <div className="kpi"><div className="label">Gross P&L today <span className="srcchip">FYERS report</span></div><div className="val" style={ink(ft.gross)}>{money(ft.gross)}</div>
+                  <div className="sub multi">realised · of which app trades: <b>{money(pnl.app_realised_today ?? 0)}</b></div></div>
+                <div className="kpi"><div className="label">Charges today <span className="srcchip">FYERS report</span></div><div className="val">{ft.charges != null ? money(ft.charges) : '—'}</div>
+                  <div className="sub multi">{ft.charges != null ? 'actual, as FYERS reports them' : "not in FYERS's charges report yet"}</div></div>
+                <div className="kpi"><div className="label">Net P&L today <span className="srcchip">FYERS report</span></div><div className="val" style={ft.net != null ? ink(ft.net) : undefined}>{ft.net != null ? money(ft.net) : '—'}</div>
+                  <div className="sub multi">gross − charges{ft.final ? '' : ' · provisional until tomorrow morning'}</div></div>
+                {tail}
+              </div>
+              <div className="fyline">
+                From FYERS's realised P&L and charges reports{ft.fetched_at ? <>, read at <b>{hhmm(ft.fetched_at)} IST</b></> : ''} ·
+                all your equity trades today, including trades you placed in the FYERS app and any delivery sells.
+              </div>
+            </>)
+        }
+        if (pnl.live_view && b) {
+          const eq = b.eq_realized != null                  // cash-equity intraday figures (newer snapshots)
+          const re = eq ? b.eq_realized : b.realized, un = eq ? b.eq_unrealized : b.unrealized
+          const to = eq ? (b.eq_realized + b.eq_unrealized) : b.total
+          const asOf = hhmm(b.as_of)
+          const stale = b.as_of && (Date.now() - new Date(b.as_of + 'Z').getTime()) > 15 * 60000
+          return (
+            <>
+              <div className="kpis k5">
+                <div className="kpi live"><div className="label">Realised today <span className="srcchip">FYERS</span></div><div className="val" style={ink(re)}>{money(re)}</div>
+                  <div className="sub multi">of which app trades: <b>{money(pnl.app_realised_today ?? 0)}</b></div></div>
+                <div className="kpi live"><div className="label">Unrealised <span className="srcchip">FYERS</span>{!stale && <> <span className="livedot" /></>}</div><div className="val" style={ink(un)}>{money(un)}</div>
+                  <div className="sub multi">of which app trades: <b>{money(pnl.app_unrealised ?? 0)}</b></div></div>
+                <div className="kpi live"><div className="label">Total P&L today <span className="srcchip">FYERS</span></div><div className="val" style={ink(to)}>{money(to)}</div>
+                  <div className="sub multi">before charges · {ft && ft.charges != null
+                    ? <>FYERS report: charges <b>{money(ft.charges)}</b>{ft.net != null && <>, net <b>{money(ft.net)}</b></>}</>
+                    : <>app trades' charges ≈ {money(pnl.app_charges_est ?? 0)} (estimate)</>}</div></div>
+                {tail}
+              </div>
+              <div className={'fyline' + (stale ? ' stale' : '')}>
+                {stale ? '⚠️ ' : ''}FYERS account figures{asOf ? <> as of <b>{stale ? new Date(b.as_of + 'Z').toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' }) + ', ' : ''}{asOf} IST</b></> : ''}{stale ? ' — older than 15 minutes, may be out of date' : ''} ·
+                today's <b>intraday</b> equity positions, including trades you placed in the FYERS app; swing delivery holdings are not included.
+                {!(ft && ft.charges != null) && " FYERS's actual charges for the day appear here once its report has them (after the close); per-trade charges below are estimates."}
+              </div>
+            </>)
+        }
         return (
-          <div className="banner ok" style={{ marginBottom: 12 }}>
-            <b>FYERS account P&L (authoritative)</b> — realised {money(re)} · unrealised {money(un)} ·
-            total <b>{money(to)}</b>{asOf && <span className="dim"> (as of {asOf} IST{b.as_of && (Date.now() - new Date(b.as_of + 'Z').getTime()) > 15 * 60000 ? ' — older than 15 minutes' : ''})</span>}
-            <span className="dim"> · FYERS's own figures for your intraday equity positions, including trades you placed
-              in the FYERS app; before charges. The tiles below are the app's trades only, priced from FYERS's fills.
-              Charges are an estimate: FYERS does not report charges per trade through its API (your contract note
-              has the exact figure). Swing delivery holdings are not included.</span>
-          </div>)
+          <>
+            {pnl.live_view && (
+              <div className="banner warn" style={{ marginBottom: 12 }}>
+                <b>App trades only — FYERS figure unavailable.</b> {pnl.broker === 'no_login'
+                  ? <>FYERS's account P&L has <b>not been read yet today</b> (log in to FYERS to start), so these</>
+                  : pnl.broker === 'no_broker' ? <>No FYERS account of your own is connected, so these</>
+                    : <>FYERS's account P&L could not be read just now, so these</>}
+                {' '}tiles add up only the trades placed through the app today. Trades you placed in the FYERS app are not included.
+              </div>)}
+            <div className="kpis k5">
+              {pnl.live_view ? (
+                <>
+                  <div className="kpi"><div className="label">Realised today · app only</div><div className="val" style={ink(pnl.app_realised_today ?? 0)}>{money(pnl.app_realised_today ?? 0)}</div><div className="sub multi">closed today · before charges</div></div>
+                  <div className="kpi"><div className="label">Gross P&L today · app only</div><div className="val" style={ink(pnl.app_today_gross ?? 0)}>{money(pnl.app_today_gross ?? 0)}</div><div className="sub multi">{pnl.open} open · before charges</div></div>
+                  <div className="kpi"><div className="label">Net P&L today · app only</div><div className="val" style={ink(pnl.app_today_net ?? 0)}>{money(pnl.app_today_net ?? 0)}</div><div className="sub multi">after charges (estimated)</div></div>
+                </>
+              ) : (
+                <>
+              <div className="kpi"><div className="label">Realised P&L</div><div className="val" style={ink(pnl.realised)}>{money(pnl.realised)}</div><div className="sub">booked · ended sessions</div></div>
+              <div className="kpi live"><div className="label">Gross P&L <span className="livedot" /></div><div className="val" style={ink(pnl.running_pnl_gross ?? pnl.running_pnl)}>{money(pnl.running_pnl_gross ?? pnl.running_pnl)}</div><div className="sub">{pnl.sim ? 'practice' : 'this session'} · before charges</div></div>
+              <div className="kpi live"><div className="label">Net P&L <span className="livedot" /></div><div className="val" style={ink(pnl.running_pnl_net ?? pnl.running_pnl)}>{money(pnl.running_pnl_net ?? pnl.running_pnl)}</div><div className="sub multi">{pnl.open} open · after charges{mode === 'live' ? ' (estimated)' : ''}</div></div>
+                </>
+              )}
+              {tail}
+            </div>
+          </>)
       })()}
-      <div className="kpis k5">
-        <div className="kpi"><div className="label">Realised P&L</div><div className="val" style={{ color: pnl.realised >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.realised)}</div><div className="sub">booked · ended sessions</div></div>
-        <div className="kpi live"><div className="label">Gross P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_gross ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_gross ?? pnl.running_pnl)}</div><div className="sub">{pnl.sim ? 'practice' : 'this session'} · before charges</div></div>
-        <div className="kpi live"><div className="label">Net P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_net ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_net ?? pnl.running_pnl)}</div><div className="sub">{pnl.open} open · after charges{mode === 'live' ? ' (estimated)' : ''}</div></div>
-        <div className="kpi accent"><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub">{pnl.wins} winners</div></div>
-        <div className="kpi"><div className="label">Working</div><div className="val">{pnl.working}</div><div className="sub">orders not yet filled</div></div>
-      </div>
       {pnl.capital && (
         <div className="capbar" title="Margin is what the broker would block for each auto trade. A new auto trade is opened only if its margin fits in the free amount.">
           <div className="capbar-top">

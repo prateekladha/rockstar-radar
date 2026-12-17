@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { api } from './api.js'
 import { Select } from './ui.jsx'
+import { track } from './analytics.js'
 
 const KINDS = [
   { value: 'question', label: 'Question' },
@@ -19,7 +20,7 @@ export default function Support({ onClose }) {
     setErr('')
     if (message.trim().length < 3) { setErr('Please enter a bit more detail.'); return }
     setBusy(true)
-    try { const r = await api('/api/support', { method: 'POST', body: { kind, message } }); setDone(r.message) }
+    try { const r = await api('/api/support', { method: 'POST', body: { kind, message } }); setDone(r.message); track('support_message_sent', { kind }) }
     catch (e) { setErr(e.message) } finally { setBusy(false) }
   }
 

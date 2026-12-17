@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from './api.js'
+import { track, markPending } from './analytics.js'
 
 const ROWS = [
   ['RELIANCE', 'LONG', 92, 'CONFIRMED', 'up', '2,841', '2,903'],
@@ -32,7 +33,8 @@ export default function Login({ onDevLogin }) {
           <p className="rl-sub">Sign in to your NSE opening-range radar — your watchlist, journal and paper P&amp;L, right where you left them.</p>
 
           {cfg.google ? (
-            <a className="rl-gbtn" href="/auth/google/login">
+            <a className="rl-gbtn" href="/auth/google/login"
+              onClick={() => { markPending('signin', 'google'); track('sign_in_started', { method: 'google' }) }}>
               <svg width="19" height="19" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.9 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.2C12.4 13.5 17.7 9.5 24 9.5z" /><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.1 5.3-4.6 7l7.1 5.5c4.2-3.9 6.6-9.6 6.6-16.5z" /><path fill="#FBBC05" d="M10.5 28.4c-.5-1.5-.8-3-.8-4.4s.3-3 .8-4.4l-7.9-6.2C1 16.7 0 20.2 0 24s1 7.3 2.6 10.6l7.9-6.2z" /><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.7l-7.1-5.5c-2 1.3-4.6 2.2-8.4 2.2-6.3 0-11.6-4-13.5-9.9l-7.9 6.2C6.5 42.6 14.6 48 24 48z" /></svg>
               Continue with Google
             </a>
@@ -45,11 +47,11 @@ export default function Login({ onDevLogin }) {
           {cfg.dev && (
             <>
               <div className="rl-alt"><span>or</span></div>
-              <button className="rl-devbtn" onClick={onDevLogin}>Continue as test user (dev)</button>
+              <button className="rl-devbtn" onClick={() => { markPending('signin', 'dev'); track('sign_in_started', { method: 'dev' }); onDevLogin() }}>Continue as test user (dev)</button>
             </>
           )}
 
-          <div className="rl-trust"><span>🔒 OAuth — password never stored</span><span className="rl-sep">·</span><span>Paper-first</span><span className="rl-sep">·</span><span>Not investment advice</span></div>
+          <div className="rl-trust"><span>🔒 Your FYERS password is never seen or stored</span><span>Paper-first</span><span>Not investment advice</span><span>Trading can lose money</span></div>
         </div>
 
         <div className="rl-foot">© Rockstar Radar · Your intraday co-pilot for the Indian markets.</div>
@@ -59,8 +61,8 @@ export default function Login({ onDevLogin }) {
       <div className="rl-right">
         <div className="rl-rgrid" aria-hidden="true" />
         <div className="rl-rinner">
-          <h2 className="rl-rtitle">Ranked NSE breakouts.<br />You confirm every trade.</h2>
-          <p className="rl-rsub">Live opening-range setups scored 0–100, each with entry, stop and targets — modelled with real costs.</p>
+          <h2 className="rl-rtitle">Ranked NSE breakouts.<br />You stay in control.</h2>
+          <p className="rl-rsub">Live opening-range setups scored 0–100, each with entry, stop and targets — modelled with estimated costs.</p>
 
           <div className="rl-frame">
             <span className="rl-scan" aria-hidden="true" />
@@ -75,18 +77,18 @@ export default function Login({ onDevLogin }) {
                 <div className="rl-row" style={{ '--d': (i * 0.5) + 's' }} key={sym}>
                   <span className="rl-sym">{sym}</span>
                   <span className={'rl-side ' + dir}>{side}</span>
-                  <span className="rl-n"><span className="rl-score"><i style={{ '--w': score + '%' }} />{score}</span></span>
+                  <span className="rl-n"><span className="rl-score">{score}</span></span>
                   <span><span className={'rl-chip ' + (state === 'CONFIRMED' ? 'ok' : state === 'RETEST' ? 'acc' : 'mut')}>{state}</span></span>
                 </div>
               ))}
-              <div className="rl-ticker"><span className="rl-tk">+2.4R today</span><span className="rl-tk mut">6 open · paper</span><span className="rl-tk mut">flat by 3:20</span></div>
+              <div className="rl-ticker"><span className="rl-tk mut">sample data</span><span className="rl-tk mut">paper mode</span><span className="rl-tk mut">square-off 15:00</span></div>
             </div>
           </div>
 
           <div className="rl-chips">
-            <span className="rl-cchip">NSE 500 scanned live</span>
+            <span className="rl-cchip">Daily shortlist from your chosen index</span>
             <span className="rl-cchip">Bring your own broker</span>
-            <span className="rl-cchip">Honest paper P&amp;L</span>
+            <span className="rl-cchip">Paper P&amp;L with modelled costs</span>
           </div>
         </div>
       </div>
@@ -135,8 +137,7 @@ const CSS = `
 .rl-alt::before,.rl-alt::after{content:"";flex:1;height:1px;background:var(--border)}
 .rl-devbtn{all:unset;cursor:pointer;display:block;width:100%;text-align:center;padding:12px 16px;border-radius:13px;border:1px solid var(--border2);background:rgba(255,255,255,.03);color:var(--fg);font-size:14px;font-weight:600}
 .rl-devbtn:hover{border-color:var(--acc);color:var(--acc-ink)}
-.rl-trust{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:26px;font-size:12px;color:var(--faint)}
-.rl-sep{opacity:.5}
+.rl-trust{display:flex;align-items:center;gap:5px 18px;flex-wrap:wrap;margin-top:26px;font-size:12px;color:var(--muted)}
 .rl-foot{position:relative;z-index:1;font-size:12px;color:var(--faint)}
 
 /* ---------- RIGHT (gradient showcase) ---------- */
@@ -167,11 +168,11 @@ const CSS = `
 .rl-side{font-weight:700;font-size:11px;font-family:var(--fm)}.rl-side.up{color:var(--up)}.rl-side.down{color:var(--down)}
 .rl-n{text-align:right}
 .rl-score{display:inline-flex;align-items:center;gap:8px;font-family:var(--fm);font-weight:700;justify-content:flex-end;width:100%;color:#fff}
-.rl-score i{height:5px;border-radius:3px;background:linear-gradient(90deg,var(--acc),var(--acc2));max-width:60px;width:var(--w);animation:rl-fill 1.3s ease both}
+.rl-score i{display:block;flex:none;height:5px;border-radius:3px;background:linear-gradient(90deg,var(--acc),var(--acc2));width:var(--w);animation:rl-fill 1.3s ease both}
 .rl-chip{font-size:9.5px;font-weight:700;font-family:var(--fm);padding:3px 8px;border-radius:6px;white-space:nowrap}
 .rl-chip.ok{background:rgba(34,197,94,.16);color:#4ade80}.rl-chip.acc{background:rgba(59,130,246,.2);color:#93b4ff}.rl-chip.mut{background:rgba(255,255,255,.08);color:rgba(255,255,255,.5)}
 .rl-ticker{display:flex;gap:15px;padding:12px 9px 2px;border-top:1px solid rgba(255,255,255,.05);margin-top:4px}
-.rl-tk{font-family:var(--fm);font-size:11.5px;font-weight:700;color:var(--up)}.rl-tk.mut{color:rgba(255,255,255,.4);font-weight:400}
+.rl-tk{font-family:var(--fm);font-size:11.5px;font-weight:700;color:var(--up)}.rl-tk.mut{color:rgba(255,255,255,.72);font-weight:400}
 .rl-chips{display:flex;gap:9px;flex-wrap:wrap;margin-top:24px}
 .rl-cchip{font-size:12px;font-weight:600;color:#fff;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.16);border-radius:999px;padding:6px 13px;backdrop-filter:blur(4px)}
 

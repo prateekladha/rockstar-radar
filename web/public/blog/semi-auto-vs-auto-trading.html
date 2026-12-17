@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="theme-color" content="#0a0e16" />
+
+  <title>Manual vs Semi-Auto vs Auto Trading on Rockstar Radar: The Confirm Flow</title>
+  <meta name="description" content="What Manual, Semi and Auto mean in Rockstar Radar, how the Semi-mode Confirm flow works, what is re-checked when you tap Confirm, when an unconfirmed ticket is cancelled, and what the app will and will not do in Auto." />
+  <meta name="author" content="Rockstar Radar" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://intraday.live/blog/semi-auto-vs-auto-trading" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Rockstar Radar" />
+  <meta property="og:locale" content="en_IN" />
+  <meta property="og:url" content="https://intraday.live/blog/semi-auto-vs-auto-trading" />
+  <meta property="og:title" content="Manual vs Semi-Auto vs Auto Trading on Rockstar Radar: The Confirm Flow" />
+  <meta property="og:description" content="What Manual, Semi and Auto mean in Rockstar Radar, how the Semi-mode Confirm flow works, what is re-checked when you tap Confirm, when an unconfirmed ticket is cancelled, and what the app will and will not do in Auto." />
+  <meta property="og:image" content="https://intraday.live/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="article:published_time" content="2026-12-17" />
+  <meta property="article:modified_time" content="2026-12-17" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Manual vs Semi-Auto vs Auto Trading on Rockstar Radar: The Confirm Flow" />
+  <meta name="twitter:description" content="What Manual, Semi and Auto mean in Rockstar Radar, how the Semi-mode Confirm flow works, what is re-checked when you tap Confirm, when an unconfirmed ticket is cancelled, and what the app will and will not do in Auto." />
+  <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BlogPosting",
+    "headline": "Manual vs Semi-Auto vs Auto Trading on Rockstar Radar: The Confirm Flow",
+    "description": "What Manual, Semi and Auto mean in Rockstar Radar, how the Semi-mode Confirm flow works, what is re-checked when you tap Confirm, when an unconfirmed ticket is cancelled, and what the app will and will not do in Auto.",
+    "url": "https://intraday.live/blog/semi-auto-vs-auto-trading",
+    "mainEntityOfPage": {
+      "@type": "WebPage",
+      "@id": "https://intraday.live/blog/semi-auto-vs-auto-trading"
+    },
+    "image": "https://intraday.live/og-cover.png",
+    "datePublished": "2026-12-17",
+    "dateModified": "2026-12-17",
+    "inLanguage": "en-IN",
+    "author": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/",
+      "logo": {
+        "@type": "ImageObject",
+        "url": "https://intraday.live/favicon.svg"
+      }
+    },
+    "wordCount": 1159
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Home",
+        "item": "https://intraday.live/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "Blog",
+        "item": "https://intraday.live/blog"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "name": "Manual, Semi and Auto",
+        "item": "https://intraday.live/blog/semi-auto-vs-auto-trading"
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0a0e16; --panel: #121826; --border: #1f2838; --text: #e7ecf3;
+      --muted: #9aa7bd; --accent: #4f9dff; --accent-2: #6ee7b7; --code: #0e1422;
+      --maxw: 760px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .nav {
+      display: flex; align-items: center; gap: 10px; max-width: var(--maxw);
+      margin: 0 auto; padding: 18px 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+    .brand .mark { font-size: 20px; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); font-weight: 500; }
+    .spring { flex: 1; }
+    .btn {
+      display: inline-block; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      color: var(--text); font-weight: 600; font-size: 14px; cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #04101f; }
+    main { max-width: var(--maxw); margin: 0 auto; padding: 8px 20px 64px; }
+    .crumbs { font-size: 13px; color: var(--muted); margin: 8px 0 18px; }
+    .crumbs a { color: var(--muted); }
+    h1 { font-size: 32px; line-height: 1.25; margin: 6px 0 10px; letter-spacing: -0.02em; }
+    h2 { font-size: 22px; margin: 38px 0 12px; letter-spacing: -0.01em; }
+    h3 { font-size: 17px; margin: 22px 0 6px; }
+    .lede { font-size: 18px; color: var(--muted); margin: 0 0 8px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 26px; }
+    .callout {
+      background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 14px 16px; margin: 18px 0; color: var(--text);
+    }
+    .callout.warn { border-left-color: #f0b429; }
+    .callout.safe { border-left-color: var(--accent-2); }
+    ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 10px 0; }
+    ol.steps > li {
+      counter-increment: s; position: relative; padding: 18px 18px 18px 60px; margin: 14px 0;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    ol.steps > li::before {
+      content: counter(s); position: absolute; left: 16px; top: 18px; width: 30px; height: 30px;
+      display: grid; place-items: center; background: var(--accent); color: #04101f;
+      border-radius: 50%; font-weight: 700;
+    }
+    ol.steps h3 { margin-top: 0; }
+    code, kbd {
+      background: var(--code); border: 1px solid var(--border); border-radius: 6px;
+      padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+      color: var(--accent-2); overflow-wrap: anywhere;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
+    th, td { text-align: left; padding: 10px 12px; border: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--panel); }
+    details {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 16px; margin: 10px 0;
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 10px 0 2px; color: var(--muted); }
+    article ul, article ol { padding-left: 22px; }
+    article li { margin: 6px 0; }
+    ol.steps { padding-left: 0; }
+    ol.steps > li ul { margin: 8px 0; }
+    .src a { overflow-wrap: anywhere; }
+    .tscroll { overflow-x: auto; }
+    .more { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 14px 0; }
+    .more a { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; color: var(--text); font-size: 14.5px; font-weight: 600; }
+    .more a:hover { border-color: var(--accent); text-decoration: none; }
+    .cta {
+      text-align: center; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px 20px; margin: 40px 0 10px;
+    }
+    footer { max-width: var(--maxw); margin: 0 auto; padding: 24px 20px 48px; color: var(--muted); font-size: 13px; }
+    footer a { color: var(--muted); }
+    .disc { margin-top: 10px; }
+    @media (max-width: 520px) { h1 { font-size: 26px; } main { padding-bottom: 48px; } }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
+    <span class="spring"></span>
+    <a class="btn primary" href="/login">Sign in</a>
+  </nav>
+
+  <main>
+    <div class="crumbs"><a href="/">Home</a> › <a href="/blog">Blog</a> › Manual, Semi and Auto</div>
+
+    <article>
+      <h1>Manual vs Semi-Auto vs Auto Trading on Rockstar Radar: The Confirm Flow</h1>
+      <p class="lede">Three modes, set per strategy. Know exactly what the app does in each before you choose.</p>
+      <p class="meta">How trades are placed · ~6 min · Updated 17 December 2026</p>
+
+      <p><a href="/">Rockstar Radar</a> can do three different amounts of work for you. You choose on
+      <strong>My settings</strong>, under <strong>How trades are placed</strong>, and you choose separately for
+      ORB and for SMC.</p>
+
+      <table>
+        <thead><tr><th>Mode</th><th>What the app does</th><th>What you do</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Manual</strong></td><td>Shows signals and tickets. Places nothing.</td><td>Decide,
+          and place any order yourself.</td></tr>
+          <tr><td><strong>Semi</strong></td><td>Prepares the order and holds it.</td><td>Tap Confirm to
+          send it, or Skip to drop it.</td></tr>
+          <tr><td><strong>Auto</strong></td><td>Places the order, inside your limits.</td><td>Set the limits
+          beforehand, and supervise.</td></tr>
+        </tbody>
+      </table>
+
+      <p>The mode is separate from paper or live. Any mode can run on paper. In live mode, Semi and Auto result
+      in real orders in your FYERS account.</p>
+
+      <div class="callout warn">
+        <strong>Risk note.</strong> Intraday trading can lose money quickly. Rockstar Radar is software that applies
+        fixed rules to market data. It is not investment advice, it is not a SEBI-registered investment adviser or
+        research analyst, and nothing on this page promises a profit or a result. You decide what to trade and you
+        are responsible for every order in your broker account.
+      </div>
+
+      <h2>Manual</h2>
+      <p>The radar works as a scanner. Tickets still show entry, stop, target, quantity and rupee risk, and the
+      <strong>Trade</strong> button on a ticket opens an order form filled in with those values. Nothing is sent
+      unless you submit it.</p>
+
+      <p>SMC stays on Manual unless you change it yourself. See
+      <a href="/blog/smc-radar-explained">why SMC is experimental</a>.</p>
+
+      <h2>Semi: the Confirm flow</h2>
+      <p>In Semi, when a setup qualifies, the app sizes the order from your risk setting and parks it. Nothing
+      goes to the broker at that point.</p>
+      <ol>
+        <li>The order appears on the <strong>Trades</strong> page under <strong>Awaiting your
+        confirmation</strong>, with its entry, stop and quantity (and a target, for SMC). If you have set up Telegram alerts,
+        the app also tries to notify you there.</li>
+        <li>You tap <strong>Confirm</strong> to send it, or <strong>Skip</strong> to drop it.</li>
+        <li>On Confirm, the app checks the ticket again before sending anything.</li>
+      </ol>
+
+      <h3>What Confirm re-checks</h3>
+      <p>A ticket can go stale in the seconds or minutes before you tap. So on Confirm the app checks, in
+      paper and in live:</p>
+      <ul>
+        <li><strong>Is the signal still standing?</strong> A provisional signal can be withdrawn when the
+        broker's official candle disagrees with the live one.</li>
+        <li><strong>Do your account limits still allow it?</strong> Stop trading, the daily loss limit and
+        your max open positions are applied as they stand at that moment.</li>
+      </ul>
+      <p>In live mode, where a real order is about to be sent, it also checks:</p>
+      <ul>
+        <li><strong>Are you logged in to FYERS today?</strong></li>
+        <li><strong>Has price already reached the stop?</strong> If so the order is refused with a "stale
+        signal" message, because the stop would trigger at once. For an order that has a target, a price
+        already beyond the target is refused the same way.</li>
+        <li><strong>Do your funds still cover it?</strong></li>
+      </ul>
+      <p>If a check fails you see the reason, and the right move is usually to Skip and wait for the next
+      setup.</p>
+
+      <h3>When an unconfirmed ticket is cancelled</h3>
+      <p>A ticket nobody confirmed does not wait forever. The app cancels it when:</p>
+      <ul>
+        <li>the signal it was built from has been withdrawn,</li>
+        <li>your square-off time has passed, or</li>
+        <li>it is from an earlier day.</li>
+      </ul>
+
+      <h2>Auto</h2>
+      <p>In Auto the app places the order without asking. It still applies every rule a Semi ticket would have
+      met, plus a few of its own:</p>
+      <ul>
+        <li>For ORB it waits for the broker's official candle to confirm the signal, a few seconds after the
+        candle closes.</li>
+        <li>It acts only on a fresh signal, within about five minutes.</li>
+        <li>It sizes the position from your risk per trade.</li>
+        <li>It opens nothing beyond your max open positions.</li>
+        <li>It opens nothing after your "No new trades after" time.</li>
+        <li>It opens nothing once the daily loss limit has been hit, or while Stop trading is on.</li>
+      </ul>
+      <p>A few more limits are fixed in the software, not set by you. At the time of writing:</p>
+      <ul>
+        <li>at most 30 new trades in a day;</li>
+        <li>a pause on new trades after 3 losing trades in a row;</li>
+        <li>at most 2 trades in the same stock in a day;</li>
+        <li>no re-entry in a stock that has already been stopped out that day.</li>
+      </ul>
+      <p>Each ticket and table row shows an <strong>Auto-trade</strong> line saying what the auto-trader did
+      with that signal and why: placed, waiting for the official candle, outside entry hours, and so on. Read
+      those lines for a few days on paper before you trust the mode.</p>
+
+      <h2>What happens after entry, in every mode</h2>
+      <p>Once a position is open through the app, it is managed the same way whichever mode opened it.</p>
+      <ul>
+        <li><strong>An ORB position has no target order.</strong> It exits at its stop, on an opposite-side
+        signal for the same stock, or at your square-off time. The target on an ORB ticket only qualifies the
+        signal, through reward-to-risk.</li>
+        <li><strong>An SMC position, or an order you place yourself with a target,</strong> runs to its stop
+        or its target, and is closed at square-off if neither is hit.</li>
+      </ul>
+      <p>In live mode the stop (and the target, where there is one) is placed as an order at the broker.</p>
+
+      <h2>What the app will do</h2>
+      <ul>
+        <li>Apply the same fixed rules to every stock, every day.</li>
+        <li>Calculate quantity from your risk setting.</li>
+        <li>Refuse a stale ticket.</li>
+        <li>Send closing orders for its positions at your square-off time, and at the daily loss limit.</li>
+        <li>Show you why it did or did not take a signal.</li>
+      </ul>
+
+      <h2>What the app will not do</h2>
+      <ul>
+        <li><strong>It will not tell you what to buy.</strong> A ticket is the output of a rule, not a
+        recommendation.</li>
+        <li><strong>It will not promise a fill or a price.</strong> Orders can be rejected, filled late or
+        filled worse than planned.</li>
+        <li><strong>It will not log in to your broker for you.</strong> Without your daily FYERS login nothing
+        live can happen, including in Auto.</li>
+        <li><strong>It will not touch your delivery or swing holdings</strong> as part of intraday
+        management.</li>
+        <li><strong>It will not exceed your limits</strong> to chase a signal.</li>
+        <li><strong>It will not make you profitable.</strong> No mode changes what the market does.</li>
+      </ul>
+
+      <h2>Choosing a mode</h2>
+      <p>There is no correct answer, only trade-offs.</p>
+      <ul>
+        <li><strong>Manual</strong> keeps every decision with you. You may miss fast setups.</li>
+        <li><strong>Semi</strong> removes the arithmetic and the typing, and keeps the final say with you. You
+        have to be at the screen.</li>
+        <li><strong>Auto</strong> is consistent and fast. It will also take trades you would have skipped, and
+        it will keep doing so until a limit or the clock stops it.</li>
+      </ul>
+      <p>Whatever you choose, software can fail: a feed can drop, a server can restart, a broker can be slow. In
+      live mode, keep the FYERS app at hand and know how to close a position there yourself. If you also trade
+      in the FYERS app directly, read
+      <a href="/blog/managing-trades-placed-in-fyers">Trades you place in FYERS</a>.</p>
+
+      <p>Related: <a href="/blog/risk-management-on-rockstar-radar">Risk settings explained</a> ·
+      <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a></p>
+
+      <h2>More guides</h2>
+      <div class="more">
+        <a href="/blog/getting-started">Getting started</a>
+        <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a>
+        <a href="/blog/smc-radar-explained">SMC radar explained</a>
+        <a href="/blog/risk-management-on-rockstar-radar">Risk settings</a>
+        <a href="/blog/managing-trades-placed-in-fyers">Trades placed in FYERS</a>
+        <a href="/blog/rockstar-radar-vs-alternatives">Comparison</a>
+        <a href="/blog/how-to-connect-fyers">Connect your FYERS account</a>
+      </div>
+
+      <div class="cta">
+        <h2 style="margin-top:0">Try it on paper first</h2>
+        <p class="lede" style="margin-bottom:16px">Sign in free and start in paper mode. No money moves until you choose live trading.</p>
+        <a class="btn primary" href="/login">Sign in</a>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
+    company named on this page; their names are trademarks of their owners.</div>
+  </footer>
+</body>
+</html>

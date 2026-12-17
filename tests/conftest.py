@@ -9,7 +9,9 @@ import pytest
 def _fresh_order_id_caches():
     oe = sys.modules.get('server.order_engine')
     if oe is not None:
-        for name in ('_TRUE_PRICED', '_BOOK_FLAG'):
+        # (_RELIEF_*: the loss-limit relief's trade book, read budget and last figure, kept per user id)
+        for name in ('_TRUE_PRICED', '_BOOK_FLAG', '_RELIEF_BOOK', '_RELIEF_EXTRA', '_RELIEF_LAST',
+                     '_RELIEF_PRICE_AT'):
             getattr(oe, name, {}).clear()
         # A test that runs the engine loop through its shutdown leaves the module's stop flag SET; every later
         # tick() would then skip all live syncing (order-dependent failures). Each test starts with no shutdown.

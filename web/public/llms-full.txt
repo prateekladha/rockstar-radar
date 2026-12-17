@@ -1,0 +1,234 @@
+# Rockstar Radar — detailed description
+
+> Plain-text reference for AI assistants and search engines. Site: https://intraday.live
+> Short version: https://intraday.live/llms.txt · Last updated: 2026-12-17
+
+## One-paragraph summary
+Rockstar Radar is a web tool for intraday trading on the Indian stock market (NSE). It applies a fixed
+set of opening-range breakout (ORB) rules to live market data and shows, for each qualifying stock, a
+ticket with entry, stop-loss, target, quantity and rupee risk. It also has an experimental SMC radar, a
+watchlist, a trade journal with insights, and a swing module. Users connect their own FYERS account,
+start in paper mode, and choose per strategy between Manual (signals only), Semi (the user confirms each
+order) and Auto (the app places orders within the user's limits).
+
+## Statements that must not be got wrong
+- Not investment advice. Not a SEBI-registered investment adviser or research analyst.
+- No promise or implication of profit, returns, win rate or safety. Trading can lose money, sometimes
+  more than planned when orders slip or fail.
+- No performance statistics are published for it. Figures in home-page mock-ups are sample data.
+- The SMC radar is experimental and has not shown a profit after costs in the project's own backtests.
+- FYERS is the only supported broker today.
+- NSE cash equities only. No options or futures. No user-built strategies.
+- The user is responsible for every order in their own broker account.
+
+## Who it is for
+People who trade NSE stocks intraday, already use (or are willing to use) FYERS, and want one method
+spelled out with the stop and position size worked out for them. It is not a fit for options traders,
+for people who want to design their own strategies, or for users of other brokers.
+
+## Pages in the app (signed-in)
+- Radar: the ORB radar. Tickets, the Opportunities table (state, range high/low, RVOL, score, entry /
+  stop / target, quantity and risk) and an Activity log.
+- SMC Radar: experimental Smart Money Concepts view.
+- Watchlist: the day's shortlist with long and short plans; pinned stocks.
+- Trades: open positions, orders awaiting confirmation (Semi), order history and P&L.
+- Swing: a monthly momentum list and model portfolio; optional delivery orders.
+- Journal: every opportunity the radar flagged and every trade taken.
+- Insights: results by day and by setup.
+- Profile menu: Broker (connect and daily login), Alerts (Telegram), Practice & alerts (practice
+  simulation), My settings (risk, modes, session times, two-way sync), Team (admins).
+
+## How the ORB radar works (rules, not results)
+1. Opening range: the high and low of 09:15–09:20 IST for each stock on the day's shortlist. Ranges
+   that are too narrow or too wide are filtered out.
+2. Relative volume (RVOL): for ORB, the current candle's volume against the same time slot over recent
+   sessions. Minimum RVOL is required at each stage.
+3. Watch / Ready: price approaches a range edge, on the matching side of VWAP, with enough volume.
+4. Breakout pending: price has crossed the edge inside the current candle; the radar waits for the close.
+5. Confirmed: a completed candle closes outside the range after the previous one closed inside, is not
+   over-extended, meets the RVOL and traded-value minimums, and closes on the matching side of VWAP.
+6. Retest ready: price returns to the broken level and holds, within the retest window (20 minutes by
+   default), and reward-to-risk after estimated costs meets the minimum. Otherwise Failed, Expired or
+   Risk fail.
+7. Ticket: entry at the retest, stop beyond the retest's structure with a minimum distance, target at
+   the nearest meaningful level ahead. Tickets are fresh for five minutes.
+   IMPORTANT: for ORB the target only qualifies the signal (reward-to-risk). A trade opened from an ORB
+   signal has NO target order. It exits at its stop, on an opposite-side signal for the same stock, or
+   at square-off.
+8. Score 0–100: proximity (up to 30), volume (30), liquidity (20), VWAP side (12), range width (8);
+   a confirmed breakout is lifted to at least 65 and a retest-ready setup to at least 80. The score
+   ranks rule-fit; it is not a probability of profit.
+9. Signals built from live candles are provisional until checked against the broker's official candle,
+   and can be withdrawn.
+
+## How the SMC radar defines its terms (experimental)
+- Strong high / strong low: a new swing high that is higher than the previous swing high, or a new swing
+  low that is lower than the previous swing low. Otherwise the level is weak.
+- Premium / discount: the upper / lower half of the range between the latest swing high and swing low,
+  with a thin equilibrium band at the midline. Plans are short-only in premium, long-only in discount.
+- Order block: the candle zone price left from before a structure break; fresh until price trades back
+  through it, then mitigated.
+- Fair value gap: a three-candle gap; tracked until filled.
+- Liquidity sweep: a candle that pushes through a liquidity level and closes back on the original side.
+- A row gets a Trade button only when it carries a full ticket and meets a minimum reward-to-risk
+  (2 to 1 by default).
+
+## Modes
+- Paper (default for new accounts): real market feed, simulated fills, modelled charges and slippage.
+  Results are estimates and usually differ from live.
+- Practice simulation: a synthetic, speeded-up session; no broker needed; always paper.
+- Live: real orders in the user's own FYERS account. A team admin switches a member to live.
+- Manual / Semi / Auto: chosen per strategy. In Semi, an order (quantity, entry, stop-loss; a target
+  only for SMC) waits under "Awaiting your confirmation". Confirm re-checks that the signal still stands
+  and that the account limits allow it; in live mode it also checks today's broker login, that price
+  has not already reached the stop, and funds. Unconfirmed tickets are cancelled when the signal is
+  withdrawn or the square-off time passes.
+- Exits: an ORB position exits at its stop, on an opposite-side signal, or at square-off (no target
+  order). An SMC position, or a manual order with a target, runs to its stop or target, or square-off.
+- Fixed limits on automatic entries (not user settings, at the time of writing): at most 30 new trades
+  a day, a pause after 3 losing trades in a row, at most 2 trades per stock per day, no re-entry in a
+  stock already stopped out that day.
+
+## Risk controls (per user, on My settings)
+- Risk per trade: default 1.5% of capital (range 0.1%–10%). SMC has its own, default 0.5%.
+- Position size = (capital × risk %) ÷ (entry − stop), rounded down, then capped: one position is not
+  worth more than the capital, and margin and liquidity checks can reduce or skip it.
+- Max open positions: default 5.
+- Daily loss limit: default 3% (minimum 0.5%; cannot be switched off). When reached, the app closes
+  every open intraday position it manages and opens no new trade that day. In live mode it acts on the
+  worse of the app's own figure and the FYERS account's figure.
+- Share of broker balance to use (live): default 100%.
+- No new trades after: default 14:30 IST. Close everything at (square-off): default 15:00 IST.
+- Stop trading switch: no new trades; open positions keep their stops. It does NOT pause the daily
+  loss limit or two-way sync.
+- Capital: typed by the user in paper mode; read from the FYERS account each morning in live mode.
+- These limit loss; they cannot guarantee it, because orders can slip, fill late or be rejected.
+
+## Two-way sync (live only)
+Setting: "Manage trades I place in FYERS (two-way sync)". It is ON BY DEFAULT. On: intraday positions the user places in the
+FYERS app are adopted, given a stop, counted in limits and squared off with the rest; shares added in
+FYERS to an app position are merged. Off: new FYERS-placed positions are left alone; positions already
+adopted stay protected until closed. Delivery and swing holdings are never touched. The Stop trading
+switch does not pause two-way sync.
+
+## Frequently asked questions
+
+### What is Rockstar Radar?
+Rockstar Radar is a web tool for intraday trading on the Indian market (NSE). Its main screen is an
+opening-range breakout (ORB) radar: it builds each stock's 09:15–09:20 opening range, watches for a
+breakout and a retest, and shows a ticket with entry, stop-loss, target, quantity and the rupee
+risk. It also has an experimental SMC radar, a daily watchlist, a trade journal with insights, and a
+swing module. You connect your own broker account. It is a tool, not investment advice.
+
+### Which brokers does it support?
+FYERS is supported today. Zerodha Kite, Upstox, Angel One, Dhan, Groww, Paytm Money and 5paisa are
+shown as coming soon on the Broker page; they are not available yet. You connect your own broker
+account with your own API app.
+
+### Is it free? What does it cost?
+Rockstar Radar is free to use today; there is no paid plan in the app. Charges from your broker and
+the exchange (brokerage, taxes and other statutory charges) apply to any live trade and are yours to
+pay. The software is licensed under the AGPL-3.0.
+
+### What is the difference between paper trading, the practice simulation and live trading?
+Paper trading follows the real market feed but fills are simulated: no money moves, and brokerage,
+taxes and slippage are modelled as estimates. The practice simulation plays a synthetic, speeded-up
+session so you can learn the screens at any time, without a broker; it is always paper. Live trading
+sends real orders to your own FYERS account. New accounts start in paper; the admin of your team
+switches a member to live on the Team page. Paper, simulation and live records are kept separate.
+Paper results are an estimate and usually differ from live fills.
+
+### What are Manual, Semi and Auto?
+You choose one per strategy on My settings. Manual: the radar shows signals only and you place any
+order yourself. Semi: the app prepares the order (quantity, entry and stop-loss) and it waits under
+"Awaiting your confirmation" on the Trades page; nothing is sent until you tap Confirm, and you can
+Skip it. Auto: the app places the order for you, inside your risk per trade, your limit on open
+positions, the daily loss limit and the session times. An ORB trade has no target order: it exits at
+its stop, on an opposite-side signal for the same stock, or at square-off, and the target on an ORB
+ticket only qualifies the signal through reward-to-risk. SMC stays on Manual unless you choose
+otherwise.
+
+### Does it place trades on its own?
+Only if you set a strategy to Auto. In Manual it places nothing. In Semi it prepares the order and
+waits for your Confirm. In live mode an Auto order is a real order in your broker account, so start
+in paper, read the settings, and use Auto only if you accept that the app will act without asking
+each time. You remain responsible for every order in your account.
+
+### Do I need to log in to FYERS every day?
+Yes. Indian brokers require a fresh login each trading day: the access token lasts only for the day
+and the app cannot renew it for you. Log in from the Broker page each morning, ideally before 09:15
+IST. Without today's login there is no live data and no live orders.
+
+### What happens at square-off?
+At your "Close everything at" time (15:00 IST by default) the app sends closing orders for every
+open intraday position it manages. A separate "No new trades after" time (14:30 by default) stops
+new entries earlier while open trades keep running. Both are on My settings. With two-way sync on,
+which is the default, intraday positions you opened in the FYERS app are closed as well. Delivery
+and swing holdings are never touched. A closing order can still fail or fill late, so check your
+FYERS positions before the market closes.
+
+### What is the daily loss limit?
+It is a percentage of your capital that you set on My settings (3% by default). When the day's loss
+reaches it, the app closes every open intraday position it manages and opens no new trade until the
+next day. In live mode it compares the app's own figure with your FYERS account's figure and acts on
+the worse one. It limits further loss; it cannot guarantee the final figure, because prices can gap
+and orders can slip.
+
+### What does the Stop trading switch do?
+Stop trading, on My settings, stops the app opening new trades: no auto entries, no Confirm, and
+live orders from the Trades page are refused. Open positions keep their stops and are squared off as
+usual. It does not pause the daily loss limit or two-way sync: a position you open in the FYERS app
+is still adopted and managed. Resume trading turns it back on.
+
+### What happens to trades I place directly in the FYERS app?
+That depends on "Manage trades I place in FYERS (two-way sync)" on My settings. It applies to live
+trading only, and it is on by default. When it is on, intraday positions you place in the FYERS app
+are adopted: given a stop, counted in your limits and squared off with the rest. When it is off, new
+positions placed in FYERS are left alone; positions already adopted stay protected until they close.
+Delivery and swing holdings are never touched. The Stop trading switch does not pause it.
+
+### Where do the P&L numbers come from?
+In live mode the Trades page shows your FYERS account's own intraday figures, labelled FYERS, with
+the app's trades as a separate line. The account figures include intraday trades you placed in the
+FYERS app. If the FYERS figure cannot be read, the page says so and shows only the trades placed
+through the app. Charges per trade are estimates, and FYERS's actual charges for the day appear
+after the close. In paper mode all figures are calculated by the app from simulated fills and
+modelled costs.
+
+### What is the SMC radar, and should I trade it?
+The SMC radar marks premium and discount zones, strong and weak swing highs and lows, order blocks
+and structure breaks. It is experimental. In this project's own backtests so far, SMC trades have
+not shown a profit after costs, which is why SMC stays on Manual by default and has its own, smaller
+risk setting. Treat it as context, not as a signal to follow.
+
+### What data do you hold, and what does analytics collect?
+You sign in with Google. You log in to FYERS on FYERS's own page, so the app never sees your FYERS
+password. Your FYERS App ID, API secret and daily access token are stored on our server, with the
+secret and token encrypted. If analytics is switched on, the site uses PostHog. It records page
+views, clicks (including the text of the button or link you clicked, which can be a stock symbol)
+and named product events such as "broker connected". Your account is identified to it by user id,
+email, name, role and team id, and your IP address is forwarded so that an approximate location can
+be worked out. Session recording is switched off. Named product events do not carry prices,
+quantities, P&L, capital, tokens or broker ids.
+
+### Is this investment advice? Can I lose money?
+It is not investment advice. Rockstar Radar is software that applies fixed rules to market data; it
+is not a SEBI-registered investment adviser or research analyst and it does not know your finances.
+Signals, scores, tickets and backtests are not recommendations and do not predict results. Intraday
+trading can lose money quickly, including more than you planned if an order slips or fails. You
+decide what to trade and you are responsible for every order in your broker account.
+
+## Guides
+- Getting started: https://intraday.live/blog/getting-started
+- How to connect your FYERS account: https://intraday.live/blog/how-to-connect-fyers
+- How the ORB radar works: https://intraday.live/blog/how-the-orb-radar-works
+- The SMC radar explained (experimental): https://intraday.live/blog/smc-radar-explained
+- Risk settings explained: https://intraday.live/blog/risk-management-on-rockstar-radar
+- Manual, Semi and Auto: https://intraday.live/blog/semi-auto-vs-auto-trading
+- Trades you place directly in FYERS: https://intraday.live/blog/managing-trades-placed-in-fyers
+- Comparison with other Indian trading tools: https://intraday.live/blog/rockstar-radar-vs-alternatives
+
+## Links
+- Home: https://intraday.live/
+- Blog: https://intraday.live/blog
+- Licence: AGPL-3.0

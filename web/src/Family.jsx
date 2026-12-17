@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from './api.js'
 import { Select } from './ui.jsx'
+import { track } from './analytics.js'
 
 const ROLE_OPTS = [{ value: 'admin', label: 'Admin' }, { value: 'trader', label: 'Trader' }]
 const okEmail = (e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)
@@ -15,16 +16,21 @@ export default function Family() {
   if (!data) return <div className="empty">Loading…</div>
 
   const invite = async () => {
-    try { await api('/api/family/invite', { method: 'POST', body: { email, role } }); setEmail(''); setMsg('Invited ' + email); load() }
+    try { await api('/api/family/invite', { method: 'POST', body: { email, role } }); setEmail(''); setMsg('Invited ' + email); track('team_member_invited', { role }); load() }
     catch (e) { setMsg(e.message) }
   }
   const setMember = async (id, body) => {
-    try { await api('/api/family/member/' + id, { method: 'PATCH', body }); load() }
+    try {
+      await api('/api/family/member/' + id, { method: 'PATCH', body })
+      if (body.trading_mode) track('team_trading_mode_changed', { mode: body.trading_mode })
+      if (body.role) track('team_role_changed', { role: body.role })
+      load()
+    }
     catch (e) { setMsg(e.message) }
   }
   const changeRole = (id, r) => setMember(id, { role: r })
   const remove = async (id) => {
-    try { await api('/api/family/member/' + id, { method: 'DELETE' }); load() }
+    try { await api('/api/family/member/' + id, { method: 'DELETE' }); track('team_member_removed'); load() }
     catch (e) { setMsg(e.message) }
   }
 

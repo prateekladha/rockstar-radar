@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="theme-color" content="#0a0e16" />
+
+  <title>How the ORB Radar Works: Opening Range, Breakout, Retest, RVOL and Score</title>
+  <meta name="description" content="The rules Rockstar Radar applies to an opening-range breakout: the 09:15–09:20 range, the breakout candle, the retest, relative volume (RVOL), the 0–100 score, how entry, stop and target are set, and the five-minute freshness window on tickets." />
+  <meta name="author" content="Rockstar Radar" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://intraday.live/blog/how-the-orb-radar-works" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Rockstar Radar" />
+  <meta property="og:locale" content="en_IN" />
+  <meta property="og:url" content="https://intraday.live/blog/how-the-orb-radar-works" />
+  <meta property="og:title" content="How the ORB Radar Works: Opening Range, Breakout, Retest, RVOL and Score" />
+  <meta property="og:description" content="The rules Rockstar Radar applies to an opening-range breakout: the 09:15–09:20 range, the breakout candle, the retest, relative volume (RVOL), the 0–100 score, how entry, stop and target are set, and the five-minute freshness window on tickets." />
+  <meta property="og:image" content="https://intraday.live/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="article:published_time" content="2026-12-17" />
+  <meta property="article:modified_time" content="2026-12-17" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="How the ORB Radar Works: Opening Range, Breakout, Retest, RVOL and Score" />
+  <meta name="twitter:description" content="The rules Rockstar Radar applies to an opening-range breakout: the 09:15–09:20 range, the breakout candle, the retest, relative volume (RVOL), the 0–100 score, how entry, stop and target are set, and the five-minute freshness window on tickets." />
+  <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BlogPosting",
+    "headline": "How the ORB Radar Works: Opening Range, Breakout, Retest, RVOL and Score",
+    "description": "The rules Rockstar Radar applies to an opening-range breakout: the 09:15–09:20 range, the breakout candle, the retest, relative volume (RVOL), the 0–100 score, how entry, stop and target are set, and the five-minute freshness window on tickets.",
+    "url": "https://intraday.live/blog/how-the-orb-radar-works",
+    "mainEntityOfPage": {
+      "@type": "WebPage",
+      "@id": "https://intraday.live/blog/how-the-orb-radar-works"
+    },
+    "image": "https://intraday.live/og-cover.png",
+    "datePublished": "2026-12-17",
+    "dateModified": "2026-12-17",
+    "inLanguage": "en-IN",
+    "author": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/",
+      "logo": {
+        "@type": "ImageObject",
+        "url": "https://intraday.live/favicon.svg"
+      }
+    },
+    "wordCount": 1270
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Home",
+        "item": "https://intraday.live/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "Blog",
+        "item": "https://intraday.live/blog"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "name": "How the ORB radar works",
+        "item": "https://intraday.live/blog/how-the-orb-radar-works"
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0a0e16; --panel: #121826; --border: #1f2838; --text: #e7ecf3;
+      --muted: #9aa7bd; --accent: #4f9dff; --accent-2: #6ee7b7; --code: #0e1422;
+      --maxw: 760px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .nav {
+      display: flex; align-items: center; gap: 10px; max-width: var(--maxw);
+      margin: 0 auto; padding: 18px 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+    .brand .mark { font-size: 20px; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); font-weight: 500; }
+    .spring { flex: 1; }
+    .btn {
+      display: inline-block; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      color: var(--text); font-weight: 600; font-size: 14px; cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #04101f; }
+    main { max-width: var(--maxw); margin: 0 auto; padding: 8px 20px 64px; }
+    .crumbs { font-size: 13px; color: var(--muted); margin: 8px 0 18px; }
+    .crumbs a { color: var(--muted); }
+    h1 { font-size: 32px; line-height: 1.25; margin: 6px 0 10px; letter-spacing: -0.02em; }
+    h2 { font-size: 22px; margin: 38px 0 12px; letter-spacing: -0.01em; }
+    h3 { font-size: 17px; margin: 22px 0 6px; }
+    .lede { font-size: 18px; color: var(--muted); margin: 0 0 8px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 26px; }
+    .callout {
+      background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 14px 16px; margin: 18px 0; color: var(--text);
+    }
+    .callout.warn { border-left-color: #f0b429; }
+    .callout.safe { border-left-color: var(--accent-2); }
+    ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 10px 0; }
+    ol.steps > li {
+      counter-increment: s; position: relative; padding: 18px 18px 18px 60px; margin: 14px 0;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    ol.steps > li::before {
+      content: counter(s); position: absolute; left: 16px; top: 18px; width: 30px; height: 30px;
+      display: grid; place-items: center; background: var(--accent); color: #04101f;
+      border-radius: 50%; font-weight: 700;
+    }
+    ol.steps h3 { margin-top: 0; }
+    code, kbd {
+      background: var(--code); border: 1px solid var(--border); border-radius: 6px;
+      padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+      color: var(--accent-2); overflow-wrap: anywhere;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
+    th, td { text-align: left; padding: 10px 12px; border: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--panel); }
+    details {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 16px; margin: 10px 0;
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 10px 0 2px; color: var(--muted); }
+    article ul, article ol { padding-left: 22px; }
+    article li { margin: 6px 0; }
+    ol.steps { padding-left: 0; }
+    ol.steps > li ul { margin: 8px 0; }
+    .src a { overflow-wrap: anywhere; }
+    .tscroll { overflow-x: auto; }
+    .more { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 14px 0; }
+    .more a { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; color: var(--text); font-size: 14.5px; font-weight: 600; }
+    .more a:hover { border-color: var(--accent); text-decoration: none; }
+    .cta {
+      text-align: center; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px 20px; margin: 40px 0 10px;
+    }
+    footer { max-width: var(--maxw); margin: 0 auto; padding: 24px 20px 48px; color: var(--muted); font-size: 13px; }
+    footer a { color: var(--muted); }
+    .disc { margin-top: 10px; }
+    @media (max-width: 520px) { h1 { font-size: 26px; } main { padding-bottom: 48px; } }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
+    <span class="spring"></span>
+    <a class="btn primary" href="/login">Sign in</a>
+  </nav>
+
+  <main>
+    <div class="crumbs"><a href="/">Home</a> › <a href="/blog">Blog</a> › How the ORB radar works</div>
+
+    <article>
+      <h1>How the ORB Radar Works: Opening Range, Breakout, Retest, RVOL and Score</h1>
+      <p class="lede">What the software checks, in order, before a stock shows up as a ticket.</p>
+      <p class="meta">Strategy rules · ~8 min · Updated 17 December 2026</p>
+
+      <p>ORB stands for opening-range breakout. The idea is old and simple: mark the high and low of the first
+      few minutes of trading, then watch what price does when it leaves that range.</p>
+
+      <p>This page describes the rules <a href="/">Rockstar Radar</a> applies. It describes mechanics, not
+      results. A signal means the rules lined up; it does not mean the trade will work.</p>
+
+      <div class="callout warn">
+        <strong>Risk note.</strong> Intraday trading can lose money quickly. Rockstar Radar is software that applies
+        fixed rules to market data. It is not investment advice, it is not a SEBI-registered investment adviser or
+        research analyst, and nothing on this page promises a profit or a result. You decide what to trade and you
+        are responsible for every order in your broker account.
+      </div>
+
+      <h2>1. The opening range</h2>
+      <p>For each stock on the day's shortlist, the radar records the high and low of the first five minutes,
+      09:15 to 09:20 IST. These two prices are the opening-range high and low. They stay fixed for the day.</p>
+
+      <p>Stocks whose range is very narrow or very wide, as a percentage of the opening price, are filtered out
+      for the day. A range that is too narrow gives no room for a stop; one that is too wide gives no sensible
+      target.</p>
+
+      <h2>2. Relative volume (RVOL)</h2>
+      <p>RVOL compares volume now with what is normal for that stock at that time of day. For ORB the radar uses
+      a per-bar measure: the volume of the current candle against the same time slot over recent sessions (ten
+      by default). An RVOL of 2.0 means twice the usual volume for that slot.</p>
+
+      <p>RVOL is a gate at each stage. A stock needs a minimum RVOL to be watched at all, more to be marked
+      ready, and more again for a breakout to count. On My settings you can also set a minimum RVOL that every
+      stock must pass before either strategy looks at it.</p>
+
+      <h2>3. Approaching the level: Watch and Ready</h2>
+      <p>From 09:20 the radar watches how close price is to either edge of the range.</p>
+      <ul>
+        <li><strong>Watch</strong>: price is approaching an edge, on the matching side of VWAP (above for a
+        long, below for a short), with enough volume.</li>
+        <li><strong>Ready</strong>: price is closer still and volume has picked up.</li>
+        <li><strong>Breakout pending</strong>: price has crossed the edge inside the current candle. The radar
+        waits for the candle to close before it believes it.</li>
+      </ul>
+      <p>None of these is a trade signal. They tell you where to look.</p>
+
+      <h2>4. The breakout: Confirmed</h2>
+      <p>A breakout is <strong>Confirmed</strong> only when a completed candle (five minutes by default) passes
+      every one of these checks:</p>
+      <ul>
+        <li>The previous candle closed inside the range and this one closed outside it.</li>
+        <li>It did not close too far beyond the edge. An over-extended breakout is rejected.</li>
+        <li>RVOL is at or above the confirm threshold.</li>
+        <li>The candle traded enough value in rupees.</li>
+        <li>The close is on the matching side of VWAP.</li>
+      </ul>
+      <p>If any check fails, the row shows why. Hover over the signal in the Opportunities table to see the
+      reason.</p>
+
+      <h2>5. The retest: Retest ready</h2>
+      <p>After a confirmed breakout the radar waits for price to come back to the broken level and hold. For a
+      long, that means a candle whose low returns to about the range high and which still closes at or above
+      it. A short is the mirror image.</p>
+
+      <p>Three things can end the setup instead:</p>
+      <ul>
+        <li><strong>Failed</strong>: a candle closes back through the level by more than a small tolerance.</li>
+        <li><strong>Expired</strong>: no clean retest arrives within the retest window (20 minutes by
+        default), or price runs away without coming back.</li>
+        <li><strong>Risk fail</strong>: the retest happened, but the reward-to-risk after estimated costs is
+        below the minimum.</li>
+      </ul>
+      <p>When the retest holds and the reward-to-risk passes, the state becomes <strong>Retest ready</strong>.
+      By default, this is the state the auto-trader acts on.</p>
+
+      <h2>6. Entry, stop and target</h2>
+      <p>Every ticket carries three prices.</p>
+      <ul>
+        <li><strong>Entry</strong>: at the retest, around the broken level.</li>
+        <li><strong>Stop-loss</strong>: placed beyond the structure of the retest, with a minimum distance so
+        that it is not sitting inside ordinary noise.</li>
+        <li><strong>Target</strong>: the nearest meaningful level ahead, such as a prior-session high or low.</li>
+      </ul>
+      <p>Where several levels cluster (pivots, prior-session levels, volume-profile levels and similar), a level
+      engine can re-price the plan from that cluster. If it finds none, the simple plan above stands.</p>
+
+      <p>The reward-to-risk shown is net of an estimated round-trip cost. It is an estimate, and the ticket text
+      says so.</p>
+
+      <p><strong>The target is a yardstick, not an order.</strong> For ORB, the target is used only to decide
+      whether the setup has enough reward-to-risk to be shown. A trade the app opens from an ORB signal has no
+      target order. It ends in one of three ways: at its stop, on an opposite-side signal for the same stock,
+      or at your square-off time. If you want to take profit at the target, that is an order you place
+      yourself.</p>
+
+      <h2>7. The score</h2>
+      <p>The score runs from 0 to 100 and is used to sort the table. It is a sum of five parts:</p>
+      <table>
+        <thead><tr><th>Part</th><th>Up to</th><th>What it measures</th></tr></thead>
+        <tbody>
+          <tr><td>Proximity</td><td>30</td><td>How close price is to the range edge.</td></tr>
+          <tr><td>Volume</td><td>30</td><td>RVOL against the confirm threshold.</td></tr>
+          <tr><td>Liquidity</td><td>20</td><td>The stock's typical daily turnover.</td></tr>
+          <tr><td>VWAP side</td><td>12</td><td>Whether price is on the matching side of VWAP.</td></tr>
+          <tr><td>Range width</td><td>8</td><td>Whether the opening range is a workable width.</td></tr>
+        </tbody>
+      </table>
+      <p>A confirmed breakout is lifted to at least 65 and a retest-ready setup to at least 80, so finished
+      setups sort above stocks that are only approaching.</p>
+
+      <p>The score ranks how fully the rules are met. It is not a probability of profit, and the project makes
+      no claim that higher scores earn more.</p>
+
+      <h2>8. Tickets and the freshness window</h2>
+      <p>A ticket appears at the top of the Radar for a setup that is Retest ready or Confirmed and still
+      fresh. It shows entry, stop, target, reward-to-risk, quantity and rupee risk, with three buttons: Trade,
+      Replay and Chart.</p>
+
+      <p>Fresh means five minutes. After that:</p>
+      <ul>
+        <li>A retest older than five minutes is greyed out in the table and marked closed. The price it was
+        built on has gone.</li>
+        <li>A breakout older than five minutes shows as waiting for its retest.</li>
+      </ul>
+      <p>The window exists because an entry price from several minutes ago is no longer the trade that was
+      measured.</p>
+
+      <h2>9. Provisional signals</h2>
+      <p>The radar builds candles from the live feed so that signals appear quickly. A few seconds later it
+      checks each one against the broker's official candle. Until then a signal is provisional, and it can be
+      withdrawn if the official candle disagrees.</p>
+
+      <p>In Auto mode the app waits for that check before it places an ORB order. In Semi mode the ticket is
+      prepared early, and Confirm applies the same check.</p>
+
+      <h2>10. Quantity</h2>
+      <p>Quantity comes from your risk setting, not from the score. The app takes your risk per trade in rupees
+      and divides it by the distance between entry and stop. A wider stop gives a smaller position. See
+      <a href="/blog/risk-management-on-rockstar-radar">Risk settings explained</a>.</p>
+
+      <h2>What the rules cannot do</h2>
+      <p>Breakouts fail often. A retest can hold for one candle and then reverse. Stops can fill worse than
+      their price in a fast market. The rules are there to give each trade a planned risk; they do not remove
+      the risk, and the loss on a trade can be larger than planned.</p>
+
+      <p>Next: <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>, or go back to
+      <a href="/blog/getting-started">Getting started</a>.</p>
+
+      <h2>More guides</h2>
+      <div class="more">
+        <a href="/blog/getting-started">Getting started</a>
+        <a href="/blog/smc-radar-explained">SMC radar explained</a>
+        <a href="/blog/risk-management-on-rockstar-radar">Risk settings</a>
+        <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>
+        <a href="/blog/managing-trades-placed-in-fyers">Trades placed in FYERS</a>
+        <a href="/blog/rockstar-radar-vs-alternatives">Comparison</a>
+        <a href="/blog/how-to-connect-fyers">Connect your FYERS account</a>
+      </div>
+
+      <div class="cta">
+        <h2 style="margin-top:0">Try it on paper first</h2>
+        <p class="lede" style="margin-bottom:16px">Sign in free and start in paper mode. No money moves until you choose live trading.</p>
+        <a class="btn primary" href="/login">Sign in</a>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
+    company named on this page; their names are trademarks of their owners.</div>
+  </footer>
+</body>
+</html>

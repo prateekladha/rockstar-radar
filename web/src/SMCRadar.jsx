@@ -5,6 +5,7 @@ import { useStream } from './stream.js'
 import Chart from './Chart.jsx'
 import Replay from './Replay.jsx'
 import { PlaceOrder } from './Trades.jsx'
+import { track } from './analytics.js'
 
 // An SMC row is tradeable only when it carries a full ticket (OB-tap / sweep / confluence trigger);
 // the zone-only "watch" rows get Chart + Replay but no Trade button.
@@ -155,8 +156,9 @@ export default function SMCRadar() {
               {filtered.length ? (
                 filtered.map((opp, i) => (
                   <OpportunityRow key={i} opp={opp}
-                    onChart={() => setChartFor(opp)} onReplay={() => setReplayFor(opp)}
-                    onTrade={() => setOrderFor(opp)} />
+                    onChart={() => { track('chart_opened', { source: 'smc_radar' }); setChartFor(opp) }}
+                    onReplay={() => { track('replay_opened', { source: 'smc_radar' }); setReplayFor(opp) }}
+                    onTrade={() => { track('radar_ticket_opened', { strategy: 'smc', zone: opp.zone, side: opp.trade?.side }); setOrderFor(opp) }} />
                 ))
               ) : (
                 <tr>

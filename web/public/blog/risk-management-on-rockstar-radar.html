@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="theme-color" content="#0a0e16" />
+
+  <title>Risk Management on Rockstar Radar: Risk per Trade, Position Size, Loss Limit and Square-Off</title>
+  <meta name="description" content="Every risk setting in Rockstar Radar explained: risk per trade, how position size is calculated, max open positions, the daily loss limit, the share of broker balance, session times and square-off, where capital comes from, and how paper differs from live." />
+  <meta name="author" content="Rockstar Radar" />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://intraday.live/blog/risk-management-on-rockstar-radar" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Rockstar Radar" />
+  <meta property="og:locale" content="en_IN" />
+  <meta property="og:url" content="https://intraday.live/blog/risk-management-on-rockstar-radar" />
+  <meta property="og:title" content="Risk Management on Rockstar Radar: Risk per Trade, Position Size, Loss Limit and Square-Off" />
+  <meta property="og:description" content="Every risk setting in Rockstar Radar explained: risk per trade, how position size is calculated, max open positions, the daily loss limit, the share of broker balance, session times and square-off, where capital comes from, and how paper differs from live." />
+  <meta property="og:image" content="https://intraday.live/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="article:published_time" content="2026-12-17" />
+  <meta property="article:modified_time" content="2026-12-17" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Risk Management on Rockstar Radar: Risk per Trade, Position Size, Loss Limit and Square-Off" />
+  <meta name="twitter:description" content="Every risk setting in Rockstar Radar explained: risk per trade, how position size is calculated, max open positions, the daily loss limit, the share of broker balance, session times and square-off, where capital comes from, and how paper differs from live." />
+  <meta name="twitter:image" content="https://intraday.live/og-cover.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BlogPosting",
+    "headline": "Risk Management on Rockstar Radar: Risk per Trade, Position Size, Loss Limit and Square-Off",
+    "description": "Every risk setting in Rockstar Radar explained: risk per trade, how position size is calculated, max open positions, the daily loss limit, the share of broker balance, session times and square-off, where capital comes from, and how paper differs from live.",
+    "url": "https://intraday.live/blog/risk-management-on-rockstar-radar",
+    "mainEntityOfPage": {
+      "@type": "WebPage",
+      "@id": "https://intraday.live/blog/risk-management-on-rockstar-radar"
+    },
+    "image": "https://intraday.live/og-cover.png",
+    "datePublished": "2026-12-17",
+    "dateModified": "2026-12-17",
+    "inLanguage": "en-IN",
+    "author": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "Rockstar Radar",
+      "url": "https://intraday.live/",
+      "logo": {
+        "@type": "ImageObject",
+        "url": "https://intraday.live/favicon.svg"
+      }
+    },
+    "wordCount": 1204
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Home",
+        "item": "https://intraday.live/"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "Blog",
+        "item": "https://intraday.live/blog"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "name": "Risk settings",
+        "item": "https://intraday.live/blog/risk-management-on-rockstar-radar"
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0a0e16; --panel: #121826; --border: #1f2838; --text: #e7ecf3;
+      --muted: #9aa7bd; --accent: #4f9dff; --accent-2: #6ee7b7; --code: #0e1422;
+      --maxw: 760px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .nav {
+      display: flex; align-items: center; gap: 10px; max-width: var(--maxw);
+      margin: 0 auto; padding: 18px 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+    .brand .mark { font-size: 20px; }
+    .brand small { display: block; font-size: 11px; color: var(--muted); font-weight: 500; }
+    .spring { flex: 1; }
+    .btn {
+      display: inline-block; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+      color: var(--text); font-weight: 600; font-size: 14px; cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #04101f; }
+    main { max-width: var(--maxw); margin: 0 auto; padding: 8px 20px 64px; }
+    .crumbs { font-size: 13px; color: var(--muted); margin: 8px 0 18px; }
+    .crumbs a { color: var(--muted); }
+    h1 { font-size: 32px; line-height: 1.25; margin: 6px 0 10px; letter-spacing: -0.02em; }
+    h2 { font-size: 22px; margin: 38px 0 12px; letter-spacing: -0.01em; }
+    h3 { font-size: 17px; margin: 22px 0 6px; }
+    .lede { font-size: 18px; color: var(--muted); margin: 0 0 8px; }
+    .meta { font-size: 13px; color: var(--muted); margin-bottom: 26px; }
+    .callout {
+      background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 14px 16px; margin: 18px 0; color: var(--text);
+    }
+    .callout.warn { border-left-color: #f0b429; }
+    .callout.safe { border-left-color: var(--accent-2); }
+    ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 10px 0; }
+    ol.steps > li {
+      counter-increment: s; position: relative; padding: 18px 18px 18px 60px; margin: 14px 0;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    ol.steps > li::before {
+      content: counter(s); position: absolute; left: 16px; top: 18px; width: 30px; height: 30px;
+      display: grid; place-items: center; background: var(--accent); color: #04101f;
+      border-radius: 50%; font-weight: 700;
+    }
+    ol.steps h3 { margin-top: 0; }
+    code, kbd {
+      background: var(--code); border: 1px solid var(--border); border-radius: 6px;
+      padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+      color: var(--accent-2); overflow-wrap: anywhere;
+    }
+    table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14.5px; }
+    th, td { text-align: left; padding: 10px 12px; border: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--panel); }
+    details {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 16px; margin: 10px 0;
+    }
+    details summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 10px 0 2px; color: var(--muted); }
+    article ul, article ol { padding-left: 22px; }
+    article li { margin: 6px 0; }
+    ol.steps { padding-left: 0; }
+    ol.steps > li ul { margin: 8px 0; }
+    .src a { overflow-wrap: anywhere; }
+    .tscroll { overflow-x: auto; }
+    .more { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 14px 0; }
+    .more a { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; color: var(--text); font-size: 14.5px; font-weight: 600; }
+    .more a:hover { border-color: var(--accent); text-decoration: none; }
+    .cta {
+      text-align: center; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px 20px; margin: 40px 0 10px;
+    }
+    footer { max-width: var(--maxw); margin: 0 auto; padding: 24px 20px 48px; color: var(--muted); font-size: 13px; }
+    footer a { color: var(--muted); }
+    .disc { margin-top: 10px; }
+    @media (max-width: 520px) { h1 { font-size: 26px; } main { padding-bottom: 48px; } }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
+    <span class="spring"></span>
+    <a class="btn primary" href="/login">Sign in</a>
+  </nav>
+
+  <main>
+    <div class="crumbs"><a href="/">Home</a> › <a href="/blog">Blog</a> › Risk settings</div>
+
+    <article>
+      <h1>Risk Management on Rockstar Radar: Risk per Trade, Position Size, Loss Limit and Square-Off</h1>
+      <p class="lede">What each setting on My settings does, and what it cannot do.</p>
+      <p class="meta">Risk · ~7 min · Updated 17 December 2026</p>
+
+      <p>All of these settings are on <strong>My settings</strong>, in the profile menu of
+      <a href="/">Rockstar Radar</a>. They are yours alone: each member of a team sets their own. The strategy
+      rules themselves are fixed and the same for everyone.</p>
+
+      <p>The settings limit how much one trade or one day can cost. They do not make a trade more likely to
+      work.</p>
+
+      <div class="callout warn">
+        <strong>Risk note.</strong> Intraday trading can lose money quickly. Rockstar Radar is software that applies
+        fixed rules to market data. It is not investment advice, it is not a SEBI-registered investment adviser or
+        research analyst, and nothing on this page promises a profit or a result. You decide what to trade and you
+        are responsible for every order in your broker account.
+      </div>
+
+      <h2>Risk per trade (%)</h2>
+      <p>This is the share of your capital you accept losing if one trade hits its stop. The default is 1.5%,
+      and the allowed range is 0.1% to 10%.</p>
+
+      <p>It is the single most important number on the page, because position size is calculated from it.</p>
+
+      <h2>How position size is calculated</h2>
+      <p>The app does not pick a quantity by feel. It starts from one formula:</p>
+      <p><code>quantity = (capital × risk %) ÷ (entry − stop), rounded down</code></p>
+
+      <p>An example with round numbers, for illustration only: with ₹1,00,000 of capital and 1% risk, the
+      budget for one trade is ₹1,000. If the entry is ₹500 and the stop is ₹490, each share risks ₹10, so the
+      quantity is 100 shares, a position worth ₹50,000.</p>
+
+      <p>That quantity is then held to a few caps, so the formula gives the most the app will buy, not
+      always the amount:</p>
+      <ul>
+        <li><strong>Position value.</strong> One position is not allowed to be worth more than your capital.
+        In the example, a very tight stop of ₹498 would work out at 500 shares, worth ₹2,50,000; the app cuts
+        that to 200 shares.</li>
+        <li><strong>Margin.</strong> The position has to be fundable from the margin you have left.</li>
+        <li><strong>Liquidity.</strong> A position that is too large against the stock's daily turnover is
+        skipped.</li>
+      </ul>
+
+      <p>Two more things follow from the formula:</p>
+      <ul>
+        <li>A wider stop gives a smaller position. A tighter stop gives a bigger one, up to those caps.</li>
+        <li>If the stop distance is zero or a price is missing, the quantity is zero. The app does not guess.</li>
+      </ul>
+      <p>The rupee risk on a ticket is the planned loss at the stop price. The real loss can be larger if the
+      stop fills at a worse price, which happens in fast moves and gaps.</p>
+
+      <h2>SMC risk per trade (%)</h2>
+      <p>The SMC strategy has its own figure, 0.5% by default. It is never applied above the main risk per
+      trade: if you set it higher, the main figure is used. It is kept smaller because SMC has not shown a profit after costs in the project's backtests.
+      See <a href="/blog/smc-radar-explained">The SMC radar explained</a>.</p>
+
+      <h2>Max open positions</h2>
+      <p>No new trade is opened beyond this many at once. The default is 5.</p>
+
+      <p>This matters because intraday stocks often move together. Five positions at 1.5% each is a planned
+      7.5% of capital at risk if every stop is hit on the same move. The daily loss limit, below, is the
+      backstop for that.</p>
+
+      <h2>Daily loss limit (%)</h2>
+      <p>When the day's loss reaches this share of your capital, the app closes every open intraday position it
+      manages and opens nothing new until the next day. The default is 3%. The lowest value allowed is 0.5%: it
+      cannot be switched off.</p>
+
+      <p>In live mode the limit looks at your whole FYERS intraday account, including trades you placed in the
+      FYERS app. It compares two figures, the app's own and your FYERS account's, and acts on the worse one.
+      There is one exception: when the app's own figure is out of date because you traded the same stocks by
+      hand, it is worked out again from your actual fills. New trades are blocked unless both figures are
+      above the limit.</p>
+
+      <p>Treat it as a brake, not as a guarantee. Closing orders take time to fill and prices can move while
+      they do, so the final loss for the day can be more than the limit.</p>
+
+      <h2>Share of broker balance to use (%)</h2>
+      <p>This applies to live trading only. The margin blocked by the app's positions never exceeds this share
+      of your broker balance. At 100 (the default) there is no extra cap. Lower it if you want part of the
+      account left alone.</p>
+
+      <h2>Session times</h2>
+      <table>
+        <thead><tr><th>Setting</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td>No new trades after</td><td>14:30</td><td>New entries stop. Open trades keep running until
+          they exit or are squared off.</td></tr>
+          <tr><td>Close everything at</td><td>15:00</td><td>Square-off. Every open intraday position the app
+          manages is closed.</td></tr>
+        </tbody>
+      </table>
+      <p>The first time cannot be later than the second. Times are IST, in 24-hour form.</p>
+
+      <p>Square-off is done with ordinary orders, and an order can be rejected or fill late. Check your
+      positions in FYERS before the market closes.</p>
+
+      <h2>The Stop trading switch</h2>
+      <p>The button at the top of the trading settings stops the app opening new trades: no auto entries, no
+      Confirm, and live orders from the Trades page are refused. Open positions keep their stops and are squared
+      off as usual.</p>
+      <p>It does not pause everything. The daily loss limit still works while trading is stopped, and so does
+      two-way sync: a position you open in the FYERS app is still adopted and managed.</p>
+
+      <h2>Where capital comes from</h2>
+      <p>The formula above needs a capital figure, and it comes from a different place in each mode.</p>
+      <ul>
+        <li><strong>Paper</strong>: the <em>Paper account capital</em> you type on My settings.</li>
+        <li><strong>Live</strong>: your FYERS account itself, read each morning. You do not type it.</li>
+      </ul>
+      <p>If you use the swing module, it is the same single account. The <em>Swing share of the account</em>
+      sets the part that swing aims to hold, and intraday trades with the cash that is left.</p>
+
+      <h2>Paper and live are not the same</h2>
+      <p>Paper mode models brokerage, statutory charges, slippage and intraday margin, so that paper results are
+      not flattered by ignoring costs. It is still a model.</p>
+      <table>
+        <thead><tr><th></th><th>Paper</th><th>Live</th></tr></thead>
+        <tbody>
+          <tr><td>Fills</td><td>Simulated at the signal price with modelled slippage.</td><td>Whatever the
+          market gives. Can be worse, partial, or rejected.</td></tr>
+          <tr><td>Charges</td><td>Estimated from a cost model.</td><td>Per-trade charges are estimates; FYERS's
+          actual charges for the day appear after the close.</td></tr>
+          <tr><td>Capital</td><td>The figure you typed.</td><td>Your FYERS account.</td></tr>
+          <tr><td>P&amp;L shown</td><td>Calculated by the app.</td><td>Your FYERS account's own intraday figures, with the
+          app's trades as a separate line.</td></tr>
+          <tr><td>Money at risk</td><td>None.</td><td>Real.</td></tr>
+        </tbody>
+      </table>
+      <p>Paper results tend to look better than live ones. Do not size a live account on the strength of a
+      paper record.</p>
+
+      <h2>A conservative way to start</h2>
+      <p>These are not recommendations for your situation. They are the cautious end of each setting:</p>
+      <ul>
+        <li>Lower the risk per trade towards 0.5%–1% while you learn.</li>
+        <li>Keep max open positions low, so one bad move cannot hit many stops at once.</li>
+        <li>Leave SMC on Manual.</li>
+        <li>Use Manual or Semi before Auto. See
+        <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>.</li>
+        <li>Only trade money you can afford to lose.</li>
+      </ul>
+
+      <p>Back to <a href="/blog/getting-started">Getting started</a>.</p>
+
+      <h2>More guides</h2>
+      <div class="more">
+        <a href="/blog/getting-started">Getting started</a>
+        <a href="/blog/how-the-orb-radar-works">How the ORB radar works</a>
+        <a href="/blog/smc-radar-explained">SMC radar explained</a>
+        <a href="/blog/semi-auto-vs-auto-trading">Manual, Semi and Auto</a>
+        <a href="/blog/managing-trades-placed-in-fyers">Trades placed in FYERS</a>
+        <a href="/blog/rockstar-radar-vs-alternatives">Comparison</a>
+        <a href="/blog/how-to-connect-fyers">Connect your FYERS account</a>
+      </div>
+
+      <div class="cta">
+        <h2 style="margin-top:0">Try it on paper first</h2>
+        <p class="lede" style="margin-bottom:16px">Sign in free and start in paper mode. No money moves until you choose live trading.</p>
+        <a class="btn primary" href="/login">Sign in</a>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
+    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
+    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
+    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
+    company named on this page; their names are trademarks of their owners.</div>
+  </footer>
+</body>
+</html>

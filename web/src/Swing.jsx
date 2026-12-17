@@ -3,6 +3,7 @@ import { createChart } from 'lightweight-charts'
 import { Link } from 'react-router-dom'
 import { api, bare, money } from './api.js'
 import Chart from './Chart.jsx'
+import { track } from './analytics.js'
 
 // Swing momentum: a monthly list of the strongest liquid stocks and a PAPER model portfolio that follows it.
 // The rule itself lives on the server (server/swing.py). A user's OWN swing orders (server/swing_orders.py)
@@ -52,6 +53,7 @@ function MySwing() {
     setBusy(o.id); setMsg('')
     try {
       await api(`/api/swing/orders/${o.id}/${what}`, { method: 'POST', body: {} })
+      track('swing_order_decided', { action: what === 'confirm' ? 'confirm' : 'skip', mode: o.mode === 'live' ? 'live' : 'paper' })
       setMsg(what === 'confirm'
         ? `${o.side === 'BUY' ? 'Buy' : 'Sell'} ${bare(o.symbol)} confirmed.` + (o.mode === 'live' ? ' It is placed at the broker in the next execution run (from 09:20 on trading days).' : '')
         : `${bare(o.symbol)} skipped.`)
@@ -189,7 +191,7 @@ export default function Swing({ user }) {
   }, [d])
   const refresh = async () => {
     setMsg('')
-    try { await api('/api/swing/refresh', { method: 'POST', body: {} }); setMsg('Refresh started. It takes about 25 minutes; this page updates when it finishes.'); setTimeout(load, 3000) }
+    try { await api('/api/swing/refresh', { method: 'POST', body: {} }); setMsg('Refresh started. It takes about 25 minutes; this page updates when it finishes.'); track('swing_refresh_started'); setTimeout(load, 3000) }
     catch (e) { setMsg('Error: ' + e.message) }
   }
   if (!d) return <div className="panel"><div className="panel-b">{msg || 'Loading…'}</div></div>
@@ -253,7 +255,7 @@ export default function Swing({ user }) {
                   <td style={tone(x.ret)}>{pct(x.ret, 0)}</td><td>{Number(x.price).toLocaleString('en-IN')}</td>
                   <td>{pct(x.above_ma, 0)}</td><td className="dim">₹{x.turnover_cr} cr</td>
                   <td>{x.held ? <span className="chip LONG">held</span> : <span className="dim">—</span>}</td>
-                  <td><button className="btn" onClick={() => setChartSym(x.symbol)}>Chart</button></td></tr>))}
+                  <td><button className="btn" onClick={() => { track('chart_opened', { source: 'swing' }); setChartSym(x.symbol) }}>Chart</button></td></tr>))}
             </tbody></table>
         </div>
         {(L.next || []).length > 0 && <div className="panel-b"><p className="note">Next in line: {L.next.map(x => `${bare(x.symbol)} (${pct(x.ret, 0)})`).join(', ')}</p></div>}
