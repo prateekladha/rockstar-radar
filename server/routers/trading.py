@@ -969,6 +969,10 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             from datetime import timedelta as _td
             from .. import fyers_pnl
             broker = fyers_pnl.broker_state(db, user)
+            if broker == 'ok' and not broker_pnl:
+                # No FYERS figure to show (after the close the engine no longer reads positions): read it once in
+                # the background, so the page's next refresh shows FYERS's figure instead of "app trades only".
+                fyers_pnl.warm_snapshot_async(db, user)
             fyers_today = fyers_pnl.today_row(db, user, now)
             # After the close this also asks FYERS's reports for today (throttled, in the background), so the
             # actual charges show here without the Insights page being opened.

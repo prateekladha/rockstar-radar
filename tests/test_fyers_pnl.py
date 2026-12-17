@@ -688,6 +688,35 @@ class FyersPnlTest(unittest.TestCase):
                     started[0]['target']()
             self.assertTrue(all(t == 'REAL_FYERS_ACCESS_TOKEN' for _, t in got), got)
 
+    def test_the_page_reads_fyers_positions_itself_when_there_is_no_snapshot(self):
+        # After the close nobody reads positions, so the Trades page showed "app trades only" (-6,371.65 on
+        # 2026-12-17) although FYERS's own figure for the day (+996.30) was still available.
+        started, calls = [], []
+        fp._SNAP_AT.clear(); fp.PAGE_READS = True
+        with patch.object(fp.threading, 'Thread', side_effect=lambda **kw: started.append(kw) or Mock()), \
+                patch('server.order_engine._live_creds', return_value=('APPID', 'REAL_FYERS_ACCESS_TOKEN')), \
+                patch('server.broker_orders.broker_pnl_snapshot', side_effect=lambda a, t, **k: calls.append((a, t)) or {}):
+            self.assertTrue(fp.warm_snapshot_async(self.db, self.user))
+            self.assertFalse(fp.warm_snapshot_async(self.db, self.user))      # throttled: one read per 10 minutes
+            started[0]['target']()
+        self.assertEqual(calls, [('APPID', 'REAL_FYERS_ACCESS_TOKEN')])
+        self.assertEqual(len(started), 1)
+        fp._SNAP_AT.clear()
+        with patch('server.order_engine._live_creds', return_value=(None, None)):
+            self.assertFalse(fp.warm_snapshot_async(self.db, self.user))      # not logged in: no read
+        self.user.trading_mode = 'paper'; self.db.commit(); fp._SNAP_AT.clear()
+        with patch('server.order_engine._live_creds', return_value=('APPID', 'T')):
+            self.assertFalse(fp.warm_snapshot_async(self.db, self.user))      # paper users never read FYERS
+
+    def test_a_failed_page_read_never_raises(self):
+        started = []
+        fp._SNAP_AT.clear(); fp.PAGE_READS = True
+        with patch.object(fp.threading, 'Thread', side_effect=lambda **kw: started.append(kw) or Mock()), \
+                patch('server.order_engine._live_creds', return_value=('APPID', 'T')), \
+                patch('server.broker_orders.broker_pnl_snapshot', side_effect=RuntimeError('down')):
+            self.assertTrue(fp.warm_snapshot_async(self.db, self.user))
+            started[0]['target']()                                            # must swallow the error
+
     def test_a_provisional_row_is_not_asked_for_again_inside_the_recheck_window(self):
         self.fy.charges['2026-12-16'] = 750.0
         self.run_refresh(frm=D16, to=D16)

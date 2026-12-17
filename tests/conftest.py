@@ -43,3 +43,15 @@ def _symbol_master(tmp_path):
     with patch.object(bo, '_tick_master_paths', return_value=[path]):
         yield
     bo._TICK_MAP.clear(); bo._TICK_MTIME = None
+
+
+@pytest.fixture(autouse=True)
+def _no_page_broker_reads():
+    """The Trades page starts a background FYERS positions read when it has no figure to show
+    (fyers_pnl.warm_snapshot_async). No test may start a real broker read: it is switched off here, and the tests of
+    that function switch it on with the read itself mocked."""
+    from server import fyers_pnl
+    fyers_pnl.PAGE_READS = False
+    fyers_pnl._SNAP_AT.clear()
+    yield
+    fyers_pnl.PAGE_READS = True

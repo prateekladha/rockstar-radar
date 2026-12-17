@@ -693,6 +693,48 @@ def refresh_async(db: Session, user: User, frm: date, to: date, slot: str = 'bul
     return True
 
 
+_SNAP_AT: dict = {}              # user id -> monotonic time of the last on-demand positions read started here
+SNAP_EVERY = 600                 # seconds between such reads per user (the page shows a figure for 15 minutes)
+PAGE_READS = True                # the test suite switches this off so no test ever starts a real broker read
+
+
+def warm_snapshot_async(db: Session, user: User) -> bool:
+    """The Trades/Insights pages show FYERS's own figure for today from the positions snapshot. In market hours the
+    order engine keeps that snapshot fresh; outside them nobody reads FYERS, so after the close the page fell back to
+    "app trades only" although FYERS still serves today's positions until the next morning. When a live user's page
+    finds NO snapshot, this reads positions ONCE in the background (at most every 10 minutes per user) so the next
+    refresh of the page shows FYERS's figure. One governed, read-only call; any failure just leaves the page as it is.
+    Returns True when a read was started."""
+    if not PAGE_READS:
+        return False
+    if getattr(user, 'trading_mode', 'paper') != 'live' or getattr(user, 'sim_enabled', 0):
+        return False
+    uid = user.id
+    with _LOCK:
+        if time.monotonic() - _SNAP_AT.get(uid, -1e9) < SNAP_EVERY:
+            return False
+    try:
+        from .order_engine import _live_creds
+        app_id, access = _live_creds(db, user)
+    except Exception:
+        app_id = access = None
+    if not (app_id and access):
+        return False
+    with _LOCK:
+        if time.monotonic() - _SNAP_AT.get(uid, -1e9) < SNAP_EVERY:
+            return False
+        _SNAP_AT[uid] = time.monotonic()
+
+    def run():
+        try:
+            from .broker_orders import broker_pnl_snapshot
+            broker_pnl_snapshot(app_id, access)          # stores the figure the pages display (with its as-of time)
+        except Exception as e:                           # never a token or an id in the log: the error type only
+            print(f'[fyers-pnl] positions read for the page failed (user {uid}): {type(e).__name__}')
+    threading.Thread(target=run, name=f'fyers-snap-{uid}', daemon=True).start()
+    return True
+
+
 def is_running(user: User) -> bool:
     with _LOCK:
         return user.id in _RUNNING

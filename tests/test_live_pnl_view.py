@@ -88,3 +88,44 @@ class AppFiguresForTodayTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PageReadsFyersWhenItHasNoFigureTest(unittest.TestCase):
+    """After the close nobody reads FYERS positions, so the live Trades page had no FYERS figure to show. With none
+    cached it now starts one background read; with a figure cached it starts none."""
+
+    def setUp(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from server.db import Base
+        from server.models import User
+        eng = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool, future=True)
+        Base.metadata.create_all(eng)
+        self.db = sessionmaker(bind=eng, future=True)()
+        self.user = User(email='l@x', name='L', trading_mode='live', household_id=1)
+        self.db.add(self.user); self.db.commit()
+
+    def _pnl(self, cached):
+        from unittest.mock import Mock, patch
+        from server import fyers_pnl as fp
+        from server.routers import trading
+        with patch.object(fp, 'broker_state', return_value='ok'), patch.object(fp, 'warm_snapshot_async') as warm, \
+                patch.object(fp, 'refresh_async', return_value=False), patch.object(fp, 'today_row', return_value=None), \
+                patch('server.scanners._own_broker', return_value=Mock(app_id='A')), \
+                patch('server.broker_orders.broker_pnl_cached', return_value=cached), \
+                patch.object(trading, '_capital_today', return_value=None), \
+                patch('server.order_engine._price_map', return_value={}):
+            trading.compute_pnl(self.db, self.user, 'live')
+        return warm
+
+    def test_no_figure_cached_starts_one_read(self):
+        self._pnl(None).assert_called_once()
+
+    def test_a_cached_figure_starts_none(self):
+        self._pnl({'eq_total': 996.3, 'eq_realized': 996.3, 'eq_unrealized': 0.0,
+                   'as_of': '2026-12-17T17:55:00'}).assert_not_called()
+
+    def test_a_paper_view_never_reads(self):
+        self.user.trading_mode = 'paper'; self.db.commit()
+        self._pnl(None).assert_not_called()
