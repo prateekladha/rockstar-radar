@@ -8,6 +8,7 @@ except ImportError:
     pass  # SSL fix not needed in production
 
 import os
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -64,6 +65,16 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title='Rockstar Radar', lifespan=lifespan)
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site='lax', https_only=False)
+
+
+@app.middleware('http')
+async def add_request_id(request: Request, call_next):
+    # Reuse the caller's X-Request-ID when provided (observability/trace propagation),
+    # otherwise mint one. Attached to every response without touching its body.
+    request_id = request.headers.get('X-Request-ID') or str(uuid.uuid4())
+    response = await call_next(request)
+    response.headers['X-Request-ID'] = request_id
+    return response
 
 from .routers import (alerts, brokers, charts, family, insights,  # noqa: E402
                       simulation, stream, support, symbols, trading, watchlist)
