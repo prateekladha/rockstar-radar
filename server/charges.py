@@ -110,3 +110,26 @@ def trade_charges(side: str, entry_fill: float, exit_fill: float, qty: int,
     else:  # SHORT: entry is the sell leg
         buy_value, sell_value = exit_val, entry_val
     return round_trip_charges(buy_value, sell_value, cfg)
+
+
+def row_charges(o, exit_fill: float, cfg: dict | None = None) -> dict:
+    """Round-trip ESTIMATE for a position row from what it actually traded: the entry leg is qty x fill price; the exit
+    leg is the parts booked earlier (manual part-closes, part-filled legs - their value follows from booked_qty and
+    booked_pnl against the fill price) plus the rest at `exit_fill`. Not counted: the extra flat brokerage of each
+    additional exit order (the row does not keep how many there were) - the estimate is value-based.
+    APPROXIMATE after shares added in FYERS were merged into a row that had already part-closed: the row's fill price
+    then becomes FYERS's average over all buys, so both the entry value and the booked parts' value are re-based on it
+    (the row is already noted 'FYERS average after part closes - approximate')."""
+    try:
+        q = int(o.qty or 0)
+        basis = float(o.fill_price if o.fill_price is not None else o.entry)
+        bq = max(0, min(q, int(getattr(o, 'booked_qty', 0) or 0)))
+        bpnl = float(getattr(o, 'booked_pnl', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return round_trip_charges(0.0, 0.0, cfg)
+    if q <= 0 or not basis or not exit_fill:
+        return round_trip_charges(0.0, 0.0, cfg)
+    d = 1 if o.side == 'LONG' else -1
+    entry_val = basis * q
+    exit_val = (basis * bq + bpnl * d) + float(exit_fill) * (q - bq)
+    return round_trip_charges(entry_val, exit_val, cfg) if o.side == 'LONG' else round_trip_charges(exit_val, entry_val, cfg)

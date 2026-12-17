@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from './api.js'
-import { Select } from './ui.jsx'
+import { Select, Checkbox } from './ui.jsx'
 
 // "My settings" — the user-level settings hub (open to ALL household roles; each member edits their
 // own). Every scanner/risk setting in this product is per-user (each endpoint is require_user and
@@ -19,27 +19,43 @@ export default function AutoTrade() {
   )
 }
 
-// The ten settings a user controls (radar/control.py USER_SETTINGS — the server sends exactly these).
+// The settings a user controls (radar/control.py USER_SETTINGS — the server sends exactly these).
 // Everything else about the strategies is one shared definition in config.json and is not editable here.
 const EXEC_OPTS = [
   { value: 'manual', label: 'Manual — signals only, you place the order' },
   { value: 'semi', label: 'Semi — order is prepared, you confirm' },
   { value: 'auto', label: 'Auto — the engine places it' },
 ]
+const SWING_OPTS = [
+  { value: 'manual', label: 'Off — follow the model portfolio, no orders' },
+  { value: 'semi', label: 'Semi — orders are prepared, you confirm each' },
+  { value: 'auto', label: 'Auto — orders are placed for you' },
+]
+const STOP_RULE_OPTS = [
+  { value: 'stop', label: 'Use as the stop when it clearly matches' },
+  { value: 'entry', label: 'Never treat as a stop' },
+]
 const okTime = (t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(t))
 const FIELDS = [
   { group: 'Money at risk' },
-  { k: 'capital_inr', label: 'Trading capital (₹)', kind: 'num', min: 1000, hint: 'Position sizes are calculated from this amount.' },
+  { k: 'capital_inr', label: 'Paper account capital (₹)', kind: 'num', min: 1000, hint: 'Your whole account in PAPER trading. In live trading the account is your FYERS account itself, read every morning. Either way it is one account: swing takes the share set below, intraday trades with the cash left.' },
   { k: 'risk_pct', label: 'Risk per trade (%)', kind: 'num', min: 0.1, max: 10, step: 0.1, hint: 'Share of capital lost if one trade hits its stop.' },
+  { k: 'smc_risk_pct', label: 'SMC risk per trade (%)', kind: 'num', min: 0.1, max: 10, step: 0.1, hint: 'The same for SMC trades. Kept smaller because SMC has not shown a profit after costs in backtests. Never more than the risk above.' },
   { k: 'daily_max_loss_pct', label: 'Daily loss limit (%)', kind: 'num', min: 0.5, max: 20, step: 0.5, hint: 'At this loss for the day, everything is closed and trading stops until tomorrow.' },
   { k: 'max_concurrent_positions', label: 'Max open positions', kind: 'int', min: 1, max: 100, hint: 'No new trade is opened beyond this many at once.' },
   { k: 'max_broker_capital_pct', label: 'Share of broker balance to use (%)', kind: 'num', min: 1, max: 100, hint: 'Live trading only: margin blocked never exceeds this share of your broker balance.' },
   { group: 'How trades are placed' },
   { k: 'orb_exec_mode', label: 'ORB (opening range breakout)', kind: 'mode' },
   { k: 'smc_exec_mode', label: 'SMC (smart money concepts)', kind: 'mode' },
+  { group: 'Trades you place in FYERS' },
+  { k: 'fyers_one_book', label: 'Manage trades I place in FYERS (two-way sync)', kind: 'bool', hint: 'Intraday positions you place in the FYERS app are adopted: given a stop, counted in your limits and squared off with the rest. Delivery and swing holdings are never touched. Turning it off stops new adoption; positions already adopted stay protected until closed.' },
+  { k: 'fyers_opposite_stop_rule', label: 'Your own stop-loss orders in FYERS', kind: 'stoprule', hint: 'For a position the platform adopts: your stop-loss order becomes its stop only when it is the only one and no bigger than the holding. Choose "Never" if you use such orders to enter reversals.' },
   { group: 'Session times' },
   { k: 'new_trade_cutoff', label: 'No new trades after', kind: 'time', hint: 'Open trades keep running; no new ones start.' },
   { k: 'square_off_time', label: 'Close everything at', kind: 'time', hint: 'All open positions are closed at this time.' },
+  { group: 'Swing (multi-day, delivery)' },
+  { k: 'swing_share_pct', label: 'Swing share of the account (%)', kind: 'num', min: 0, max: 100, step: 1, hint: 'The part of your ONE account the swing portfolio aims to hold (e.g. 50). Intraday trades with the cash that is left each morning; profits and losses flow back into the same account. 0 = no swing. Live swing orders need a share you saved yourself.' },
+  { k: 'swing_exec_mode', label: 'Swing orders', kind: 'swingmode', hint: 'Follows the monthly rebalance on the Swing page. In live mode these are REAL delivery (CNC) orders, held for weeks; in paper mode they are simulated.' },
 ]
 
 const GROUPS = FIELDS.reduce((acc, f) => { if (f.group) acc.push({ title: f.group, fields: [] }); else acc[acc.length - 1].fields.push(f); return acc }, [])
@@ -54,7 +70,7 @@ function TradingSettings() {
   const err = (f) => {
     const v = cfg[f.k]
     if (f.kind === 'time') return okTime(v) ? '' : 'Use 24-hour HH:MM, e.g. 09:30'
-    if (f.kind === 'mode') return ''
+    if (f.kind === 'mode' || f.kind === 'swingmode' || f.kind === 'stoprule' || f.kind === 'bool') return ''
     if (v === '' || v === null || isNaN(Number(v))) return 'Enter a number'
     if (f.kind === 'int' && !Number.isInteger(Number(v))) return 'Whole number'
     if (f.min !== undefined && Number(v) < f.min) return `At least ${f.min}`
@@ -79,7 +95,7 @@ function TradingSettings() {
   const halted = !!cfg.trading_halted
   return (
     <div className="panel" style={{ marginBottom: 16 }}>
-      <div className="panel-h"><h2>Trading settings</h2><span className="hint">These ten are yours. The strategy rules themselves are fixed and the same for everyone.</span></div>
+      <div className="panel-h"><h2>Trading settings</h2><span className="hint">These are yours. The strategy rules themselves are fixed and the same for everyone.</span></div>
       <div className="panel-b">
         {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')} role="status">{msg}</div>}
         <div className={'banner ' + (halted ? 'err' : 'ok')} style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 14 }}>
@@ -93,15 +109,20 @@ function TradingSettings() {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px 20px', alignItems: 'start' }}>
               {g.fields.map(f => (
                 <div className="field" key={f.k} style={{ margin: 0 }}>
-                  <label htmlFor={'set-' + f.k}>{f.label}</label>
-                  {f.kind === 'mode'
-                    ? <Select value={cfg[f.k]} onChange={v => set(f.k, v)} width={'100%'} options={EXEC_OPTS} />
+                  {f.kind === 'bool'
+                    ? <div style={{ paddingTop: 22 }}><Checkbox checked={!!cfg[f.k]} onChange={v => set(f.k, v)}>{f.label}</Checkbox></div>
+                    : <label htmlFor={'set-' + f.k}>{f.label}</label>}
+                  {f.kind === 'bool' ? null : f.kind === 'mode' || f.kind === 'swingmode' || f.kind === 'stoprule'
+                    ? <Select value={cfg[f.k]} onChange={v => set(f.k, v)} width={'100%'}
+                        disabled={f.kind === 'stoprule' && !cfg.fyers_one_book}
+                        options={f.kind === 'swingmode' ? SWING_OPTS : f.kind === 'stoprule' ? STOP_RULE_OPTS : EXEC_OPTS} />
                     : <input id={'set-' + f.k} type={f.kind === 'time' ? 'text' : 'number'} value={cfg[f.k] ?? ''}
                         min={f.min} max={f.max} step={f.step || (f.kind === 'int' ? 1 : 'any')} inputMode={f.kind === 'time' ? 'numeric' : 'decimal'}
                         placeholder={f.kind === 'time' ? 'HH:MM' : ''} aria-invalid={!!err(f)}
                         onChange={e => set(f.k, e.target.value)} />}
                   {err(f) ? <p className="note" role="alert" style={{ color: 'var(--red, #d33)', margin: '6px 0 0' }}>{err(f)}</p>
-                    : f.hint && <p className="note" style={{ margin: '6px 0 0' }}>{f.hint}</p>}
+                    : f.hint && <p className="note" style={{ margin: '6px 0 0' }}>{f.kind === 'stoprule' && !cfg.fyers_one_book
+                        ? 'Applies only with two-way sync on (tick the box to change it).' : f.hint}</p>}
                 </div>
               ))}
             </div>

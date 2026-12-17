@@ -13,7 +13,9 @@ year after costs with a 22% worst drawdown, against 9% for the Nifty 50 - and wi
                  portfolio moves to cash.
 Decisions are made on a day's CLOSE and carried out at the NEXT day's open, with 0.25% charged per side.
 
-This module only computes and records. It places no orders.
+This module only computes and records the MODEL portfolio; it places no orders itself. Each user's own swing
+orders (paper or live, semi or auto) are prepared from the model's rebalance decisions by
+server/swing_orders.py, which recompute() calls after stepping the model.
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ LOOKBACK, SKIP = 126, 5
 TREND_MA = 200
 REBALANCE_EVERY = 21          # trading days
 COST_PER_SIDE = 0.0025
-START_CAPITAL = 200000.0
+START_CAPITAL = 1000000.0      # ₹10 lakh (was ₹2 lakh: a ₹10,000 slot could not buy a stock above ~₹10,000)
 MIN_BARS = TREND_MA + 5
 HISTORY_DAYS = 360            # one FYERS request per symbol; about 245 trading days (the rule needs 205)
 KEEP_ROWS = 300
@@ -548,7 +550,36 @@ def recompute(db: Session, cutoff: str | None = None) -> dict:
     for d in [r[0] for r in bench if (done is None and r[0] == day) or (done is not None and r[0] > done)]:
         pf = step_portfolio(pf, bars, d)
     _put(db, 'portfolio', pf)
+    try:                                              # users' own swing orders: never break the model's job
+        from . import swing_orders
+        swing_orders.after_model_update(db, pf)
+    except Exception as e:
+        db.rollback()
+        print(f'[swing] user swing orders failed: {type(e).__name__}: {e}')
     return latest
+
+
+def reset_model_portfolio(db: Session) -> dict:
+    """One-off: drop the stored model portfolio so the next recompute() starts a fresh one at START_CAPITAL.
+    The old document is kept as 'portfolio_backup' (one copy, overwritten by the next reset). The ranked list,
+    the daily bars and the universe are untouched, and so are users' own swing orders.
+
+    The next recompute() (with no history) steps only the latest stored day: it values an empty portfolio,
+    decides a rebalance on that close (since_rebalance starts at REBALANCE_EVERY) and fills it at the NEXT
+    session's open, on the following day's run. Refused while a refresh is running."""
+    if status(db).get('running'):
+        return {'ok': False, 'message': 'A refresh is running; reset after it finishes.'}
+    old = _get(db, 'portfolio')
+    if old is not None:
+        _put(db, 'portfolio_backup', {'at': datetime.utcnow().isoformat(), 'portfolio': old}, commit=False)
+    for name in ('portfolio', 'restated'):           # a pending split adjustment belonged to the old holdings
+        row = db.get(SwingState, name)
+        if row is not None:
+            db.delete(row)
+    db.commit()
+    return {'ok': True, 'start_capital': START_CAPITAL, 'backed_up': old is not None,
+            'old_equity': ((old or {}).get('curve') or [[None, None]])[-1][1],
+            'message': f'Model portfolio cleared; the next recompute starts at ₹{START_CAPITAL:,.0f}.'}
 
 
 def view(db: Session) -> dict:

@@ -213,6 +213,60 @@ def _manage(p: Pos, bar: Candle, cfg: dict, use_exit_engine: bool):
 
 
 # ----------------------------------------------------------------------------- backtest
+def live_dyn_target(opp, side, entry, init_stop, floor_rr):
+    """Production's moving SMC target for an OPEN position (order_engine._smc_dyn_target +
+    _floor_dyn_target), from the engine's current opportunity for the stock: its plan target when it has
+    one, else its nearest strong/weak swing in profit - never nearer than `floor_rr` x the risk. Returns
+    the new target, or None to leave the target as it is (stock off the radar, or nothing in profit)."""
+    if opp is None:
+        return None
+    nt = (opp.trade or {}).get('target')
+    if not nt:
+        if side == 'LONG':
+            cands = [c for c in (opp.strong_high, opp.weak_high) if c and c > entry * 1.001]
+            nt = min(cands) if cands else None
+        else:
+            cands = [c for c in (opp.strong_low, opp.weak_low) if c and c < entry * 0.999]
+            nt = max(cands) if cands else None
+    rd = abs(entry - init_stop)
+    if nt and rd and floor_rr > 0:
+        nt = max(nt, entry + floor_rr * rd) if side == 'LONG' else min(nt, entry - floor_rr * rd)
+    if nt and ((side == 'LONG' and nt > entry) or (side == 'SHORT' and nt < entry)):
+        return nt
+    return None
+
+
+def follow_stop(mode, side, entry, init_stop, stop, px, *, swing=None, atr=0.0, noise_pct=0.0, best=None,
+                old_target=None, new_target=None):
+    """RESEARCH (not in production): where the stop of an open SMC position moves to, or None to leave it.
+    `px` is the last completed bar's close. Every mode only ever TIGHTENS the stop and keeps it behind `px`.
+      'swing' / 'major'  just behind `swing` (the latest 5-bar / 50-bar swing low for a LONG, high for a
+                         SHORT), but never nearer `px` than `noise_pct` % of it (the entry stop's own floor);
+      'breakeven'        to the entry once `best` (best price since entry) has reached +1R;
+      'trail'            to px -/+ 1R each time the target has been pushed further out."""
+    d = 1 if side == 'LONG' else -1
+    rd = abs(entry - init_stop)
+    if not rd:
+        return None
+    cand = None
+    if mode in ('swing', 'major'):
+        if swing and (swing - px) * d < 0:
+            buf = max(atr * 0.1, px * 0.0005)
+            noise = px * noise_pct / 100.0
+            cand = swing - d * buf
+            cand = min(cand, px - noise) if d == 1 else max(cand, px + noise)
+    elif mode == 'breakeven':
+        if best is not None and (best - entry) * d >= rd:
+            cand = entry
+    elif mode == 'trail':
+        had = old_target is not None and ((old_target < entry * 100) if d == 1 else (old_target > 0))
+        if had and new_target is not None and (new_target - old_target) * d > 0:
+            cand = px - d * rd
+    if cand is not None and (cand - stop) * d > 0 and (px - cand) * d > 0:
+        return cand
+    return None
+
+
 def nearest_target(side, entry, state, candles, day_start, i):
     """The trader's actual exit: nearest structural level in profit (VP VAH/VAL/POC, swings, day
     extremes) at least 0.1% away — a smaller, higher-probability target than the mechanical 2:1."""
@@ -254,8 +308,30 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
         target_mode='plan', min_rr=MIN_RR, stop_mode='plan', tight_mult=0.5, regime=False, reg_thr=0.005,
         adx_min=0.0, adx_period=14, averaging=False, avg_frac=0.5, dynamic_target='off',
         ema_filter=False, daily_adx_min=0.0, midday_skip=False, structure_exit=False,
-        pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0, structure_break=True) -> list:
+        pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0, structure_break=True,
+        runner=False, dynamic_stop='off', full_ticks=False, block_after_stop=False) -> list:
+    """...
+    Production-faithful SMC exits (2026-12-15):
+      dynamic_target='live'  the order engine's own rule (_smc_dyn_target + _floor_dyn_target): each bar an
+                             open position is re-aimed at the stock's CURRENT plan target (else its nearest
+                             strong/weak swing in profit), never nearer than smc_dynamic_target_min_rr x risk.
+      runner=True            smc_runner_target: the trade is opened with NO target (after the R:R gate on the
+                             plan's target); with dynamic_target='live' it is then given one on the next bar,
+                             exactly as production does.
+      full_ticks=True        feed every intrabar price to the engine (low/high/close path) instead of stopping
+                             at the first tradeable one, so the opportunity read for an open position is the
+                             bar's close - what the live engine holds when the order engine looks.
+      block_after_stop=True  smc_block_reentry_after_stop: no re-entry in a stock that was stopped out today.
+      dynamic_stop           research only (NOT in production): how the stop follows a moving target -
+                             'swing'  behind the latest 5-bar swing, 'major' behind the latest 50-bar swing
+                                      (both: only ever tighter, and never nearer the price than the entry
+                                      stop's noise floor, smc_atr_stop_floor_mult x daily ATR);
+                             'breakeven'  to the entry once price has reached +1R;
+                             'trail'  each time the target is pushed further out, to (last close - 1R).
+    """
     trades = []
+    floor_mult = float(cfg.get('smc_atr_stop_floor_mult', 0.5) or 0.5)
+    dyn_floor_rr = float(cfg.get('smc_dynamic_target_min_rr', 1.0) or 0)
     max_tps = int(cfg.get('max_trades_per_symbol', 4) or 4)
     mid_start = str(cfg.get('orb_no_entry_start', '12:00') or '12:00')
     mid_end = str(cfg.get('orb_no_entry_end', '13:00') or '13:00')
@@ -268,6 +344,7 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
         # Opposing-structure exit: absolute-index CHoCH/BOS breaks over the series (checked after entry).
         breaks = list(smc_luxalgo.structure_breaks(candles, 5)) if structure_exit else []
         pos, trades_today, entry_i = None, defaultdict(int), None
+        stopped_days = set()
         for i in range(WARMUP, len(candles)):
             bar = candles[i]
             day = days[i]
@@ -310,18 +387,39 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                 # nearest opposing confluence level moves. 'extend' only ever pushes the target FARTHER (ride
                 # a strengthening move, never cut it short); 'symmetric' tracks the current nearest level in
                 # profit either way (can pull the exit IN). Recomputed each bar from levels known up to i.
-                if pos is not None and dynamic_target != 'off':
+                if pos is not None and dynamic_target in ('extend', 'symmetric'):
                     nt = nearest_target(pos.side, pos.entry, state, candles, i - slots[i], i)
                     if nt is not None:
                         if dynamic_target == 'extend':
                             pos.target = max(pos.target, nt) if pos.side == 'LONG' else min(pos.target, nt)
                         elif (pos.side == 'LONG' and nt > pos.entry) or (pos.side == 'SHORT' and nt < pos.entry):
                             pos.target = nt   # symmetric
+                if pos is not None and dynamic_target == 'live':
+                    old_target = pos.target
+                    nt = live_dyn_target(state.opportunity, pos.side, pos.entry, pos.init_stop, dyn_floor_rr)
+                    if nt is not None:                         # the engine's read at the previous bar's close
+                        pos.target = nt
+                    if dynamic_stop != 'off':
+                        d_ = 1 if pos.side == 'LONG' else -1
+                        seen = candles[entry_i:i]
+                        ns = follow_stop(
+                            dynamic_stop, pos.side, pos.entry, pos.init_stop, pos.stop, candles[i - 1].close,
+                            swing=getattr((state.internal_low if d_ == 1 else state.internal_high)
+                                          if dynamic_stop == 'swing' else
+                                          (state.swing_low if d_ == 1 else state.swing_high), 'level', None),
+                            atr=getattr(state, 'atr', 0) or 0,
+                            noise_pct=(getattr(state.info, 'daily_atr_pct', 0) or 0) * floor_mult,
+                            best=(max(c.high for c in seen) if d_ == 1 else min(c.low for c in seen)),
+                            old_target=old_target, new_target=pos.target)
+                        if ns is not None:
+                            pos.stop = ns
                 res = _manage(pos, bar, cfg, use_exit_engine) if pos is not None else None
                 if res is not None:
                     ex, reason = res
                     _pnl = _close_pnl(pos, ex)
                     _risk = pos.risk_amt
+                    if reason == 'stop':
+                        stopped_days.add(day)
                     trades.append({'symbol': sym, 'side': pos.side, 'day': day, 'at': bar.at,
                                    'pnl': _pnl, 'result_r': (_pnl / _risk) if _risk else None,
                                    'reason': reason, 'score': pos.score, 'conf': pos.conf,
@@ -341,10 +439,12 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                         else [bar.high, bar.low, bar.close]):
                 eng.process_tick(sym, Tick(symbol=sym, price=_px, time=bar.at))
                 _o = state.opportunity
-                if _o and _o.trade and (_o.score or 0) >= min_score:
+                if _opp is None and _o and _o.trade and (_o.score or 0) >= min_score:
                     _opp = _o
-                    break
-            if pos is None and bar.at.strftime('%H:%M') < '15:00' and trades_today[day] < max_tps:
+                    if not full_ticks:
+                        break
+            if pos is None and bar.at.strftime('%H:%M') < '15:00' and trades_today[day] < max_tps \
+                    and not (block_after_stop and day in stopped_days):
                 opp = _opp
                 if opp and (opp.score or 0) >= min_score and opp.trade:
                     if adx_min > 0:   # regime filter: only enter when a real trend is present (not chop)
@@ -412,6 +512,8 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                             rr = (abs(t - e) / risk) if risk else 0
                         if rr is None or rr < min_rr:
                             continue
+                        if runner:                            # opened with no target (after the R:R gate above)
+                            t = e * 1000 if side == 'LONG' else 0.0
                         sig = compute_signals(state, side, candles, i, days, slots, by_day_vol)
                         conf = confluence.confluence_score(sig)['score']
                         if entry_mode == 'confluence' and conf < conf_min:

@@ -71,3 +71,16 @@ def test_total_is_monotonic_in_size():
     small = trade_charges('LONG', 1000, 1010, 10)['total']
     large = trade_charges('LONG', 1000, 1010, 1000)['total']
     assert large > small > 0
+
+
+def test_a_part_closed_row_is_estimated_from_what_was_actually_traded():
+    # Long 100 @ 100: 40 sold by hand @ 110 (booked +400), the last 60 closed @ 90.
+    from types import SimpleNamespace
+    from server.charges import row_charges
+    o = SimpleNamespace(side='LONG', fill_price=100.0, entry=100.0, qty=100, booked_qty=40, booked_pnl=400.0)
+    want = round_trip_charges(100 * 100.0, 40 * 110.0 + 60 * 90.0)
+    assert row_charges(o, 90.0) == want
+    assert row_charges(o, 90.0) != trade_charges('LONG', 100.0, 90.0, 100)     # not all 100 at the last price
+    # a SHORT with nothing booked is the plain round trip
+    s = SimpleNamespace(side='SHORT', fill_price=200.0, entry=200.0, qty=10, booked_qty=0, booked_pnl=0.0)
+    assert row_charges(s, 190.0) == trade_charges('SHORT', 200.0, 190.0, 10)

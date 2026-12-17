@@ -1,13 +1,157 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { createChart } from 'lightweight-charts'
-import { api, bare } from './api.js'
+import { Link } from 'react-router-dom'
+import { api, bare, money } from './api.js'
 import Chart from './Chart.jsx'
 
 // Swing momentum: a monthly list of the strongest liquid stocks and a PAPER model portfolio that follows it.
-// Nothing here places an order. The rule itself lives on the server (server/swing.py).
+// The rule itself lives on the server (server/swing.py). A user's OWN swing orders (server/swing_orders.py)
+// follow the model's rebalances only when they switch "Swing orders" on in My settings (semi or auto).
 const pct = (v, d = 1) => (v == null ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(d) + '%')
-const inr = (v) => (v == null ? '—' : '₹' + Math.round(v).toLocaleString('en-IN'))
+const inr = money                      // rupees: 2 decimals everywhere
 const tone = (v) => ({ color: v > 0 ? 'var(--long-ink)' : v < 0 ? 'var(--short-ink)' : undefined })
+
+// ---- the user's own swing orders (stages 2-3) -------------------------------------------------------
+const ST = {
+  awaiting: ['Waiting for you', 'WATCH'], queued: ['Queued', 'READY'], placed: ['Sent to broker', 'READY'],
+  filled: ['Filled', 'LONG'], rejected: ['Rejected', 'FAILED'], skipped: ['Skipped', ''], expired: ['Expired', 'EXPIRED'],
+  cancelled: ['Cancelled', ''], unconfirmed: ['Not confirmed', 'FAILED'],
+}
+const MODE_TXT = {
+  manual: 'Off: you follow the model portfolio yourself; no orders are prepared.',
+  semi: 'Semi: at each rebalance your orders are prepared here and wait for your Confirm (until 15:00 on the fill day).',
+  auto: 'Auto: at each rebalance your orders are placed for you.',
+}
+const qtyTxt = (q) => (Number.isInteger(q) ? q : Number(q).toFixed(2))
+const px2 = (v) => (v == null ? '—' : Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 }))
+
+function Holdings({ rows, title, hint }) {
+  if (!rows?.length) return null
+  return (
+    <>
+      <h3 style={{ margin: '16px 0 8px', fontSize: 13, opacity: 0.75 }}>{title} <span className="dim" style={{ fontWeight: 400 }}>{hint}</span></h3>
+      <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
+        <table className="tbl"><thead><tr><th>Stock</th><th>Since</th><th>Qty</th><th>Avg price</th><th>Last close</th><th>Change</th><th>Value</th><th>P&amp;L</th></tr></thead>
+          <tbody>{rows.map(h => (
+            <tr key={h.symbol}><td><b>{bare(h.symbol)}</b></td><td className="dim">{h.since || '—'}</td><td>{qtyTxt(h.qty)}</td>
+              <td>{px2(h.avg)}</td><td>{px2(h.last)}<span className="dim"> {h.last_day ? '· ' + h.last_day : ''}</span></td>
+              <td style={tone(h.pct)}>{pct(h.pct)}</td><td>{inr(h.value)}</td><td style={tone(h.pnl)}>{inr(h.pnl)}</td></tr>))}</tbody></table>
+      </div>
+    </>
+  )
+}
+
+function MySwing() {
+  const [m, setM] = useState(null)
+  const [msg, setMsg] = useState('')
+  const [busy, setBusy] = useState(null)
+  const [edit, setEdit] = useState(null)   // {id, qty, price}: settling an unconfirmed order as filled
+  const load = () => api('/api/swing/mine').then(setM).catch(e => setMsg('Error: ' + e.message))
+  useEffect(() => { load() }, [])
+  const act = async (o, what) => {
+    setBusy(o.id); setMsg('')
+    try {
+      await api(`/api/swing/orders/${o.id}/${what}`, { method: 'POST', body: {} })
+      setMsg(what === 'confirm'
+        ? `${o.side === 'BUY' ? 'Buy' : 'Sell'} ${bare(o.symbol)} confirmed.` + (o.mode === 'live' ? ' It is placed at the broker in the next execution run (from 09:20 on trading days).' : '')
+        : `${bare(o.symbol)} skipped.`)
+    } catch (e) { setMsg('Error: ' + e.message) }
+    finally { setBusy(null); load() }
+  }
+  const settle = async (o, filled) => {
+    setBusy(o.id); setMsg('')
+    try {
+      await api(`/api/swing/orders/${o.id}/resolve`, { method: 'POST', body: filled ? { filled: true, qty: Number(edit.qty), price: Number(edit.price) } : { filled: false } })
+      setMsg(`${bare(o.symbol)} marked ${filled ? 'filled' : 'not filled'}.`); setEdit(null)
+    } catch (e) { setMsg('Error: ' + e.message) }
+    finally { setBusy(null); load() }
+  }
+  if (!m) return msg ? <div className="banner toast err" style={{ marginBottom: 16 }}>{msg}</div> : null
+  const live = m.account_mode === 'live'
+  const on = m.exec_mode !== 'manual'
+  const A = m.account
+  const value = (m.holdings || []).reduce((a, h) => a + h.value, 0)
+  const unreal = (m.holdings || []).reduce((a, h) => a + h.pnl, 0)
+  return (
+    <div className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel-h"><h2>Your swing trading</h2>
+        <span className="hint">{live ? 'Live account: REAL delivery (CNC) orders at your broker.' : 'Paper account: simulated orders, filled at the next open.'}</span>
+        <span className="spring" /><Link className="btn" to="/auto-trade">My settings</Link></div>
+      <div className="panel-b">
+        {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')} role="status">{msg}</div>}
+        <div className={'banner ' + (on && live ? 'warn' : on ? 'ok' : '')} style={{ marginBottom: 12 }}>
+          <b>Swing orders: {m.exec_mode === 'manual' ? 'Off' : m.exec_mode === 'semi' ? 'Semi' : 'Auto'}.</b> {MODE_TXT[m.exec_mode]}
+          {on && live && <> Orders are real FYERS delivery (CNC) market orders, placed from {m.exec_from} on the fill day: sells first; buys once those sells have filled, up to your swing target and within your available funds. They are held for weeks, never squared off at the end of the day, and need today’s broker login{m.broker_login_today ? '' : ' (not done yet today)'}.</>}
+          {on && !live && <> Your account is in paper mode, so these orders are simulated: filled at the next day’s open with 0.25% cost per side. No real order is placed.</>}
+        </div>
+        {(m.live_blockers || []).map((t, i) => <div key={i} className="banner err" style={{ marginBottom: 12 }} role="alert"><b>Swing orders paused.</b> {t}</div>)}
+        <p className="note" style={{ margin: '0 0 10px' }}>
+          One account, one capital: swing has no amount of its own. It aims to hold <b>{Number(m.share_pct || 0).toLocaleString('en-IN')}%</b> of
+          your account{m.share_saved ? '' : ' (not set yet)'}; intraday trades with the rest. Change the share in <Link to="/auto-trade">My settings</Link>.
+          {live && <> The day’s split is fixed by the morning figure: <b>share changes apply from tomorrow morning</b>
+            {A && A.share_pct != null && Number(A.share_pct) !== Number(m.share_pct) ? ` (today uses ${Number(A.share_pct).toLocaleString('en-IN')}%)` : ''}.</>}
+        </p>
+        <div className="kpis k4" style={{ marginBottom: 12 }}>
+          <div className="kpi"><div className="label">Account total{A ? (live ? (A.today ? ' · this morning' : ' · ' + A.day) : ' · paper') : ''}</div><div className="val">{A ? inr(A.total) : '—'}</div>
+            <div className="sub">{A ? `cash ${inr(A.cash_sod)} + swing ${inr(A.swing_value)}` : (live ? 'taken each morning after your broker login' : '—')}</div></div>
+          <div className="kpi"><div className="label">Swing target</div><div className="val">{A ? inr(A.swing_target) : '—'}</div>
+            <div className="sub">{Number((A && A.share_pct != null) ? A.share_pct : (m.share_pct || 0)).toLocaleString('en-IN')}% of the account{A && A.swing_target ? ` · ${inr(A.swing_target / 20)} per stock` : ''}</div></div>
+          <div className="kpi"><div className="label">Swing value</div><div className="val">{A ? inr(A.swing_value) : '—'}</div>
+            <div className="sub">{A ? `cash reserved for swing ${inr(A.swing_reserved)}` + (A.swing_cash_left != null ? ` · left today ${inr(A.swing_cash_left)}` : '') : '—'}</div></div>
+          <div className="kpi"><div className="label">Intraday slice</div><div className="val">{A && A.intraday != null ? inr(A.intraday) : '—'}</div>
+            <div className="sub">the cash intraday may risk and size from</div></div>
+        </div>
+        <div className="kpis k4" style={{ marginBottom: 4 }}>
+          <div className="kpi"><div className="label">Holdings</div><div className="val">{(m.holdings || []).length}</div><div className="sub">{inr(value)} at the last close</div></div>
+          <div className="kpi"><div className="label">Open P&amp;L</div><div className="val" style={tone(unreal)}>{inr(unreal)}</div><div className="sub">at the last close, after recorded costs</div></div>
+          <div className="kpi"><div className="label">Booked P&amp;L</div><div className="val" style={tone(m.realized)}>{inr(m.realized)}</div><div className="sub">{live ? 'live' : 'paper'} swing sells</div></div>
+        </div>
+        {(m.sold_outside || []).length > 0 && <div className="banner warn" style={{ margin: '16px 0 0' }} role="status">
+          <b>Sold outside the app:</b> {m.sold_outside.map(x => `${bare(x.symbol)} (app ${x.app_qty}, at FYERS ${x.broker_qty})`).join(', ')}.
+          Your holdings below count only what FYERS still shows (as of {m.broker_checked_at ? new Date(m.broker_checked_at + 'Z').toLocaleString('en-IN') : 'the last check'});
+          the order history is kept unchanged.</div>}
+        <Holdings rows={m.holdings} title="Holdings" hint={live ? '(live, from filled orders placed by this app)' : '(paper)'} />
+        <Holdings rows={m.other_holdings} title={`Earlier ${m.other_mode} holdings`} hint="(from before the account mode changed; not traded by the current mode)" />
+        {m.awaiting > 0 && <div className="banner warn" style={{ margin: '16px 0 0' }} role="status">
+          {m.awaiting} order{m.awaiting > 1 ? 's are' : ' is'} waiting for you. Confirm or skip before {m.deadline} on the fill day, or {m.awaiting > 1 ? 'they expire' : 'it expires'}.
+          {live && <> Confirming places a <b>real</b> order.</>}</div>}
+        {m.unconfirmed > 0 && <div className="banner err" style={{ margin: '16px 0 0' }} role="alert">
+          {m.unconfirmed} order{m.unconfirmed > 1 ? 's were' : ' was'} sent but the broker never confirmed the outcome. Check your FYERS orders,
+          then mark each one filled (quantity and average price) or not filled below. Until then that stock gets no new swing orders.</div>}
+        <h3 style={{ margin: '16px 0 8px', fontSize: 13, opacity: 0.75 }}>Orders</h3>
+        <div className="tbl-wrap" style={{ maxHeight: 420 }}>
+          <table className="tbl"><thead><tr><th>Decided</th><th>Fill day</th><th>Side</th><th>Stock</th><th>Qty</th><th>Ref close</th><th>Mode</th><th>Status</th><th>Fill</th><th>Note</th><th /></tr></thead>
+            <tbody>
+              {(m.orders || []).length === 0 && <tr><td colSpan={11} className="dim">{on ? 'No orders yet. They are prepared at the next rebalance, after the close.' : 'No orders. Switch “Swing orders” to Semi or Auto in My settings to follow the model portfolio.'}</td></tr>}
+              {(m.orders || []).map(o => {
+                const [label, chip] = ST[o.status] || [o.status, '']
+                return (
+                  <tr key={o.id}><td className="dim">{o.day}</td><td className="dim">{o.fill_day}</td>
+                    <td><span className={'chip ' + (o.side === 'BUY' ? 'LONG' : 'SHORT')}>{o.side}</span></td>
+                    <td><b>{bare(o.symbol)}</b></td><td>{o.filled_qty != null && o.filled_qty !== o.qty ? `${o.filled_qty}/${o.qty}` : o.qty}</td>
+                    <td>{px2(o.ref_price)}</td>
+                    <td>{o.mode === 'live' ? <b>live</b> : <span className="dim">paper</span>}</td>
+                    <td><span className={'chip ' + chip}>{label}</span></td>
+                    <td>{px2(o.fill_price)}</td>
+                    <td className="dim" style={{ maxWidth: 260, whiteSpace: 'normal' }}>{o.error || o.note || ''}{o.broker_order_id ? ` · #${o.broker_order_id}` : ''}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{o.status === 'awaiting' && <>
+                      <button className="btn primary" disabled={busy === o.id} onClick={() => act(o, 'confirm')}>Confirm</button>{' '}
+                      <button className="btn" disabled={busy === o.id} onClick={() => act(o, 'skip')}>Skip</button></>}
+                      {o.status === 'unconfirmed' && (edit?.id === o.id
+                        ? <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                            <input type="number" min={1} max={o.qty} value={edit.qty} onChange={e => setEdit({ ...edit, qty: e.target.value })} style={{ width: 70 }} aria-label="Filled quantity" />
+                            <input type="number" min={0} step="any" value={edit.price} onChange={e => setEdit({ ...edit, price: e.target.value })} style={{ width: 90 }} aria-label="Average price" placeholder="avg price" />
+                            <button className="btn primary" disabled={busy === o.id || !(edit.qty >= 1) || !(edit.price > 0)} onClick={() => settle(o, true)}>Save</button>
+                            <button className="btn" onClick={() => setEdit(null)}>Cancel</button></span>
+                        : <><button className="btn" disabled={busy === o.id} onClick={() => setEdit({ id: o.id, qty: o.qty, price: o.ref_price ?? '' })}>It filled…</button>{' '}
+                            <button className="btn" disabled={busy === o.id} onClick={() => settle(o, false)}>Not filled</button></>)}</td></tr>)
+              })}
+            </tbody></table>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 function Growth({ curve }) {
   const box = useRef(null)
@@ -55,7 +199,7 @@ export default function Swing({ user }) {
     <>
       <div className="panel" style={{ marginBottom: 16 }}>
         <div className="panel-h"><h2>Swing momentum</h2>
-          <span className="hint">Paper only. A monthly list of the strongest liquid stocks; nothing here places an order.</span>
+          <span className="hint">A monthly list of the strongest liquid stocks and a paper model portfolio that follows it.</span>
           <span className="spring" />
           {user?.is_admin && <button className="btn" onClick={refresh} disabled={!!d.status?.running}>
             {d.status?.running ? 'Refreshing…' : 'Refresh now'}</button>}</div>
@@ -77,6 +221,8 @@ export default function Swing({ user }) {
           </p>
         </div>
       </div>
+
+      <MySwing />
 
       {P && <>
         <div className="kpis k5" style={{ marginBottom: 16 }}>

@@ -720,6 +720,50 @@ def _resume_or_fall_back(engine, smc_engine, journal, config: dict, scanner_id: 
         return old_restore(f'FAILED ({type(e).__name__}: {e}); falling back to the plain restart restore.')
 
 
+def merge_bars_into_smc(smc_engine, symbol: str, bars: list) -> int:
+    """Give the SMC engine today's official candles it never saw (a late first start: SMC only gets live bars
+    from the start on). Merged by bar time into what it already holds - the morning seed of earlier sessions
+    and the live bars since the start - and re-analysed in time order (load_historical_candles), so nothing
+    is fed twice and no bar is out of order. An official candle replaces a live copy of the same bar (the
+    bar in progress at the start was only partly seen live). There is no tick replay: order blocks formed
+    on these bars have their mitigation judged from the candles' highs and lows (update_order_block_mitigation
+    reads the recent candles), which approximates the intrabar touches a live engine would have seen.
+    Returns the number of bars that were new to SMC."""
+    st = smc_engine.states.get(symbol)
+    if st is None or not bars:
+        return 0
+    with smc_engine.lock:                      # no live bar can slip in between the read and the reload
+        by_ts = {int(c.at.timestamp()): c for c in st.candles}
+        new = sum(1 for c in bars if int(c.at.timestamp()) not in by_ts)
+        for c in bars:
+            by_ts[int(c.at.timestamp())] = c
+        smc_engine.load_historical_candles(symbol, [by_ts[k] for k in sorted(by_ts)])
+    return new
+
+
+def is_late_first_start(now: datetime, or_end: datetime, resume_crash, restored_candles: int,
+                        ran_today: bool = False) -> bool:
+    """True when the bars after the opening range must be caught up from official candles: this is the
+    scanner's FIRST start of the day and it starts after the opening range ended. A normal pre-open start
+    (09:08) or one inside the range needs nothing: every later bar is watched live.
+    "First start" needs all of: P2 did not resume it, nothing of today was restored, AND no sign that this
+    scanner ran earlier today (`ran_today`: its alive stamp or today's signals journal) - a mid-day restart
+    whose candle journal was lost must not re-confirm breakouts or re-offer a retest from minutes ago."""
+    return resume_crash is None and not restored_candles and not ran_today and now >= or_end
+
+
+def _ran_earlier_today(journal, day, scanner_id: str) -> bool:
+    """This scanner left a trace today before this start: an alive stamp, or rows in today's signals journal."""
+    tick_dir = os.environ.get('RADAR_TICKSTORE_DIR') or str(Path(__file__).resolve().parent.parent / 'data' / 'tickstore')
+    if _last_alive(tick_dir, day, scanner_id) is not None:
+        return True
+    try:
+        with journal.events_path.open(encoding='utf-8') as fh:
+            return sum(1 for line in fh if line.strip()) > 1      # more than the header
+    except OSError:
+        return False
+
+
 def start_live(config: dict, selection_path: Path, port: int):
     # Selection already succeeded (it made FYERS calls), so the token is valid as the feed launches.
     # The web process reads this to show a real "live" vs a Reconnect CTA.
@@ -760,8 +804,10 @@ def start_live(config: dict, selection_path: Path, port: int):
         minutes=config['retest_expiry_minutes'])
     _resume = os.environ.get('RADAR_REPLAY_RESTORE') == '1' and not _past_cutoff
     restored_candles = restored_events = 0
+    _restored_any = 0          # candles of today this scanner already had (0 = its first start of the day)
     if not _resume:
         restored_candles, restored_events = restore_today_from_local_logs(engine, journal)
+        _restored_any = restored_candles
     if restored_candles or restored_events:
         print(f'Restored {restored_candles} prior completed candles and '
               f'{restored_events} historical events from local files. '
@@ -857,6 +903,7 @@ def start_live(config: dict, selection_path: Path, port: int):
     _resume_crash = None
     if _resume:
         _fell_back, _resume_crash = _resume_or_fall_back(engine, smc_engine, journal, config, _scanner_id)
+        _restored_any = _fell_back
         if _fell_back:
             # The old restore ran after all, so do what goes with it (it was skipped above): fold today's
             # restored bars into the SMC engine, then re-check that every stock has enough history.
@@ -946,12 +993,27 @@ def start_live(config: dict, selection_path: Path, port: int):
             _mark_gap_for_reconcile(engine, _resume_crash, now_ist(), include_open=True)
         except Exception as e:
             print(f'[resume] final gap marking skipped: {type(e).__name__}: {e}')
+    _or_end = market_dt(today, config['open_range_start']) + timedelta(minutes=engine.or_minutes)
+    if is_late_first_start(now_ist(), _or_end, _resume_crash, _restored_any,
+                           ran_today=_ran_earlier_today(journal, today, _scanner_id)):
+        # First start of the day, after the opening range (e.g. a late broker login): catch up the bars this
+        # scanner never watched from their official candles instead of filing them unseen (engine docstring).
+        _marked = engine.enable_late_start(now_ist())
+        print(f"[late-start] first start of the day at {now_ist().strftime('%H:%M:%S')}, after the opening "
+              f'range: bars since {_or_end.strftime("%H:%M")} are caught up from official candles as each '
+              f'range is anchored ({_marked} marked now).')
     threading.Thread(target=run_socket, daemon=True, name='fyers-data-socket').start()
     threading.Thread(target=flush_loop, daemon=True, name='live-candle-flush').start()
     if _tick_log is not None:
         threading.Thread(target=_alive_loop, args=(_ts_dir, today, _scanner_id), daemon=True,
                          name='scanner-alive-stamp').start()
-    threading.Thread(target=reconcile_history, args=(adapter, engine, journal, _scanner_id),
+    def _late_bars_to_smc(sym, bars):
+        try:
+            merge_bars_into_smc(smc_engine, sym, bars)
+        except Exception as e:                 # SMC is best-effort here; ORB's catch-up must not depend on it
+            print(f'[late-start] SMC catch-up skipped for {sym}: {type(e).__name__}: {e}')
+
+    threading.Thread(target=reconcile_history, args=(adapter, engine, journal, _scanner_id, _late_bars_to_smc),
                      daemon=True, name='history-candle-reconciliation').start()
     # Start the OCI archive daemon only when BOTH the switch is on AND a PAR is actually configured, so
     # the default-ON switch safely no-ops (no local-archive churn) until the terraform PAR secret lands.
@@ -963,10 +1025,11 @@ def start_live(config: dict, selection_path: Path, port: int):
 
 
 def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: SessionJournal,
-                      scanner_id: str = ''):
+                      scanner_id: str = '', on_late_bars=None):
     """REST history verifies OR and full close; never confirms using incomplete websocket ticks."""
     checked = {}  # symbol -> most recent completed candle timestamp queried
     gap_retries = {}  # symbol -> extra fetches made for bars missed during a restart
+    smc_late = {}     # late first start: symbol -> bar times before the start already given to SMC
     recheck = {}      # symbol -> monotonic time of its next extra fetch
     anchor_attempts = {}  # prevent one invalid symbol from starving the other 99
     failures_in_a_row = 0
@@ -1046,6 +1109,12 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
         # Then stocks waiting for a retest (the only ones a trade can come from), then the rest.
         active.sort(key=lambda sym: (not engine.signal_pending(sym), engine.states[sym].state != 'CONFIRMED',
                                      recheck.get(sym, 0)))       # extra looks: oldest due first
+        if engine.late_start_until is not None and any(s not in anchor_attempts for s in missing_anchors):
+            # Late first start: every opening range gets its first fetch first (one fetch each also catches
+            # most stocks up); extra looks at deferred gap bars wait, except for a fired signal awaiting its
+            # official candle. Once every stock has had its first attempt this lifts - a stock that never
+            # anchors must not hold everyone else's catch-up back every 80 seconds.
+            active = [sym for sym in active if engine.signal_pending(sym)]
         # Unconfirmed ticks crossing/approaching boundary can enter the priority pool.
         queue = (active[:25] if active else []) + missing_anchors
         # Mark no candidate fetch outside the 25 per-cycle cap. This is an intentional free-API tradeoff.
@@ -1083,6 +1152,17 @@ def reconcile_history(adapter: FyersAdapter, engine: RadarEngine, journal: Sessi
                 if (or_start <= bar.at < or_end) and engine.states[symbol].opening:
                     journal.anchor(symbol, now)
                 journal.candle(symbol, bar, now)
+            # Late first start: SMC never saw today's bars from before the start - give it the official ones,
+            # once each, up to and including the bar in progress at the start (time-ordered merge).
+            if on_late_bars is not None and engine.late_start_until is not None and engine.states[symbol].opening:
+                last_slot = bar_start(engine.late_start_until, bar_minutes)
+                done = smc_late.setdefault(symbol, set())
+                due = [b for b in candles if b.at <= last_slot and int(b.at.timestamp()) not in done
+                       and b.at + bar_delta + timedelta(seconds=cfg['history_confirmation_grace_seconds']) <= now
+                       and b.at.date() == engine.session]
+                if due:
+                    on_late_bars(symbol, due)
+                    done.update(int(b.at.timestamp()) for b in due)
             # Bars missed while the scanner was down (a resume marks them) may arrive before the stock's first
             # tick and be deferred: look again on the next pass rather than after the next bar - but only a
             # few times, so a stock that never ticks cannot eat the request budget.

@@ -288,3 +288,38 @@ direction to the close, measured from the setup bar's close; costs about 10 bps 
 The rule picks the right setups - it is the best single filter found, and both of its conditions (today,
 not the opening candles) matter - but on this measure it still does not clear costs. Paper-trade it before
 any real money. Script: `data/history_5m/scripts/smc_events.py` (now records the break's time).
+
+## 2026-12-15 — SMC: minimum reward-to-risk × moving/fixed target ("let winners run" off)
+
+Full year (225 sessions, 9 Jan – 9 Dec 2026), 125 stocks filtered to each day's top 100, ₹10,00,000, risk 1.5%,
+5 positions, entries 10:00–14:30, production SMC rules (structure break from 09:30, re-entry blocked after a stop),
+charges + 1.5 bps slippage each side. Script: `data/history_5m/scripts/smc_rrstudy.py` / `smc_rr_analyse.py`.
+
+| Min R:R | Trades | Moving target | Fixed target | Max DD (fixed) |
+|---|---|---|---|---|
+| 0.5 | 1,150 | −64.6% | −57.6% | −₹7.65 lakh |
+| 1.0 | 827 | −33.6% | −26.2% | −₹5.30 lakh |
+| 1.5 | 476 | −30.5% | −23.9% | −₹3.57 lakh |
+| 2.0 | 266 | −15.0% | −7.9% | −₹2.21 lakh |
+| 2.5 | 160 | −13.9% | −8.4% | −₹1.76 lakh |
+| 3.0 | 100 | −5.3% | −1.0% | −₹0.84 lakh |
+
+- SMC auto-trade loses money at every minimum and with either target. Per-trade result is ≤ 0R after costs in all twelve.
+- A fixed target beats the moving target at every minimum → `smc_dynamic_target` set to false (2026-12-15).
+- A higher minimum loses less mainly because it takes fewer trades, not because the trades are good.
+- An interim read on the first 54 stocks looked positive (+10% at 2.0 fixed); the full 125 did not. Subsets mislead.
+
+## 2026-12-15 — Trendlines (15-minute and daily): no edge, not built
+
+Mechanical trendlines (pivots k=3/5, line through the two latest rising lows / falling highs, no look-ahead), lookbacks
+15 days, 1 month, 3 months (15m bars) and 6 months / 1 year (daily bars — the 5m history is too short for 15m
+lines that long). Events: bounce, break, retest after break; entry at the next bar's real open; 10 bps round trip.
+Scripts: `data/history_5m/scripts/trend_events.py`, `trend_analyse.py`, `trend_tags.py`.
+
+- Every lookback and event type is net-negative in every quarter (125 stocks and the full 496). Breaks ≈ +2..5 bps
+  gross, bounces negative: price tends to run through lines, by far less than costs.
+- Of ~4,900 eligible combinations, 2 passed "positive in all quarters" — one nested short-only slice, t ≈ 1.4–1.9:
+  what chance produces. Treated as noise.
+- Nothing beyond VWAP: trendline events on the VWAP side do no better than any bar on the VWAP side.
+- Tagging the year's ORB and SMC trades by trendline context: no bucket separates consistently (±0.03R, flips between halves).
+- Verdict: do not build trendlines into entries, stops, targets or filters.

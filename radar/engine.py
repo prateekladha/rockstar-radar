@@ -75,6 +75,13 @@ class RadarEngine:
         self.feed_health = 'DISCONNECTED' if mode == 'LIVE' else 'SIMULATED'
         self.halted = False
         self.notes: list[str] = []
+        # Late first start of the day (radar/service.start_live): the scanner began after the opening range,
+        # e.g. because the broker login came late. Until this moment no bar after the range was watched, so
+        # those bars are caught up from the official candles - see `enable_late_start`.
+        self.late_start_until: datetime | None = None
+        # How often each gap bar's official candle has been deferred for want of a live tick (see
+        # _judge_gap_without_ticks).
+        self._gap_defers: dict = {}
 
     def reset(self):
         """Re-initialize all symbol states for a fresh session (the simulation loop replays)."""
@@ -83,6 +90,7 @@ class RadarEngine:
             self.events = []
             self.halted = False
             self.feed_health = 'SIMULATED'
+            self._gap_defers = {}
 
     def set_baseline(self, symbol: str, values: dict[str, float]):
         with self.lock:
@@ -651,6 +659,7 @@ class RadarEngine:
                 st.state = 'NO_SETUP'
                 st.reason = (f'Opening range finalized from {self.or_bar_count} authoritative '
                              f'{self.bar_minutes}m candle(s)')
+                self._mark_late_gap(st)          # late first start: the bars after the range are caught up
                 return
             if st.opening is None:
                 return
@@ -659,11 +668,15 @@ class RadarEngine:
                 if self.mode == 'LIVE' and (st.last_tick is None or
                         (wall - st.last_tick.time).total_seconds() >
                         self.config['market_feed_stale_seconds']):
-                    st.reason = 'FYERS market feed stale; defer reconciliation'
-                    # DEFER, not drop: keep the bar marked as awaiting reconciliation, or the next delivery
-                    # of this same bar is ignored as "already stored" and its provisional signal is never
-                    # validated (and REST keeps re-fetching the symbol for the rest of the day).
-                    st.provisional_ts.add(ts)
+                    if not self._judge_gap_without_ticks(st, ts, provisional):
+                        st.reason = 'FYERS market feed stale; defer reconciliation'
+                        # DEFER, not drop: keep the bar marked as awaiting reconciliation, or the next delivery
+                        # of this same bar is ignored as "already stored" and its provisional signal is never
+                        # validated (and REST keeps re-fetching the symbol for the rest of the day).
+                        st.provisional_ts.add(ts)
+                        return
+                    self._reconcile(st, candle, ts, prev, wall)
+                    self._no_price_no_trade(st, candle)
                     return
                 self._reconcile(st, candle, ts, prev, wall)
                 return
@@ -683,12 +696,16 @@ class RadarEngine:
                 if self.mode == 'LIVE' and (st.last_tick is None or
                         (wall - st.last_tick.time).total_seconds() >
                         self.config['market_feed_stale_seconds']):
-                    st.reason = 'FYERS market feed stale; refuse retest evaluation'
-                    if not provisional and ts in st.gap_ts:
-                        # A bar from the restart gap, delivered before this stock's first tick since the
-                        # restart. DEFER, not drop: keep it marked so its next delivery is evaluated -
-                        # otherwise a breakout that failed during the downtime would be forgotten.
-                        st.provisional_ts.add(ts)
+                    if not self._judge_gap_without_ticks(st, ts, provisional):
+                        st.reason = 'FYERS market feed stale; refuse retest evaluation'
+                        if not provisional and ts in st.gap_ts:
+                            # A bar from the restart gap, delivered before this stock's first tick since the
+                            # restart. DEFER, not drop: keep it marked so its next delivery is evaluated -
+                            # otherwise a breakout that failed during the downtime would be forgotten.
+                            st.provisional_ts.add(ts)
+                        return
+                    self._evaluate_retest(st, candle, wall, provisional=False)
+                    self._no_price_no_trade(st, candle)
                     return
                 if provisional and st.gap_ts and any(g < ts and g in st.provisional_ts for g in st.gap_ts):
                     # Bars from the restart gap are still waiting for their official candles. They come
@@ -702,15 +719,22 @@ class RadarEngine:
                 st.reason = (f'Missing previous {self.bar_minutes}-minute candle; '
                              'cannot confirm breakout')
                 return
+            if provisional and st.gap_ts and any(g < ts and g in st.provisional_ts for g in st.gap_ts):
+                # Bars from the restart/late-start gap are still waiting to be judged: they come first. A live bar
+                # must not confirm a breakout when an earlier gap bar may show the setup already failed. This
+                # bar's own official copy re-runs the test once the gap is reconciled.
+                st.reason = 'Waiting for the start-up gap to be reconciled before judging a breakout'
+                return
             if self.mode == 'LIVE' and (st.last_tick is None or
                     (wall - st.last_tick.time).total_seconds() >
                     self.config['market_feed_stale_seconds']):
-                st.reason = 'FYERS market feed stale; refuse new confirmation'
-                if not provisional and ts in st.gap_ts:
-                    # A bar from the restart gap, delivered before this stock's first tick since the
-                    # restart: keep it marked so its next delivery is judged (defer, not drop).
-                    st.provisional_ts.add(ts)
-                return
+                if not self._judge_gap_without_ticks(st, ts, provisional):
+                    st.reason = 'FYERS market feed stale; refuse new confirmation'
+                    if not provisional and ts in st.gap_ts:
+                        # A bar from the restart gap, delivered before this stock's first tick since the
+                        # restart: keep it marked so its next delivery is judged (defer, not drop).
+                        st.provisional_ts.add(ts)
+                    return
             side, level, extension, ok, reason = self._confirm_test(st, prev, candle)
             if side is None:
                 return  # no boundary close (or width out of range): unchanged, as before
@@ -857,6 +881,85 @@ class RadarEngine:
             buf = self.config['near_boundary_pct'] * 2 / 100
             return ((abs(p - st.opening.high) / st.opening.high <= buf) or
                     (abs(p - st.opening.low) / st.opening.low <= buf))
+
+    def enable_late_start(self, until: datetime) -> int:
+        """The scanner's FIRST start of the day came after the opening range (a late broker login, say at
+        09:47). The bars after the range were never watched, and on the normal path they would be filed as
+        "old, never seen live" - so a breakout at 09:35 would never be recognised and its 09:52 retest never
+        traded. Instead every stock's bars from the end of its opening range up to `until` (including the bar
+        in progress then) are marked exactly like the bars of a restart gap: the reconcile loop fetches their
+        official candles and runs them through the normal path, in order. A breakout is confirmed (no trade
+        on a breakout; the trade is the retest), a close back inside the range fails it, and a retest that
+        completed before the start is first seen too late to trade (the existing lateness rule). Stocks
+        whose range is anchored later (their first REST fetch) are marked at that moment. Returns the number
+        of bars marked now."""
+        with self.lock:
+            self.late_start_until = until
+            return sum(self._mark_late_gap(st) for st in self.states.values() if st.opening is not None)
+
+    def _mark_late_gap(self, st) -> int:
+        """(Caller holds the lock.) Called the moment a stock's opening range is set. Marks the bars after the
+        range that were never judged against it as gap bars awaiting their official candles:
+          * late first start (`late_start_until` set): every bar from the end of the range up to that moment
+            (including the bar in progress then) that has no official candle yet;
+          * any day, and after a late start's moment too: a LIVE copy of a bar after the range that arrived
+            while the range was still missing (the anchor came late from REST) - it was stored but never
+            tested for a breakout. Its official copy now gets that test instead of being taken as judged.
+        A bar that already has its official candle is left alone."""
+        if st.opening is None or st.state in (
+                'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED', 'SESSION_CONSUMED',
+                'SESSION_CLOSED', 'FILTERED', 'HALTED'):
+            return 0
+        or_end = market_dt(self.session, self.config['open_range_start']) + timedelta(minutes=self.or_minutes)
+        first = int(or_end.timestamp())
+        until = self.late_start_until
+        until_ts = int(until.timestamp()) if until is not None else first - 1   # includes the bar in progress
+        last = max([until_ts] + [t for t in st.provisional_ts if t >= first])
+        marked = 0
+        for ts in range(first, last + 1, self.bar_seconds):
+            unofficial = ts not in st.completed or ts in st.provisional_ts
+            if ts > until_ts and ts not in st.provisional_ts:
+                continue                                           # outside a late start: only unjudged live copies
+            if unofficial and ts not in st.gap_ts:
+                st.provisional_ts.add(ts)
+                st.gap_ts.add(ts)
+                marked += 1
+        return marked
+
+    GAP_DEFERRALS_BEFORE_JUDGING = 2
+
+    def _judge_gap_without_ticks(self, st, ts: int, provisional: bool) -> bool:
+        """(Caller holds the lock.) A gap bar (restart gap or late start) whose stock has no fresh live tick
+        is deferred - but not forever. A stock that never ticks (illiquid, or its feed is down) would keep its
+        gap bars marked all day and be re-fetched every pass (FYERS budget). After it has been deferred
+        GAP_DEFERRALS_BEFORE_JUDGING times (about 20 s of retries), it is judged on its OFFICIAL candle: an
+        official candle is a fact about the past, so a breakout or a failure back inside the range is
+        recorded from it with the bar's own volume and VWAP. What it cannot give is a live price, so a retest
+        judged this way is never made tradeable (`_no_price_no_trade`). Never applies to live copies or to
+        bars outside a gap."""
+        if provisional or ts not in st.gap_ts:
+            return False
+        key = (st.info.symbol, ts)
+        n = self._gap_defers.get(key, 0) + 1
+        self._gap_defers[key] = n
+        if n <= self.GAP_DEFERRALS_BEFORE_JUDGING:
+            return False
+        self._gap_defers.pop(key, None)
+        st.provisional_ts.discard(ts)
+        return True
+
+    def _no_price_no_trade(self, st, candle) -> None:
+        """A retest judged from an official candle while the stock has no fresh live tick cannot be entered:
+        there is no live price to enter at. It is recorded as expired, like a retest seen too late."""
+        if st.state != 'RETEST_READY':
+            return
+        op = st.opening
+        st.state = 'EXPIRED'
+        st.reason = (f"Retest at {(candle.at + self.bar_delta).strftime('%H:%M')} judged from the official candle "
+                     'with no live price for the stock - not tradeable')
+        st.entry = st.stop = st.target = st.net_rr = None
+        self._event(st, 'EXPIRED', candle.at + self.bar_delta, st.reason,
+                    op.high if st.confirmed_side == 'LONG' else op.low)
 
     def gap_pending(self, symbol: str, upto: int = None) -> bool:
         """True while this stock still has bars from a restart gap waiting for their official candles

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api } from './api.js'
+import { api, money } from './api.js'
 import { Select, Chip, label } from './ui.jsx'
 import { useStream } from './stream.js'
 
@@ -33,7 +33,7 @@ function CreateSimRunForm({ onCancel, onCreated }) {
     // Config
     strategy: 'ORB',
     retest_tolerance_pct: 0.16,
-    min_net_reward_risk: 2.0,
+    min_net_reward_risk: 0.5,      // production's ORB minimum; switching to SMC sets SMC's (2.0)
     prereq_min_rvol: 1.0,
     prereq_rvol_enabled: true,
     auto_paper_trade: true,
@@ -62,7 +62,7 @@ function CreateSimRunForm({ onCancel, onCreated }) {
         strategy: form.strategy,
         retest_tolerance_pct: parseFloat(form.retest_tolerance_pct),
         retest_expiry_minutes: 20,
-        min_net_reward_risk: Number.isFinite(parseFloat(form.min_net_reward_risk)) ? parseFloat(form.min_net_reward_risk) : 2.0,
+        min_net_reward_risk: Number.isFinite(parseFloat(form.min_net_reward_risk)) ? parseFloat(form.min_net_reward_risk) : (form.strategy === 'SMC' ? 2.0 : 0.5),
         orb_stop_mode: 'structure',
         prereq_min_rvol: parseFloat(form.prereq_min_rvol),
         prereq_rvol_enabled: form.prereq_rvol_enabled ? 1 : 0,
@@ -161,7 +161,7 @@ function CreateSimRunForm({ onCancel, onCreated }) {
               <label>Strategy</label>
               <Select
                 value={form.strategy}
-                onChange={v => setForm({...form, strategy: v})}
+                onChange={v => setForm({...form, strategy: v, min_net_reward_risk: v === 'SMC' ? 2.0 : 0.5})}
                 options={[
                   { value: 'ORB', label: 'ORB — Opening Range Breakout' },
                   { value: 'SMC', label: 'SMC — Smart Money Concepts' }
@@ -176,7 +176,7 @@ function CreateSimRunForm({ onCancel, onCreated }) {
             <div className="field">
               <label>Min Reward:Risk</label>
               <input type="number" step="0.1" min="0" value={form.min_net_reward_risk} onChange={e => setForm({...form, min_net_reward_risk: e.target.value})} />
-              <p className="note">Net R:R gate (default 2.0). Below this a setup isn't traded. Lower it (e.g. 1.5) for more trades; raise it for fewer, higher-quality ones. Applies to both strategies.</p>
+              <p className="note">Net R:R gate for the strategy being replayed. Starts at what live trading uses: 0.5 for ORB, 2.0 for SMC. Below this a setup isn't traded.</p>
             </div>
 
             {form.strategy === 'ORB' && (
@@ -521,7 +521,7 @@ function MetricsView({ run }) {
         <Tile label="Win Rate" val={run.win_rate != null ? `${run.win_rate.toFixed(1)}%` : '—'} sub={`${run.total_opportunities} opportunities`} />
         <Tile label="Expectancy" val={run.expectancy_r != null ? `${run.expectancy_r.toFixed(2)}R` : '—'} sub="per trade" />
         <Tile label="Max Drawdown" val={run.max_drawdown_r != null ? `${run.max_drawdown_r.toFixed(2)}R` : '—'} cls="down" sub="peak to trough" />
-        <Tile label="Total P&L" val={run.total_pnl != null ? `₹${Math.round(run.total_pnl).toLocaleString()}` : '—'} cls={run.total_pnl >= 0 ? 'up' : 'down'} sub="simulated" />
+        <Tile label="Total P&L" val={money(run.total_pnl)} cls={run.total_pnl >= 0 ? 'up' : 'down'} sub="simulated" />
       </div>
     </div>
   )
@@ -605,7 +605,7 @@ function TradesView({ trades }) {
                     <td className="num">
                       {t.pnl != null ? (
                         <span className={t.pnl >= 0 ? 'up' : 'down'}>
-                          ₹{Math.round(t.pnl).toLocaleString()}
+                          {money(t.pnl)}
                         </span>
                       ) : '—'}
                     </td>
@@ -717,7 +717,7 @@ function SimComparison({ runIds, onBack }) {
                   <td key={r.id} className="num">
                     {r.metrics.total_pnl != null ? (
                       <span className={r.metrics.total_pnl >= 0 ? 'up' : 'down'}>
-                        ₹{Math.round(r.metrics.total_pnl).toLocaleString()}
+                        {money(r.metrics.total_pnl)}
                       </span>
                     ) : '—'}
                   </td>
@@ -759,7 +759,7 @@ function SimComparison({ runIds, onBack }) {
               </tr>
               <tr>
                 <td>Capital (₹)</td>
-                {runs.map(r => <td key={r.id} className="num">{r.config.capital_inr ? `₹${r.config.capital_inr.toLocaleString()}` : '—'}</td>)}
+                {runs.map(r => <td key={r.id} className="num">{r.config.capital_inr ? money(r.config.capital_inr) : '—'}</td>)}
               </tr>
             </tbody>
           </table>

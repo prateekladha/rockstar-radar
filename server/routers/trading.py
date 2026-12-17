@@ -122,6 +122,13 @@ async def place_order(request: Request, user: User = Depends(require_user),
         return JSONResponse({'error': 'Quantity must be greater than 0.'}, status_code=400)
     if entry <= 0 or (stop is not None and stop <= 0) or (target is not None and target <= 0):
         return JSONResponse({'error': 'Prices must be greater than 0.'}, status_code=400)
+    long = side == 'LONG'
+    if stop is not None and (stop >= entry if long else stop <= entry):
+        return JSONResponse({'error': f"The stop must be {'below' if long else 'above'} the entry for a "
+                                      f"{'long' if long else 'short'}."}, status_code=400)
+    if target is not None and (target <= entry if long else target >= entry):
+        return JSONResponse({'error': f"The target must be {'above' if long else 'below'} the entry for a "
+                                      f"{'long' if long else 'short'}."}, status_code=400)
     # Simulation is self-contained: paper only, no broker needed.
     sim = bool(user.sim_enabled)
     own = None
@@ -155,9 +162,16 @@ async def place_order(request: Request, user: User = Depends(require_user),
         if not stop:
             return JSONResponse({'error': 'A live order needs a stop. The app places it at the broker as '
                                  'soon as the entry fills.'}, status_code=400)
-        from ..order_engine import _account_gate, _price_map
+        from ..order_engine import _manual_positions, _fyers_held
+        if _bare(symbol) in _manual_positions(db, user) or _bare(symbol) in _fyers_held(db, user):
+            # Same rule as Confirm and the auto entries: never a second row next to a position held in FYERS outside the
+            # app (or adopted from it) - the two would net into one broker position.
+            return JSONResponse({'error': 'Not placed: you hold this stock in FYERS outside the app (or the platform '
+                                 'manages a position you placed there), so a new app order is not opened in it.'},
+                                status_code=409)
+        from ..order_engine import _account_gate, _price_map, _trading_capital
         blocked, why, _ = _account_gate(db, user, sdata, cfg,
-                                        float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0),
+                                        _trading_capital(db, user, sdata, cfg, for_loss_limit=True),
                                         _price_map(db, user))
         if blocked:   # trading stopped, daily loss limit hit, or the book is full
             return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
@@ -174,17 +188,40 @@ async def place_order(request: Request, user: User = Depends(require_user),
             return JSONResponse({'error': f'Insufficient broker balance for this live trade. Needs '
                                  f'~₹{round(cost):,} but your available balance is ₹{round(capital):,}. '
                                  'Add funds or reduce the quantity.'}, status_code=400)
-        max_risk = capital * risk_pct / 100 if risk_pct else 0
+        # Risk ceiling: the SAME intraday capital the engine sizes from (server/capital.py: one account, one
+        # capital - FYERS cash this morning less the swing share, plus today's booked P&L).
+        from ..order_engine import _effective_capital
+        intraday = _trading_capital(db, user, sdata, cfg)
+        if not intraday:
+            return JSONResponse({'error': "Today's account figure has not been read from FYERS yet (it is taken "
+                                 'once you are logged in), or no intraday capital is left after the swing '
+                                 'share. No live order is placed.'}, status_code=409)
+        intraday = _effective_capital(db, user, float(intraday), sdata, cfg)
+        from ..order_engine import _cap_qty
+        if _cap_qty(qty, entry, intraday, cfg) < qty:       # the engine's own per-position notional cap
+            return JSONResponse({'error': f'This position (₹{round(entry * qty):,}) is larger than one position may '
+                                 f'be: {cfg.get("max_position_notional_mult", 1.0)}× your intraday capital '
+                                 f'₹{round(intraday):,}. Lower the quantity.'}, status_code=400)
+        max_risk = intraday * risk_pct / 100 if risk_pct else 0
         if stop and max_risk and abs(entry - stop) * qty > max_risk + 1e-6:
             return JSONResponse({'error': f'This trade risks ₹{round(abs(entry - stop) * qty):,} — '
-                                 f'over your limit of ₹{round(max_risk):,} ({risk_pct}% of your broker '
-                                 f'balance ₹{round(capital):,}). Lower the quantity or tighten the '
+                                 f'over your limit of ₹{round(max_risk):,} ({risk_pct}% of your intraday '
+                                 f'capital ₹{round(intraday):,}). Lower the quantity or tighten the '
                                  'stop.'}, status_code=400)
         # The broker call happens BELOW, after the row is saved: an order must never exist at the broker
         # without a local row that carries its tag.
     else:
-        # Paper risk ceiling uses the user's configured capital (Settings, else config).
-        capital = float(sdata.get('capital_inr', cfg.get('capital_inr', 0)) or 0)
+        # Paper risk ceiling: the paper account's intraday slice (server/capital.py), as the engine uses.
+        from ..order_engine import _cap_qty, _effective_capital as _ec, _trading_capital as _tc
+        capital = float(_tc(db, user, sdata, cfg) or 0)
+        if capital <= 0:
+            return JSONResponse({'error': 'No intraday capital in your paper account (the swing share takes all of '
+                                 'it). Lower the swing share or raise the paper account capital.'}, status_code=409)
+        capital = _ec(db, user, capital, sdata, cfg)
+        if _cap_qty(qty, entry, capital, cfg) < qty:
+            return JSONResponse({'error': f'This position (₹{round(entry * qty):,}) is larger than one position may '
+                                 f'be: {cfg.get("max_position_notional_mult", 1.0)}× your intraday capital '
+                                 f'₹{round(capital):,}. Lower the quantity.'}, status_code=400)
         max_risk = capital * risk_pct / 100 if (capital and risk_pct) else 0
         if stop and max_risk and abs(entry - stop) * qty > max_risk + 1e-6:
             return JSONResponse({'error': f'This trade risks ₹{round(abs(entry - stop) * qty):,} — '
@@ -349,14 +386,43 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
         return n == 1
 
     already = JSONResponse({'error': 'This order was already confirmed.'}, status_code=409)
+
+    def _signal_gone():
+        """The signal must still stand, checked right before the claim: a provisional retest can be overturned
+        by its official candle seconds after the ticket was prepared. A withdrawn signal cancels the ticket; an
+        unreadable radar only refuses (try again in a moment)."""
+        if o.source not in ('auto', 'auto_smc'):
+            return None
+        from ..order_engine import _manual_positions, _signal_still_valid, _fyers_held
+        from ..watchpins import bare as _b
+        if o.mode == 'live' and (_b(o.symbol) in _manual_positions(db, user) or _b(o.symbol) in _fyers_held(db, user)):
+            # Owner's rule: never enter a stock the account holds by hand in FYERS - the two would net into one
+            # broker position. The ticket is cancelled (re-confirming later could not change that).
+            db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting').update(
+                {'status': 'cancelled', 'closed_at': datetime.utcnow(),
+                 'note': ((o.note or '') + ' [not placed: you hold this stock manually in FYERS]')[:255]},
+                synchronize_session=False)
+            db.commit()
+            return JSONResponse({'error': 'Not placed: you hold this stock manually in FYERS, so the app does not '
+                                 'trade it.'}, status_code=409)
+        ok, why_sig = _signal_still_valid(db, user, o)
+        if ok:
+            return None
+        if 'could not be checked' not in why_sig:
+            db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting').update(
+                {'status': 'cancelled', 'closed_at': datetime.utcnow(), 'exit_reason': 'withdrawn',
+                 'note': ((o.note or '') + f' [signal withdrawn before confirmation: {why_sig}]')[:255]},
+                synchronize_session=False)
+            db.commit()
+        return JSONResponse({'error': f'Not placed: {why_sig}.'}, status_code=409)
     # The same account checks the engine applies to its own entries: a ticket prepared before a stop, a loss
     # limit breach or a full book must not be fired after it.
     from radar.utils import load_config
-    from ..order_engine import _account_gate, _price_map
+    from ..order_engine import _account_gate, _price_map, _trading_capital
     _cfg = load_config()
     _sd = user_settings(user.settings.data if user.settings else None)
     blocked, why, _ = _account_gate(db, user, _sd, _cfg,
-                                    float(_sd.get('capital_inr', _cfg.get('capital_inr', 0)) or 0),
+                                    _trading_capital(db, user, _sd, _cfg, for_loss_limit=True),
                                     _price_map(db, user))
     if blocked:
         return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
@@ -372,6 +438,9 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
         err = _revalidate_live_confirm(db, user, o, app_id, token)   # stale ticket / funds / cap
         if err is not None:
             return err
+        gone = _signal_gone()
+        if gone is not None:
+            return gone
         if not _claim():
             return already
         try:
@@ -389,8 +458,12 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
             o.status = 'awaiting'            # definitely not placed: hand the ticket back for another try
             db.commit()
             return JSONResponse({'error': 'Broker rejected the order: ' + str(e)}, status_code=400)
-    elif not _claim():
-        return already
+    else:
+        gone = _signal_gone()
+        if gone is not None:
+            return gone
+        if not _claim():
+            return already
     o.note = ((o.note or '') + ' [CONFIRMED]')[:255]
     db.commit()
     return o.public()
@@ -405,9 +478,14 @@ async def skip_order(oid: int, user: User = Depends(require_user), db: Session =
         return JSONResponse({'error': 'Order not found.'}, status_code=404)
     if o.status != 'awaiting':
         return JSONResponse({'error': 'This order is not awaiting confirmation.'}, status_code=400)
-    o.status, o.closed_at = 'cancelled', datetime.utcnow()
-    o.note = ((o.note or '') + ' [SKIPPED]')[:255]
+    n = db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting').update(
+        {'status': 'cancelled', 'closed_at': datetime.utcnow(), 'exit_reason': 'skipped',
+         'note': ((o.note or '') + ' [SKIPPED]')[:255]},
+        synchronize_session=False)
     db.commit()
+    db.refresh(o)
+    if n != 1:                           # a Confirm claimed it first: it is not skipped
+        return JSONResponse({'error': 'This order was already confirmed.'}, status_code=409)
     return o.public()
 
 
@@ -436,12 +514,37 @@ def _modify_live_leg(db: Session, user: User, o: Order, *, kind: str, price: flo
                             status_code=400)
     try:
         if kind == 'stop':
-            modify_live_order(app_id, token, leg_id, order_type=3, stop_price=price, symbol=_fy_symbol(o.symbol))
+            # Use the stop's ACTUAL type at the broker: FYERS turns our SL-M into an SL-Limit (type 4), which needs
+            # both prices; a triggered stop is a plain limit and is no longer a stop to move.
+            from ..broker_orders import fetch_orderbook, modify_stop_leg, LegNotAStop
+            row = fetch_orderbook(app_id, token).get(str(leg_id))
+            try:
+                modify_stop_leg(app_id, token, leg_id, row=row, trigger=price, symbol=_fy_symbol(o.symbol))
+            except LegNotAStop:
+                return JSONResponse({'error': 'The stop has already triggered (or is not working) at the broker, so '
+                                     'it cannot be moved.'}, status_code=409)
         else:
             modify_live_order(app_id, token, leg_id, order_type=1, limit_price=price, symbol=_fy_symbol(o.symbol))
     except OrderError as e:
         return JSONResponse({'error': f'Broker rejected the {kind} change: {e}'}, status_code=400)
     return None
+
+
+@router.get('/stop-suggestion')
+def stop_suggestion(symbol: str, side: str = 'LONG', entry: float | None = None,
+                    user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """The platform's default stop for a hand-entered order (the same rule one book uses for positions placed in FYERS:
+    0.5 x the stock's 14-day daily ATR from the entry, on the losing side; 1% when the ATR is unknown). Read-only,
+    no broker call. The form recomputes it as the entry changes, from `pct`, and stops once the user edits the stop."""
+    from ..order_engine import _daily_atr_pct, _default_stop
+    side = 'SHORT' if str(side).upper() == 'SHORT' else 'LONG'
+    atr = _daily_atr_pct(db, symbol)
+    pct = round(0.5 * atr, 4) if atr else 1.0
+    out = {'symbol': _bare(symbol), 'side': side, 'pct': pct, 'atr_pct': round(atr, 4) if atr else None,
+           'how': f'0.5 x daily ATR ({atr:.2f}%)' if atr else 'ATR unknown: 1%'}
+    if entry and entry > 0:
+        out['stop'], _ = _default_stop(db, symbol, side, float(entry))
+    return out
 
 
 @router.get('/broker/health')
@@ -695,11 +798,27 @@ def working_orders(user: User = Depends(require_user), db: Session = Depends(get
             .order_by(Order.created_at.desc()).all())
     from ..order_engine import _price_map
     pm = _price_map(db, user)   # live CMP so the UI can show price vs entry on an unfilled order
-    return {'items': [o.public(last_price=pm.get(_bare(o.symbol))) for o in rows], 'total': len(rows)}
+    items = [o.public(last_price=pm.get(_bare(o.symbol))) for o in rows] + _fyers_working(user, mode, pm)
+    return {'items': items, 'total': len(items)}
+
+
+def _fyers_working(user: User, mode: str, pm: dict) -> list:
+    """One book (2026-12-16): the user's own unfilled intraday orders placed directly in FYERS, as the engine last
+    saw them - read-only rows (no edit/cancel here; they become positions once filled). Live book only."""
+    if user.sim_enabled or getattr(user, 'trading_mode', 'paper') != 'live' or (mode and mode != 'live'):
+        return []
+    try:
+        from ..broker_orders import manual_working
+        from ..order_engine import _one_book
+        if not _one_book(user):
+            return []
+        return [{**i, 'ltp': pm.get(_bare(i.get('symbol') or ''))} for i in manual_working(user.id)]
+    except Exception:
+        return []
 
 
 def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
-    """Consolidated live Trades view (pnl + open positions + working orders) in ONE call — the payload the
+    """Consolidated live Trades view (pnl + open positions + working orders + semi tickets awaiting Confirm) in ONE call — the payload the
     SSE `/api/stream?channel=trades` pushes, so the FE replaces its 5s poll with a server push. Same data
     the individual /api/pnl, /api/positions, /api/working-orders endpoints return."""
     from ..order_engine import _price_map
@@ -708,12 +827,50 @@ def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
              .order_by(Order.created_at.desc()).all())
     pend = (_scope(db.query(Order).filter_by(user_id=user.id, status='pending'), user, mode)
             .order_by(Order.created_at.desc()).all())
+    # Semi tickets waiting for Confirm ride the same push, so a new one appears without a page refresh.
+    waits = (_scope(db.query(Order).filter_by(user_id=user.id, status='awaiting'), user, mode)
+             .order_by(Order.created_at.desc()).limit(50).all())
     pos = [o.public(last_price=pm.get(_bare(o.symbol))) for o in opens]
-    wrk = [o.public(last_price=pm.get(_bare(o.symbol))) for o in pend]
-    return {'pnl': compute_pnl(db, user, mode),
+    wrk = [o.public(last_price=pm.get(_bare(o.symbol))) for o in pend] + _fyers_working(user, mode, pm)
+    return {'pnl': compute_pnl(db, user, mode), 'awaiting': {'items': [o.public() for o in waits],
+                                                             'total': len(waits)},
             'positions': {'items': pos, 'total': len(pos),
                           'running_pnl': round(sum((i['unrealized'] or 0) for i in pos), 2)},
             'working': {'items': wrk, 'total': len(wrk)}}
+
+
+def _capital_today(db: Session, user: User, mode: str = ''):
+    """Today's account capital (server/capital.py: one account, one capital) and how much of the INTRADAY
+    slice the auto-trader has in use. Read-only: live figures are the ones the order engine took this morning
+    from FYERS; no broker call here. None for practice simulation, or live before today's figure exists."""
+    try:
+        from radar.control import user_settings
+        from radar.utils import load_config
+        from .. import capital as cap_mod, order_engine as oe
+        if user.sim_enabled:
+            return None
+        live = cap_mod.account_mode(user) == 'live'
+        if mode and (mode == 'live') != live:
+            return None                     # the page is showing the other book
+        cfg = load_config()
+        sdata = user_settings(user.settings.data if user.settings else None)
+        snap = cap_mod.snapshot(db, user, cfg)
+        if snap is None or not snap.get('total'):
+            return None
+        intraday = oe._effective_capital(db, user, float(snap['intraday']), sdata, cfg)   # + today's booked P&L
+        held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
+                                      Order.status.in_(('open', 'pending')),
+                                      Order.mode == ('live' if live else 'paper')).all()
+        used = sum((o.margin_used or 0.0) for o in held)
+        slots = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
+        return {'capital': round(intraday), 'source': 'fyers' if live else 'settings',
+                'account_total': round(snap['total']), 'swing_share_pct': snap['swing_share_pct'],
+                'swing_target': round(snap['swing_target']), 'swing_value': round(snap['swing_value']),
+                'swing_reserved': round(snap['swing_reserved']),
+                'used': round(used), 'free': round(max(0.0, intraday - used)),
+                'positions': len(held), 'max_positions': slots or None}
+    except Exception:
+        return None
 
 
 def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
@@ -753,6 +910,13 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     for o in closed:
         p = o.pnl or 0                                    # NET (charges already deducted at close)
         g = o.gross_pnl if o.gross_pnl is not None else p  # pre-cost
+        if o.mode == 'live' and not (o.charges or 0) and o.exit_price is not None:
+            # A live close books FYERS's gross result (FYERS charges at the broker and its API reports no per-trade
+            # charges), so the NET view subtracts an ESTIMATE of them here - labelled as such in the UI.
+            try:
+                p = g - charges.row_charges(o, o.exit_price, rates).get('total', 0.0)   # the parts actually traded
+            except Exception:
+                pass
         ended = (not sim_ctx) and (_sess_date(o) < today or
                                    (_sess_date(o) == today and real_session_ended))
         if ended:
@@ -768,8 +932,7 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
         open_gross += (o.public(last_price=px)['unrealized'] or 0)
         if px:
             try:
-                open_charges += charges.trade_charges(o.side, o.fill_price or o.entry, px,
-                                                       o.qty, rates).get('total', 0.0)
+                open_charges += charges.row_charges(o, px, rates).get('total', 0.0)
             except Exception:
                 pass
     wins = [o for o in closed if (o.pnl or 0) > 0]
@@ -784,7 +947,8 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             broker_pnl = broker_pnl_cached(own.app_id)
     except Exception:
         broker_pnl = None
-    return {'realised': round(realised, 2), 'running_pnl': round(today_closed + open_gross, 2),
+    return {'capital': _capital_today(db, user, mode),
+            'realised': round(realised, 2), 'running_pnl': round(today_closed + open_gross, 2),
             'running_pnl_gross': round(today_closed_gross + open_gross, 2),
             'running_pnl_net': round(today_closed + open_gross - open_charges, 2),
             'broker_pnl': broker_pnl,

@@ -59,6 +59,7 @@ class SimulationController:
         # otherwise the engine KeyErrors on the first key the sim subset omits.
         sim_overrides = json.loads(sim_run.config) if sim_run.config else {}
         self.config = {**load_config(), **(sim_overrides or {})}
+        self._sim_overrides = dict(sim_overrides or {})      # what THIS run asked for (vs. product defaults)
         self.current_time = None
         self.session_date = datetime.fromisoformat(sim_run.start_date).date()
         # Width of a replayed bar. The engine only acts on a candle once the wall clock has passed the
@@ -378,6 +379,7 @@ class SimulationController:
             self.engine.process_tick(symbol, Tick(symbol=symbol, price=bar_data.close, time=bar_close))
         opps = [self._smc_opp_to_dict(o) for o in self.engine.get_opportunities()]
         self._record_opportunities_smc(opps)
+        self._retarget_open_smc(opps)          # production order: re-aim open positions, then new entries
         self._execute_auto_trades_smc(opps)
         self._process_exits(bars_at_time)
 
@@ -392,10 +394,41 @@ class SimulationController:
             'zone': opp.zone.zone_type if opp.zone else None,
             'trade': opp.trade,     # {side, entry, stop, target, rr, in_fresh_ob} or None
             'confluence': opp.confluence,
+            # the swing levels the production dynamic target falls back to (as /api/smc-state publishes them)
+            'strong_high': opp.strong_high, 'strong_low': opp.strong_low,
+            'weak_high': opp.weak_high, 'weak_low': opp.weak_low,
             'structure_break': ({'type': opp.recent_structure.structure_type, 'bias': opp.recent_structure.bias,
                                  'level': opp.recent_structure.level, 'time': opp.recent_structure.time.isoformat(),
                                  'internal': bool(opp.recent_structure.internal)} if opp.recent_structure else None),
         }
+
+    def _retarget_open_smc(self, opps: list):
+        """Production's moving SMC target (order_engine._auto_trade_smc, flag smc_dynamic_target), on the
+        replay: every open SMC position is re-aimed at the stock's CURRENT plan target (else its nearest
+        swing in profit), never nearer than smc_dynamic_target_min_rr x the risk. A "let winners run"
+        position (opened with no target) therefore gets a target on the next bar, exactly as it does live.
+        Uses production's own two functions so the rule cannot drift."""
+        if not bool(self.config.get('smc_dynamic_target', False)) or not self.open_orders:
+            return
+        from .order_engine import _floor_dyn_target, _smc_dyn_target
+        try:
+            min_rr_dyn = float(self.config.get('smc_dynamic_target_min_rr', 1.0) or 0)
+        except (TypeError, ValueError):
+            min_rr_dyn = 1.0
+        opp_by = {o.get('symbol'): o for o in opps}
+        changed = False
+        for symbol, order in self.open_orders.items():
+            if order.source != 'auto_smc' or order.status != 'open':
+                continue
+            o, ref = opp_by.get(symbol), order.entry
+            nt = _smc_dyn_target(o, order.side, ref) if (o and ref) else None
+            if nt and order.stop and min_rr_dyn:
+                nt = _floor_dyn_target(ref, order.stop, order.side, nt, min_rr_dyn)
+            if nt and order.target != nt and ((order.side == 'LONG' and nt > ref) or (order.side == 'SHORT' and nt < ref)):
+                order.target = nt
+                changed = True
+        if changed:
+            self.db.commit()
 
     def _record_opportunities_smc(self, opps: list):
         """Journal SMC opportunities that carry a trade plan — one row per (symbol, side), best score.
@@ -453,11 +486,17 @@ class SimulationController:
             min_score = int(self.config.get('auto_trade_smc_min_score', 80) or 80)
         except (TypeError, ValueError):
             min_score = 80
-        min_rr = float(self.config.get('smc_min_net_reward_risk', 2.0) or 2.0)    # as production
+        # SMC has its own minimum (production: smc_min_net_reward_risk). A run that set only the
+        # Simulation page's reward-to-risk field means it for the strategy being replayed, so that value
+        # applies here too unless the run names the SMC key itself.
+        ov = self._sim_overrides
+        min_rr = float(ov.get('smc_min_net_reward_risk', ov.get('min_net_reward_risk',
+                       self.config.get('smc_min_net_reward_risk', 2.0))) or 2.0)
         enforce_rr = bool(self.config.get('smc_enforce_min_rr', True))
         runner = bool(self.config.get('smc_runner_target', False))
         capital = self.config.get('capital_inr', 100000)
-        risk_pct = self.config.get('risk_pct', 1.0)
+        from .order_engine import _smc_risk_pct                 # SMC's own (smaller) risk, as production
+        risk_pct = _smc_risk_pct(self.config, {})      # 0 means no SMC trades, as before
         max_risk = capital * risk_pct / 100
         if not max_risk:
             return

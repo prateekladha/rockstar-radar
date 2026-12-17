@@ -1123,6 +1123,11 @@ class SMCEngine:
                 return
 
             state = self.states[symbol]
+            if state.candles and candle.at <= state.candles[-1].at:
+                # Already holds this bar (or a later one) - e.g. a late start merged the official copy of the
+                # bar in progress at the start before its live copy was flushed. Keep the official one; a
+                # second copy with the same time would corrupt swing and structure detection.
+                return
 
             # Add candle to history
             state.candles.append(candle)

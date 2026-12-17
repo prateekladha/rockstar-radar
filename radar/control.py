@@ -74,10 +74,16 @@ EDITABLE_CONFIG = {
     'smc_faithful_detectors': ('bool', None, None),
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0.1, 10),
+    'smc_risk_pct': ('num', 0.1, 10),      # SMC's own risk per trade (ORB uses risk_pct)
     # Account-level safety net (all OFF at 0/false). trading_halted = manual kill switch (block new auto
     # entries). daily_max_loss_pct = halt+FLATTEN when the day's net P&L crosses -X% of capital.
     # max_concurrent_positions / max_trades_per_day / consecutive_loss_pause = portfolio caps.
     'trading_halted': ('bool', None, None),
+    # Two-way sync ("one book"): adopt, protect and square off intraday positions the user places in the FYERS app.
+    'fyers_one_book': ('bool', None, None),
+    # Two-way sync: is the user's own stop-loss order in FYERS taken as an adopted position's stop ('stop'), or never
+    # ('entry': it may be their entry for a reversal)?
+    'fyers_opposite_stop_rule': ('choice', ('stop', 'entry'), None),
     'daily_max_loss_pct': ('num', 0.5, 20),   # 0 (= off) is not accepted: the kill switch always exists
     'max_concurrent_positions': ('int', 1, 100),
     'max_trades_per_day': ('int', 0, 1000),
@@ -97,6 +103,11 @@ EDITABLE_CONFIG = {
     'smc_exec_mode': ('choice', ('manual', 'semi', 'auto'), None),
     # Cap deployed capital to this % of the broker's ACTUAL available funds (live funds gate). 100 = no cap.
     'max_broker_capital_pct': ('num', 1, 100),
+    # Swing (multi-day DELIVERY) trading out of the SAME account (server/capital.py: one account, one
+    # capital). swing_share_pct = the share of the account swing aims to hold; intraday trades with the cash
+    # left. manual = no orders (default); semi = orders prepared, you confirm; auto = placed for you.
+    'swing_share_pct': ('num', 0, 100),
+    'swing_exec_mode': ('choice', ('manual', 'semi', 'auto'), None),
     # (auto_trade_smc_min_score removed from the UI 2026-12-03 — with the Level Engine ON, SMC enters on
     #  OB-tap/sweep + R:R, not the score, so this gate did nothing. Kept in config.json for LE-off fallback.)
     'auto_trade_smc_atr_stop_mult': ('float', 0.5, 5.0),
@@ -169,6 +180,7 @@ EDITABLE_CONFIG = {
 USER_SETTINGS = (
     'capital_inr',               # rupees the engine may size against
     'risk_pct',                  # % of capital lost if one trade hits its stop
+    'smc_risk_pct',              # the same, for SMC trades (kept smaller: SMC has no proven edge)
     'daily_max_loss_pct',        # kill switch: flatten + stop for the day at this loss
     'max_concurrent_positions',  # open positions at once
     'max_broker_capital_pct',    # live only: share of the broker balance that may be blocked as margin
@@ -177,8 +189,16 @@ USER_SETTINGS = (
     'new_trade_cutoff',          # no new entries after this time
     'square_off_time',           # everything is closed at this time
     'trading_halted',            # manual stop switch
+    'fyers_one_book',            # two-way sync: manage intraday trades placed directly in FYERS
+    'fyers_opposite_stop_rule',  # two-way sync: is the user's own FYERS stop-loss order a position's stop? stop | entry
+    'swing_share_pct',           # swing: share of the ONE account it aims to hold (%)
+    'swing_exec_mode',           # swing: manual | semi | auto
 )
 USER_EDITABLE = frozenset(USER_SETTINGS)
+# Settings that exist ONLY per user: the global (admin) config writer refuses them, so no config change can
+# switch swing trading on - or give it a share of anyone's account - for users who never chose. server/swing_orders.py reads the
+# mode only from the user's own saved settings (missing = manual).
+USER_ONLY = frozenset({'swing_exec_mode', 'swing_share_pct'})
 # Per-user state that is not strategy configuration (kept as-is in settings.data).
 USER_STATE_KEYS = frozenset({'sim_speed', 'universe_index', 'session', 'opportunities'})
 
@@ -201,7 +221,7 @@ def validate_config_patch(patch: dict, allowed_keys=None) -> dict:
     the type metadata always comes from EDITABLE_CONFIG. Returns cleaned values; raises ControlError on
     unknown/protected key / wrong type / out-of-range. Shared by the global config writer and per-user
     settings."""
-    allowed = allowed_keys if allowed_keys is not None else EDITABLE_CONFIG
+    allowed = allowed_keys if allowed_keys is not None else (set(EDITABLE_CONFIG) - USER_ONLY)
     cleaned = {}
     for key, value in patch.items():
         if key not in allowed or key not in EDITABLE_CONFIG:
@@ -275,7 +295,7 @@ class ControlCenter:
 
     def editable_config(self) -> dict:
         cfg = self.get_config()
-        return {k: cfg.get(k) for k in EDITABLE_CONFIG}
+        return {k: cfg.get(k) for k in EDITABLE_CONFIG if k not in USER_ONLY}
 
     def update_config(self, patch: dict) -> dict:
         cfg = self.get_config()

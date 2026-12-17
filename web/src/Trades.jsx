@@ -1,12 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { api, fmt, bare, fmtDateTime } from './api.js'
+import { api, fmt, bare, fmtDateTime, money } from './api.js'
 import { Pager } from './Watchlist.jsx'
 import { Select, SearchInput, label, useNewRowHighlight } from './ui.jsx'
 import { useViewMode } from './viewmode.js'
 import { useStream } from './stream.js'
 import Chart from './Chart.jsx'
 
-const money = (x) => (x == null ? '—' : (x < 0 ? '-₹' : '₹') + Math.abs(Math.round(x)).toLocaleString('en-IN'))
 // Price-vs-your-levels view for a working/open order: entry (or fill), stop, target.
 const orderLevels = (o) => ({ entry: o.fill_price != null ? o.fill_price : o.entry, stop: o.stop, target: o.target })
 // The session an order belongs to (IST date), so the chart of an older trade shows THAT day, not today.
@@ -30,14 +29,18 @@ export default function Trades() {
   const prevPosIds = useRef(new Set())   // open-position ids seen last poll — to detect a close
   const loadOrdersRef = useRef()         // always the latest loadOrders (current filters/page)
 
+  const [awaiting, setAwaiting] = useState([])
+  const halt = useTradingHalt()
+  const [lastBroker, setLastBroker] = useState(null)   // last FYERS P&L shown: never blink it away between refreshes
   const mode = useViewMode()   // global Paper/Actual toggle — scopes every number on this page
   // Self-updating via SSE push (/api/stream?channel=trades): running P&L and auto fills/closes show up on
   // their own. applySnap renders one consolidated {pnl, positions, working} snapshot.
   const applySnap = (snap) => {
-    if (snap.pnl) setPnl(snap.pnl)
+    if (snap.pnl) { setPnl(snap.pnl); if (snap.pnl.broker_pnl) setLastBroker(snap.pnl.broker_pnl) }
     const items = (snap.positions && snap.positions.items) || []
     setPositions(items)
     if (snap.working) setWorking(snap.working.items || [])
+    if (snap.awaiting) setAwaiting(snap.awaiting.items || [])   // semi tickets arrive with the live push
     // A position that disappeared since the last snapshot just closed (auto-exit, stop/target, square-off,
     // or a manual Close) → its row is now in Order history. Refresh history (current filters/page via ref).
     const ids = new Set(items.map(o => o.id))
@@ -52,13 +55,13 @@ export default function Trades() {
       api('/api/pnl?mode=' + mode), api('/api/positions?mode=' + mode),
       api('/api/working-orders?mode=' + mode)])
     applySnap({ pnl: pnlR, positions: posR, working: wrkR })
+    loadAwaiting()                       // the polling fallback keeps semi tickets current too
   }
   const loadOrders = async () => {
     const p = new URLSearchParams({ ...f, sort, mode, page, page_size: 10 })
     setOrders(await api('/api/orders?' + p.toString()))
   }
   loadOrdersRef.current = loadOrders
-  const [awaiting, setAwaiting] = useState([])
   const [awaitMsg, setAwaitMsg] = useState('')   // stale-ticket / funds / cap errors from confirm
   const loadAwaiting = async () => {
     try {
@@ -71,6 +74,7 @@ export default function Trades() {
     const load = () => api('/api/broker/health').then(setBrokerHealth).catch(() => {})
     load(); const t = setInterval(load, 15000); return () => clearInterval(t)
   }, [])
+  useEffect(() => { setLastBroker(null) }, [mode])                 // the other book: start clean
   useEffect(() => { refreshLive() }, [mode])                        // instant first paint
   useStream('trades', mode, applySnap, { fallback: refreshLive })   // then live server push (SSE)
   useEffect(() => { const t = setTimeout(loadOrders, 250); return () => clearTimeout(t) }, [f, sort, page, mode])
@@ -115,6 +119,7 @@ export default function Trades() {
 
   return (
     <div>
+      <TradingSwitch {...halt} />
       {brokerHealth && brokerHealth.state === 'open' && (
         <div className="banner err" style={{ marginBottom: 12 }}>
           ⚠️ Broker connection paused ({brokerHealth.reason || 'repeated errors'}) — new auto entries are
@@ -127,19 +132,45 @@ export default function Trades() {
           FYERS responding slowly/erroring — retrying. Trading continues; watch for the paused banner.
         </div>
       )}
-      {pnl.broker_pnl && (
-        <div className="banner ok" style={{ marginBottom: 12 }}>
-          <b>Broker (FYERS) P&L</b> — realised {money(pnl.broker_pnl.realized)} · unrealised {money(pnl.broker_pnl.unrealized)} ·
-          total <b>{money(pnl.broker_pnl.total)}</b> <span className="dim">(straight from your broker positions)</span>
-        </div>
-      )}
+      {(pnl.broker_pnl || lastBroker) && (() => {
+        const b = pnl.broker_pnl || lastBroker
+        const asOf = b.as_of ? new Date(b.as_of + 'Z').toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : null
+        const eq = b.eq_realized != null                  // cash-equity intraday figures (newer snapshots)
+        const re = eq ? b.eq_realized : b.realized, un = eq ? b.eq_unrealized : b.unrealized
+        const to = eq ? (b.eq_realized + b.eq_unrealized) : b.total
+        return (
+          <div className="banner ok" style={{ marginBottom: 12 }}>
+            <b>FYERS account P&L (authoritative)</b> — realised {money(re)} · unrealised {money(un)} ·
+            total <b>{money(to)}</b>{asOf && <span className="dim"> (as of {asOf} IST{b.as_of && (Date.now() - new Date(b.as_of + 'Z').getTime()) > 15 * 60000 ? ' — older than 15 minutes' : ''})</span>}
+            <span className="dim"> · FYERS's own figures for your intraday equity positions, including trades you placed
+              in the FYERS app; before charges. The tiles below are the app's trades only, priced from FYERS's fills.
+              Charges are an estimate: FYERS does not report charges per trade through its API (your contract note
+              has the exact figure). Swing delivery holdings are not included.</span>
+          </div>)
+      })()}
       <div className="kpis k5">
         <div className="kpi"><div className="label">Realised P&L</div><div className="val" style={{ color: pnl.realised >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.realised)}</div><div className="sub">booked · ended sessions</div></div>
         <div className="kpi live"><div className="label">Gross P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_gross ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_gross ?? pnl.running_pnl)}</div><div className="sub">{pnl.sim ? 'practice' : 'this session'} · before charges</div></div>
-        <div className="kpi live"><div className="label">Net P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_net ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_net ?? pnl.running_pnl)}</div><div className="sub">{pnl.open} open · after charges</div></div>
+        <div className="kpi live"><div className="label">Net P&L <span className="livedot" /></div><div className="val" style={{ color: (pnl.running_pnl_net ?? pnl.running_pnl) >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' }}>{money(pnl.running_pnl_net ?? pnl.running_pnl)}</div><div className="sub">{pnl.open} open · after charges{mode === 'live' ? ' (estimated)' : ''}</div></div>
         <div className="kpi accent"><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub">{pnl.wins} winners</div></div>
         <div className="kpi"><div className="label">Working</div><div className="val">{pnl.working}</div><div className="sub">orders not yet filled</div></div>
       </div>
+      {pnl.capital && (
+        <div className="capbar" title="Margin is what the broker would block for each auto trade. A new auto trade is opened only if its margin fits in the free amount.">
+          <div className="capbar-top">
+            <span><b>{money(pnl.capital.free)}</b> free for new trades today</span>
+            <span className="muted">{money(pnl.capital.used)} in use of {money(pnl.capital.capital)} intraday capital
+              {pnl.capital.max_positions ? ` · ${pnl.capital.positions} of ${pnl.capital.max_positions} positions` : ''}</span>
+          </div>
+          <div className="capbar-acct muted">
+            Account {money(pnl.capital.account_total)} ({pnl.capital.source === 'fyers' ? 'FYERS, this morning' : 'paper'})
+            {pnl.capital.swing_share_pct > 0
+              ? ` · swing share ${pnl.capital.swing_share_pct}%: target ${money(pnl.capital.swing_target)}, held ${money(pnl.capital.swing_value)}, cash kept for swing ${money(pnl.capital.swing_reserved)}`
+              : ' · no swing share: all of it is intraday capital'}
+          </div>
+          <div className="capbar-track"><div className="capbar-fill" style={{ width: Math.min(100, 100 * pnl.capital.used / (pnl.capital.capital || 1)) + '%' }} /></div>
+        </div>
+      )}
 
       {awaiting.length > 0 && (
         <div className="panel" style={{ marginBottom: 16 }}>
@@ -148,16 +179,19 @@ export default function Trades() {
           {awaitMsg && <div className="banner err" style={{ margin: '0 0 12px' }}>{awaitMsg}</div>}
           <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
             <table>
-              <thead><tr><th>Symbol</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
+              <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
                 <th className="num">Stop</th><th className="num">Target</th><th></th></tr></thead>
               <tbody>
                 {awaiting.map(o => <tr key={o.id}>
-                  <td>{o.symbol}</td><td><span className={'chip ' + (o.side === 'LONG' ? 'CONFIRMED' : 'SHORT')}>{o.side}</span></td>
-                  <td className="num">{o.qty}</td><td className="num">{o.entry}</td>
-                  <td className="num">{o.stop}</td><td className="num">{o.target ?? '—'}</td>
+                  <td className="sym-cell">{bare(o.symbol)}</td><td><SourceTag src={o.source} /></td>
+                  <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
+                  <td className="num">{o.qty}</td><td className="num">{fmt(o.entry)}</td>
+                  <td className="num">{fmt(o.stop)}</td><td className="num">{o.target != null ? fmt(o.target) : '—'}</td>
                   <td><div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                    <button className="btn primary" onClick={() => confirmOrder(o.id)}>Confirm</button>
-                    <button className="btn" onClick={() => skipOrder(o.id)}>Skip</button></div></td>
+                    <button className="btn primary" disabled={!!halt.halted} title={halt.halted ? 'Trading is stopped' : undefined}
+                      onClick={() => confirmOrder(o.id)}>Confirm</button>
+                    <button className="btn" onClick={() => skipOrder(o.id)}>Skip</button>
+                    <button className="btn" onClick={() => setChartFor(o)}>Chart</button></div></td>
                 </tr>)}
               </tbody>
             </table>
@@ -173,7 +207,22 @@ export default function Trades() {
               <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
                 <th className="num">CMP</th><th className="num">Stop</th><th className="num">Target</th><th>Mode</th><th></th></tr></thead>
               <tbody>
-                {working.map(o => (
+                {working.map(o => o.readonly ? (
+                  <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
+                    <td><SourceTag src="fyers" /></td>
+                    <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
+                    <td className="num">{o.qty}</td>
+                    <td className="num">{o.entry != null && o.entry !== 0 ? fmt(o.entry) : o.type}</td>
+                    <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
+                    <td className="num">{o.stop_price ? fmt(o.stop_price) : '—'}</td>
+                    <td className="num">—</td>
+                    <td><span className="chip WATCH" title={o.kind === 'exit'
+                      ? 'Your own exit order in the FYERS app for a position the platform manages. Change or cancel it there; the platform\'s stop and target cover only what it does not.'
+                      : 'Placed in the FYERS app. Change or cancel it there; once it fills, the platform manages the position.'}>
+                      {o.kind === 'exit' ? 'FYERS exit order' : 'Placed in FYERS'}</span></td>
+                    <td className="num"><div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                      <button className="btn" onClick={() => setChartFor(o)}>Chart</button></div></td></tr>
+                ) : (
                   <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
                     <td><SourceTag src={o.source} /></td>
                     <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
@@ -207,7 +256,9 @@ export default function Trades() {
             <tbody>
               {positions.length ? positions.map(o => (
                 <tr key={o.id} className={hotPos.has(o.id) ? 'row-new' : undefined}><td className="sym-cell">{bare(o.symbol)}</td>
-                  <td><SourceTag src={o.source} /></td>
+                  <td><SourceTag src={o.source} />{o.source !== 'fyers' && (o.note || '').includes('FYERS-PLACED QTY') &&
+                    <span title="Includes shares you added in the FYERS app; the stop and target cover all of them"
+                      style={{ marginLeft: 4, fontSize: 10, fontWeight: 700, color: '#c39bff' }}>+FYERS</span>}</td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td><td className="num">{fmt(o.fill_price != null ? o.fill_price : o.entry)}</td>
                   <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
@@ -325,6 +376,7 @@ const SOURCE_META = {
   auto: { lbl: 'ORB', color: '#e9c46a', tip: 'Auto-traded by the ORB radar' },
   signal: { lbl: 'Signal', color: '#48d3a4', tip: 'You placed this from a radar signal' },
   manual: { lbl: 'Manual', color: '#93a0b6', tip: 'You placed this manually' },
+  fyers: { lbl: 'FYERS', color: '#c39bff', tip: 'Placed directly in the FYERS app; managed by the platform (stop, square-off, loss limit)' },
 }
 const SourceTag = ({ src }) => {
   const m = SOURCE_META[src] || SOURCE_META.manual
@@ -346,7 +398,45 @@ function NumField({ lbl, ph, value, bad, onChange, onBlur }) {
       <label>{lbl}</label>
       <input inputMode="decimal" className={bad ? 'input-bad' : ''} value={value}
         onChange={e => onChange(e.target.value.replace(/[^\d.]/g, ''))} onBlur={onBlur} placeholder={ph} />
-      {bad && <div className="err-txt">{bad}</div>}
+      {typeof bad === 'string' && bad && <div className="err-txt">{bad}</div>}
+    </div>
+  )
+}
+
+// The manual kill switch (the user's own `trading_halted` setting, also on My settings): stops NEW trades only.
+function useTradingHalt() {
+  const [halted, setHalted] = useState(null)
+  const [loadErr, setLoadErr] = useState('')
+  const load = () => api('/api/settings').then(r => { setHalted(!!r.trading_halted); setLoadErr('') })
+    .catch(e => setLoadErr(e.message || 'could not load'))
+  useEffect(() => { load(); const t = setInterval(load, 30000); return () => clearInterval(t) }, [])
+  return { halted, setHalted, loadErr, reload: load }
+}
+
+function TradingSwitch({ halted, setHalted, loadErr, reload }) {
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  if (halted === null) return loadErr ? (
+    <div className="banner err" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+      <span style={{ flex: 1 }}>Could not load the trading switch ({loadErr}). You can also stop trading from My settings.</span>
+      <button className="btn" onClick={reload}>Retry</button>
+    </div>) : null
+  const flip = async () => {
+    setBusy(true); setErr('')
+    try {
+      const r = await api('/api/settings', { method: 'PATCH', body: { trading_halted: !halted } })
+      setHalted(r && r.trading_halted != null ? !!r.trading_halted : !halted)
+    } catch (e) { setErr(e.message) } finally { setBusy(false) }
+  }
+  return (
+    <div className={'banner ' + (halted ? 'err' : 'ok')} style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+      <span style={{ flex: 1 }}>{halted
+        ? <><b>Trading is STOPPED.</b> The app opens no new trades: no auto entries, no Confirm, and live orders from this page are refused. Open positions keep their stops and are squared off as usual.</>
+        : <><b>Your trading switch is on.</b> Stop it any time: open positions stay protected. (The daily loss limit and
+          the other safety limits can still pause new trades on their own.)</>}
+        {err && <span className="err-txt"> {err}</span>}</span>
+      <button className={'btn ' + (halted ? 'primary' : 'danger')} disabled={busy} onClick={flip}>
+        {busy ? '…' : halted ? 'Resume trading' : 'Stop trading'}</button>
     </div>
   )
 }
@@ -356,12 +446,30 @@ export function PlaceOrder({ preset, onClose, onDone }) {
     qty: preset?.qty ? String(preset.qty) : '', entry: preset?.entry != null ? String(preset.entry) : '',
     stop: preset?.stop != null ? String(preset.stop) : '', target: preset?.target != null ? String(preset.target) : '' })
   const [touched, setTouched] = useState({})
+  // Suggested stop (the platform's default-stop rule): filled in from the entry until the user types their own stop.
+  const [stopAuto, setStopAuto] = useState(!(preset && preset.stop != null))
+  const [stopHow, setStopHow] = useState('')
   const [mode, setMode] = useState('paper')   // read-only; set at household level by the admin
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   useEffect(() => { api('/api/me').then(m => setMode(m?.sim_enabled ? 'paper' : (m?.trading_mode || 'paper'))).catch(() => {}) }, [])
   const set = (k, v) => setO(prev => ({ ...prev, [k]: v }))
   const mark = (k) => setTouched(prev => ({ ...prev, [k]: true }))
+  useEffect(() => {
+    if (!stopAuto) return
+    // The stock, side or entry changed: the old suggestion no longer applies - clear it at once, so a stale stop (e.g.
+    // a long's stop after switching to short) can never be submitted while the new one is on its way.
+    set('stop', ''); setStopHow('')
+    const e = Number(o.entry)
+    if (!o.symbol.trim() || !(e > 0)) return
+    let live = true
+    const t = setTimeout(() => {
+      api('/api/stop-suggestion?' + new URLSearchParams({ symbol: o.symbol, side: o.side, entry: String(e) }))
+        .then(r => { if (!live) return; if (r && r.stop) { set('stop', String(r.stop)); setStopHow(r.how || '') } else setStopAuto(false) })
+        .catch(() => { if (live) { setStopHow(''); setStopAuto(false) } })   // no suggestion: the user types the stop
+    }, 300)
+    return () => { live = false; clearTimeout(t) }
+  }, [o.symbol, o.side, o.entry, stopAuto])
 
   const isNum = (v) => v !== '' && !isNaN(Number(v))
   const errs = {
@@ -371,8 +479,20 @@ export function PlaceOrder({ preset, onClose, onDone }) {
     stop: o.stop !== '' && (!isNum(o.stop) || Number(o.stop) <= 0) ? 'Must be a price > 0' : '',
     target: o.target !== '' && (!isNum(o.target) || Number(o.target) <= 0) ? 'Must be a price > 0' : '',
   }
-  const valid = !errs.symbol && !errs.qty && !errs.entry && !errs.stop && !errs.target
+  // Which side of the entry the stop and target must be on - checked whether or not a target is entered.
+  const eN = Number(o.entry), long = o.side === 'LONG'
+  const sideErr = {
+    stop: isNum(o.stop) && eN > 0 && Number(o.stop) > 0 && (long ? Number(o.stop) >= eN : Number(o.stop) <= eN)
+      ? `The stop must be ${long ? 'below' : 'above'} the entry for a ${long ? 'long' : 'short'}.` : '',
+    target: isNum(o.target) && eN > 0 && Number(o.target) > 0 && (long ? Number(o.target) <= eN : Number(o.target) >= eN)
+      ? `The target must be ${long ? 'above' : 'below'} the entry for a ${long ? 'long' : 'short'}.` : '',
+  }
   const live = mode === 'live'
+  // The suggested stop is on its way (auto-fill on, stock + entry set, stop still empty): wait for it rather than send
+  // an order without one. A live order always needs a stop.
+  const stopPending = stopAuto && o.stop === '' && !!o.symbol.trim() && eN > 0
+  const valid = !errs.symbol && !errs.qty && !errs.entry && !errs.stop && !errs.target && !sideErr.stop && !sideErr.target
+    && !stopPending && !(live && o.stop === '')
 
   const submit = async () => {
     setTouched({ symbol: 1, qty: 1, entry: 1, stop: 1, target: 1 })
@@ -401,11 +521,25 @@ export function PlaceOrder({ preset, onClose, onDone }) {
           </div>
           <div className="row">
             <NumField lbl="Entry" ph="price" value={o.entry} bad={tb('entry')} onChange={v => set('entry', v)} onBlur={() => mark('entry')} />
-            <NumField lbl="Stop" ph="price" value={o.stop} bad={tb('stop')} onChange={v => set('stop', v)} onBlur={() => mark('stop')} />
+            <NumField lbl="Stop" ph={stopPending ? 'suggesting…' : 'price'} value={o.stop} bad={tb('stop') || !!sideErr.stop} onChange={v => { setStopAuto(false); set('stop', v) }} onBlur={() => mark('stop')} />
             <NumField lbl="Target" ph="price" value={o.target} bad={tb('target')} onChange={v => set('target', v)} onBlur={() => mark('target')} />
           </div>
+          {sideErr.stop && <p className="err-txt" style={{ marginTop: -4 }}>{sideErr.stop}</p>}
+          {live && !stopAuto && o.stop === '' && <p className="err-txt" style={{ marginTop: -4 }}>Enter a stop: a live order needs one.</p>}
+          {sideErr.target && <p className="err-txt" style={{ marginTop: -4 }}>{sideErr.target}</p>}
+          {(() => {   // reward-to-risk of what is entered (the target never moves the stop)
+            const e = Number(o.entry), st = Number(o.stop), t = Number(o.target)
+            if (!(e > 0 && st > 0 && t > 0)) return null
+            const risk = long ? e - st : st - e, reward = long ? t - e : e - t
+            if (!(risk > 0) || !(reward > 0)) return null
+            return <p className="note" style={{ marginTop: -4 }}>Reward-to-risk <b>{(reward / risk).toFixed(2)} : 1</b> (before charges).</p>
+          })()}
+          {stopAuto && stopHow
+            ? <p className="note" style={{ marginTop: -4 }}>Stop suggested: {stopHow} from the entry. Type your own to override.</p>
+            : !stopAuto && !(preset && preset.stop != null) &&
+              <p className="note" style={{ marginTop: -4 }}><a href="#" onClick={e => { e.preventDefault(); setStopHow(''); setStopAuto(true) }}>Use the suggested stop</a></p>}
           {live
-            ? <div className="banner warn">⚠️ <strong>Live mode</strong> (set by your admin) — this places a <strong>real order on your broker</strong>. Needs today's broker login; capital & risk are checked against your broker balance.</div>
+            ? <div className="banner warn">⚠️ <strong>Live mode</strong> (set by your admin) — this places a <strong>real order on your broker</strong>. Needs today's broker login. Risk and position size are checked against your intraday capital (your FYERS cash this morning, less the swing share); the cost must also fit your FYERS available balance.</div>
             : <div className="banner">📝 <strong>Paper mode</strong> (set by your admin) — simulated against the live feed. Fills, exits and P&L are tracked, no real money.</div>}
           <button className={'btn btn-lg ' + (live ? 'good' : 'primary')} style={{ width: '100%', justifyContent: 'center', marginTop: 4 }}
             disabled={busy || !valid} onClick={submit}>{busy ? 'Placing…' : (live ? 'Place LIVE order' : 'Place paper order')}</button>
@@ -424,7 +558,8 @@ export function SymbolSearch({ value, onPick }) {
   useEffect(() => { setQ(value || '') }, [value])
   useEffect(() => {
     const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false) }
-    document.addEventListener('click', close); return () => document.removeEventListener('click', close)
+    // Capture phase: a modal stops click propagation, which kept this list open over the form's other fields.
+    document.addEventListener('click', close, true); return () => document.removeEventListener('click', close, true)
   }, [])
   useEffect(() => {
     if (!q || q.length < 2) { setOpts([]); return }

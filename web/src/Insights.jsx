@@ -1,8 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { api, bare } from './api.js'
+import { api, bare, money } from './api.js'
 import { useViewMode } from './viewmode.js'
 
-const money = (x) => (x == null ? '—' : (x < 0 ? '-₹' : '₹') + Math.abs(Math.round(x)).toLocaleString('en-IN'))
 
 function ChartToggle({ v, set }) {
   return (
