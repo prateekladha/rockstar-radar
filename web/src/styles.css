@@ -427,3 +427,4 @@ tbody td.smc-note{white-space:normal;min-width:280px;max-width:360px;font-size:1
 .fydetail .planrow{flex-wrap:wrap}.fydetail .pk{min-width:130px}.fydetail .pv{min-width:0;overflow-wrap:anywhere}
 .fytable tbody tr.open td{background:#101829}
 @media(max-width:480px){.kpi .sub{white-space:normal;overflow:visible;line-height:1.4}}
+.srcchip{white-space:nowrap}

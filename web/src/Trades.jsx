@@ -36,7 +36,8 @@ export default function Trades() {
   // Self-updating via SSE push (/api/stream?channel=trades): running P&L and auto fills/closes show up on
   // their own. applySnap renders one consolidated {pnl, positions, working} snapshot.
   const applySnap = (snap) => {
-    if (snap.pnl) { setPnl(snap.pnl); if (snap.pnl.broker_pnl) setLastBroker(snap.pnl.broker_pnl) }
+    // (the kept figure remembers which SESSION it is for: it must never be shown for another one)
+    if (snap.pnl) { setPnl(snap.pnl); if (snap.pnl.broker_pnl) setLastBroker({ ...snap.pnl.broker_pnl, _session: snap.pnl.session_day }) }
     const items = (snap.positions && snap.positions.items) || []
     setPositions(items)
     if (snap.working) setWorking(snap.working.items || [])
@@ -134,12 +135,14 @@ export default function Trades() {
       )}
       {(() => {
         // LIVE (owner's rule): FYERS's account figures are THE numbers; the app's own trades are a part of them.
-        // A figure kept from an earlier poll is used only if it is TODAY's (IST): yesterday's must never show as today.
-        const istDay = (iso) => iso ? new Date(iso + 'Z').toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : null
-        const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
-        const b0 = pnl.broker_pnl || lastBroker
-        const b = b0 && (!b0.as_of || istDay(b0.as_of) === todayIst) ? b0 : null
+        // The page is about the current SESSION (pnl.session_day): the last trading day until the next one opens, so
+        // after midnight, before the open and at weekends it still shows the session that just traded.
+        // A figure kept from an earlier poll is used only for the session it was read for.
+        const b = pnl.broker_pnl || (lastBroker && lastBroker._session === pnl.session_day ? lastBroker : null)
         const ink = (v) => ({ color: v >= 0 ? 'var(--long-ink)' : 'var(--short-ink)' })
+        const past = pnl.live_view && pnl.session_is_today === false && pnl.session_day     // not today's session
+        const sess = past ? new Date(pnl.session_day + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }) : null
+        const when = past ? `· ${sess} session` : 'today'                // "Realised today" / "Realised · 17 Dec session"
         const tail = (
           <>
             <div className="kpi accent"><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub">{pnl.wins} winners{pnl.live_view ? ' · app trades' : ''}</div></div>
@@ -148,22 +151,45 @@ export default function Trades() {
         const ft = pnl.fyers_today
         const hhmm = (iso) => iso ? new Date(iso + 'Z').toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : null
         const bStale = !b || (b.as_of && (Date.now() - new Date(b.as_of + 'Z').getTime()) > 15 * 60000)
-        if (pnl.live_view && bStale && ft && ft.gross != null) {
-          // No recent positions read (after hours): FYERS's own report for today, read after the close.
+        if (pnl.live_view && bStale && ft && ft.gross != null && ft.source === 'positions') {
+          // No recent positions read, FYERS's report not published yet: the figure kept from FYERS's positions after
+          // the close (provisional) - shown even when the login has expired or FYERS has cleared its positions.
           return (
             <>
               <div className="kpis k5">
-                <div className="kpi"><div className="label">Gross P&L today <span className="srcchip">FYERS report</span></div><div className="val" style={ink(ft.gross)}>{money(ft.gross)}</div>
+                <div className="kpi"><div className="label">Realised {when} <span className="srcchip">FYERS · provisional</span></div><div className="val" style={ink(ft.realized ?? ft.gross)}>{money(ft.realized ?? ft.gross)}</div>
+                  <div className="sub multi">of which app trades: <b>{money(pnl.app_realised_today ?? 0)}</b></div></div>
+                <div className="kpi"><div className="label">Unrealised <span className="srcchip">FYERS · provisional</span></div><div className="val" style={ink(ft.unrealized ?? 0)}>{money(ft.unrealized ?? 0)}</div>
+                  <div className="sub multi">of which app trades: <b>{money(pnl.app_unrealised ?? 0)}</b></div></div>
+                <div className="kpi"><div className="label">Total P&L {when} <span className="srcchip">FYERS · provisional</span></div><div className="val" style={ink(ft.gross)}>{money(ft.gross)}</div>
+                  <div className="sub multi">before charges · {ft.charges != null
+                    ? <>FYERS report: charges <b>{money(ft.charges)}</b>{ft.net != null && <>, net <b>{money(ft.net)}</b></>}</>
+                    : <>app trades' charges ≈ {money(pnl.app_charges_est ?? 0)} (estimate)</>}</div></div>
+                {tail}
+              </div>
+              <div className="fyline">
+                FYERS account figures {past ? <>for the <b>{sess} session</b></> : 'for today'}, kept from FYERS's positions after the close —
+                <b> provisional</b> until FYERS publishes its report for the day (usually the next morning). Intraday equity positions,
+                including trades you placed in the FYERS app; swing delivery holdings are not included.
+              </div>
+            </>)
+        }
+        if (pnl.live_view && bStale && ft && ft.gross != null) {
+          // No recent positions read (after hours): FYERS's own report for the session, read after the close.
+          return (
+            <>
+              <div className="kpis k5">
+                <div className="kpi"><div className="label">Gross P&L {when} <span className="srcchip">FYERS report</span></div><div className="val" style={ink(ft.gross)}>{money(ft.gross)}</div>
                   <div className="sub multi">realised · of which app trades: <b>{money(pnl.app_realised_today ?? 0)}</b></div></div>
-                <div className="kpi"><div className="label">Charges today <span className="srcchip">FYERS report</span></div><div className="val">{ft.charges != null ? money(ft.charges) : '—'}</div>
+                <div className="kpi"><div className="label">Charges {when} <span className="srcchip">FYERS report</span></div><div className="val">{ft.charges != null ? money(ft.charges) : '—'}</div>
                   <div className="sub multi">{ft.charges != null ? 'actual, as FYERS reports them' : "not in FYERS's charges report yet"}</div></div>
-                <div className="kpi"><div className="label">Net P&L today <span className="srcchip">FYERS report</span></div><div className="val" style={ft.net != null ? ink(ft.net) : undefined}>{ft.net != null ? money(ft.net) : '—'}</div>
-                  <div className="sub multi">gross − charges{ft.final ? '' : ' · provisional until tomorrow morning'}</div></div>
+                <div className="kpi"><div className="label">Net P&L {when} <span className="srcchip">FYERS report</span></div><div className="val" style={ft.net != null ? ink(ft.net) : undefined}>{ft.net != null ? money(ft.net) : '—'}</div>
+                  <div className="sub multi">gross − charges{ft.final ? '' : ' · provisional'}</div></div>
                 {tail}
               </div>
               <div className="fyline">
                 From FYERS's realised P&L and charges reports{ft.fetched_at ? <>, read at <b>{hhmm(ft.fetched_at)} IST</b></> : ''} ·
-                all your equity trades today, including trades you placed in the FYERS app and any delivery sells.
+                all your equity trades {past ? <>in the <b>{sess} session</b></> : 'today'}, including trades you placed in the FYERS app and any delivery sells.
               </div>
             </>)
         }
@@ -176,20 +202,22 @@ export default function Trades() {
           return (
             <>
               <div className="kpis k5">
-                <div className="kpi live"><div className="label">Realised today <span className="srcchip">FYERS</span></div><div className="val" style={ink(re)}>{money(re)}</div>
+                <div className="kpi live"><div className="label">Realised {when} <span className="srcchip">FYERS</span></div><div className="val" style={ink(re)}>{money(re)}</div>
                   <div className="sub multi">of which app trades: <b>{money(pnl.app_realised_today ?? 0)}</b></div></div>
-                <div className="kpi live"><div className="label">Unrealised <span className="srcchip">FYERS</span>{!stale && <> <span className="livedot" /></>}</div><div className="val" style={ink(un)}>{money(un)}</div>
+                <div className="kpi live"><div className="label">Unrealised <span className="srcchip">FYERS</span>{!stale && !past && <> <span className="livedot" /></>}</div><div className="val" style={ink(un)}>{money(un)}</div>
                   <div className="sub multi">of which app trades: <b>{money(pnl.app_unrealised ?? 0)}</b></div></div>
-                <div className="kpi live"><div className="label">Total P&L today <span className="srcchip">FYERS</span></div><div className="val" style={ink(to)}>{money(to)}</div>
+                <div className="kpi live"><div className="label">Total P&L {when} <span className="srcchip">FYERS</span></div><div className="val" style={ink(to)}>{money(to)}</div>
                   <div className="sub multi">before charges · {ft && ft.charges != null
                     ? <>FYERS report: charges <b>{money(ft.charges)}</b>{ft.net != null && <>, net <b>{money(ft.net)}</b></>}</>
                     : <>app trades' charges ≈ {money(pnl.app_charges_est ?? 0)} (estimate)</>}</div></div>
                 {tail}
               </div>
               <div className={'fyline' + (stale ? ' stale' : '')}>
-                {stale ? '⚠️ ' : ''}FYERS account figures{asOf ? <> as of <b>{stale ? new Date(b.as_of + 'Z').toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' }) + ', ' : ''}{asOf} IST</b></> : ''}{stale ? ' — older than 15 minutes, may be out of date' : ''} ·
-                today's <b>intraday</b> equity positions, including trades you placed in the FYERS app; swing delivery holdings are not included.
-                {!(ft && ft.charges != null) && " FYERS's actual charges for the day appear here once its report has them (after the close); per-trade charges below are estimates."}
+                {stale ? '⚠️ ' : ''}FYERS account figures{past ? <> for the <b>{sess} session</b></> : ''}{asOf ? <>{past ? ',' : ''} as of <b>{stale ? new Date(b.as_of + 'Z').toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' }) + ', ' : ''}{asOf} IST</b></> : ''}{stale ? ' — older than 15 minutes, may be out of date' : ''} ·
+                {past ? " that session's " : " today's "}<b>intraday</b> equity positions, including trades you placed in the FYERS app; swing delivery holdings are not included.
+                {!(ft && ft.charges != null) && (past
+                  ? " FYERS publishes its report for the day (with the actual charges) the next morning; per-trade charges below are estimates."
+                  : " FYERS's actual charges for the day appear here once its report has them (after the close); per-trade charges below are estimates.")}
               </div>
             </>)
         }
@@ -197,18 +225,24 @@ export default function Trades() {
           <>
             {pnl.live_view && (
               <div className="banner warn" style={{ marginBottom: 12 }}>
-                <b>App trades only — FYERS figure unavailable.</b> {pnl.broker === 'no_login'
-                  ? <>FYERS's account P&L has <b>not been read yet today</b> (log in to FYERS to start), so these</>
-                  : pnl.broker === 'no_broker' ? <>No FYERS account of your own is connected, so these</>
-                    : <>FYERS's account P&L could not be read just now, so these</>}
-                {' '}tiles add up only the trades placed through the app today. Trades you placed in the FYERS app are not included.
+                <b>App trades only — FYERS figure unavailable.</b> {pnl.fyers_state === 'cleared'
+                  ? <>FYERS no longer lists the positions of {past ? <>the <b>{sess} session</b></> : 'the session'}, and its report for the day is
+                    not published yet (usually the next morning). Until then these</>
+                  : pnl.broker === 'ok'
+                  ? <>FYERS's figure{past ? <> for the <b>{sess} session</b></> : ''} is being read — this page will update. Until then these</>
+                  : pnl.broker === 'no_login'
+                    ? (past ? <>FYERS's figure for the <b>{sess} session</b> was not kept and you are not logged in to FYERS now, so these</>
+                      : <>FYERS's account P&L has <b>not been read yet today</b> (log in to FYERS to start), so these</>)
+                    : pnl.broker === 'no_broker' ? <>No FYERS account of your own is connected, so these</>
+                      : <>FYERS's account P&L could not be read just now, so these</>}
+                {' '}tiles add up only the trades placed through the app {past ? <>in the {sess} session</> : 'today'}. Trades you placed in the FYERS app are not included.
               </div>)}
             <div className="kpis k5">
               {pnl.live_view ? (
                 <>
-                  <div className="kpi"><div className="label">Realised today · app only</div><div className="val" style={ink(pnl.app_realised_today ?? 0)}>{money(pnl.app_realised_today ?? 0)}</div><div className="sub multi">closed today · before charges</div></div>
-                  <div className="kpi"><div className="label">Gross P&L today · app only</div><div className="val" style={ink(pnl.app_today_gross ?? 0)}>{money(pnl.app_today_gross ?? 0)}</div><div className="sub multi">{pnl.open} open · before charges</div></div>
-                  <div className="kpi"><div className="label">Net P&L today · app only</div><div className="val" style={ink(pnl.app_today_net ?? 0)}>{money(pnl.app_today_net ?? 0)}</div><div className="sub multi">after charges (estimated)</div></div>
+                  <div className="kpi"><div className="label">Realised {when} · app only</div><div className="val" style={ink(pnl.app_realised_today ?? 0)}>{money(pnl.app_realised_today ?? 0)}</div><div className="sub multi">{past ? 'closed in that session' : 'closed today'} · before charges</div></div>
+                  <div className="kpi"><div className="label">Gross P&L {when} · app only</div><div className="val" style={ink(pnl.app_today_gross ?? 0)}>{money(pnl.app_today_gross ?? 0)}</div><div className="sub multi">{pnl.open} open · before charges</div></div>
+                  <div className="kpi"><div className="label">Net P&L {when} · app only</div><div className="val" style={ink(pnl.app_today_net ?? 0)}>{money(pnl.app_today_net ?? 0)}</div><div className="sub multi">after charges (estimated)</div></div>
                 </>
               ) : (
                 <>

@@ -541,8 +541,10 @@ def refresh(db: Session, user: User, app_id: str, token: str, frm: date, to: dat
             except bo.OrderError:
                 ranged = False
             budget[0] -= 1
-            if not ranged or rep['rows'] or rep['gross'] or th or any(d in app_days for d in span):
-                # the range read failed, or something happened in the run: read its days one by one
+            kept = any(str((have.get(d.isoformat()) or {}).get('notes') or '').startswith(POSITIONS_NOTE) for d in span)
+            if not ranged or rep['rows'] or rep['gross'] or th or kept or any(d in app_days for d in span):
+                # the range read failed, or something happened in the run (also: a day FYERS's positions showed trades
+                # on, kept as a provisional row - never zeroed): read its days one by one
                 for i, d in enumerate(reversed(span)):
                     if not read_day(d):
                         if _bulk_window(tick()) or only is not None or is_recent(d):

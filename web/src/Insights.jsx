@@ -27,6 +27,10 @@ export default function Insights() {
   const bTot = b && b.eq_realized != null ? b.eq_realized + (b.eq_unrealized || 0) : (b ? b.total : null)
   const bAsOf = b && b.as_of ? new Date(b.as_of + 'Z').toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false, hour: '2-digit', minute: '2-digit' }) : null
   const bStale = b && b.as_of && (Date.now() - new Date(b.as_of + 'Z').getTime()) > 15 * 60000
+  // the live figure belongs to the current SESSION: the last trading day until the next one opens
+  const past = s.live_view && s.session_is_today === false && s.session_day
+  const sess = past ? fmtDay(s.session_day) : null
+  const kept = !b && fy ? fy.days.find(d => d.day === s.session_day && d.gross != null && d.source === 'fyers') : null
   const nDays = fy ? `${fy.charges_days} day${fy.charges_days === 1 ? '' : 's'} with FYERS charges` : ''
 
   return (
@@ -35,9 +39,12 @@ export default function Insights() {
         <>
           <div className="kpis">
             {bTot != null
-              ? <Tile label={<>Today (gross) <span className="srcchip">FYERS</span></>} val={money(bTot)} num={bTot} cls={bStale ? '' : 'live'}
+              ? <Tile label={<>{past ? `Last session (${sess})` : 'Today (gross)'} <span className="srcchip">FYERS</span></>} val={money(bTot)} num={bTot} cls={bStale || past ? '' : 'live'}
                   sub={<span style={bStale ? { color: 'var(--warn-ink)' } : undefined}>intraday{bAsOf ? ` · as of ${bAsOf}` : ''}{bStale ? ' · may be out of date' : ''}</span>} />
-              : <Tile label="Today · app trades only" val={money(s.app_today_gross ?? 0)} num={s.app_today_gross ?? 0} sub="FYERS figure unavailable · before charges" />}
+              : kept
+                ? <Tile label={<>{past ? `Last session (${sess})` : 'Today (gross)'} <span className="srcchip">{kept.positions ? 'FYERS · provisional' : 'FYERS report'}</span></>} val={money(kept.gross)} num={kept.gross}
+                    sub={kept.positions ? "from FYERS's positions after the close · before charges" : 'before charges'} />
+                : <Tile label={past ? `Last session (${sess}) · app trades only` : 'Today · app trades only'} val={money(s.app_today_gross ?? 0)} num={s.app_today_gross ?? 0} sub="FYERS figure unavailable · before charges" />}
             {fy && fy.charges_days > 0
               ? <Tile label={<>Net P&L <span className="srcchip">FYERS</span></>} val={money(fy.net_actual)} num={fy.net_actual} sub={nDays} />
               : <Tile label="Net P&L · app trades only" val={money(s.realised)} num={s.realised} sub="estimated charges · no FYERS days yet" />}
@@ -50,8 +57,8 @@ export default function Insights() {
           </div>
           <div className="fyline">
             Live figures are FYERS's own. <b>Past days</b> (up to 90 days back) come from its realised P&L and charges reports: all your
-            equity trades, including trades you placed in the FYERS app and delivery (swing) sells. <b>Today</b> is the live
-            intraday figure, before charges. Win rate and R are measured on the trades placed through this app.
+            equity trades, including trades you placed in the FYERS app and delivery (swing) sells. <b>{past ? `The last session (${sess})` : 'Today'}</b> is FYERS's
+            intraday positions figure, before charges, until its report for the day is published. Win rate and R are measured on the trades placed through this app.
             {fy && fy.broker === 'no_broker' && <> <b>Connect your own FYERS account</b> (Brokers page) to see FYERS's day figures here.</>}
             {fy && fy.broker === 'no_login' && fy.pending_days > 0 && <> <b>Log in to FYERS today</b> to read the {fy.pending_days} day{fy.pending_days === 1 ? '' : 's'} still missing.</>}
             {fy && fy.broker === 'ok' && fy.unread && fy.unread.unread > 0 && !fy.fetching
@@ -184,6 +191,7 @@ function FyersDays({ fy }) {
       .then(r => setAsked(m => ({ ...m, [day]: r && r.ok ? 'queued' : (r && r.reason) || 'failed' })))
       .catch(() => setAsked(m => ({ ...m, [day]: 'failed' })))
   }
+  const todayIso = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
   const sum = fy.groups.reduce((a, g) => a + g.gross, 0)
   const x = open ? detail[open] : null
   const hints = {
@@ -208,7 +216,8 @@ function FyersDays({ fy }) {
                 return (
                   <tr key={d.day} className={(clickable ? 'clickable' : '') + (open === d.day ? ' open' : '')} onClick={clickable ? () => toggle(d) : undefined}>
                     <td>{fmtDay(d.day)}
-                      {d.source === 'fyers_live' && <span className="tag" title="Today's live intraday figure from FYERS's positions, before charges">today · live</span>}
+                      {d.source === 'fyers_live' && <span className="tag" title="The intraday figure from FYERS's positions, before charges">{d.day === todayIso ? 'today · live' : 'last session · positions'}</span>}
+                      {d.positions && <span className="tag" title="Kept from FYERS's positions after the close; replaced when FYERS publishes its report for the day">from positions</span>}
                       {d.source === 'fyers' && !d.final && <span className="tag">provisional</span>}
                       {d.source === 'app' && <span className="tag" title="FYERS's report has not published this day yet">app trades only</span>}</td>
                     <td className="num" style={inkOf(d.gross)}>{d.gross == null ? <span className="faint">{d.source === 'app' ? 'not published' : '—'}</span> : money(d.gross)}</td>

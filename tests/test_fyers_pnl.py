@@ -709,17 +709,122 @@ class FyersPnlTest(unittest.TestCase):
         with patch('server.order_engine._live_creds', return_value=('APPID', 'T')):
             self.assertFalse(fp.warm_snapshot_async(self.db, self.user))      # paper users never read FYERS
 
-    def test_the_page_read_never_shows_the_previous_session_as_today(self):
-        # After midnight and before the open FYERS still lists YESTERDAY's positions; on a non-market day too.
+    def test_the_page_read_may_run_at_any_time_of_day(self):
+        # After midnight and before the open FYERS still lists the LAST session's positions - which is the session the
+        # pages show then (session_day). What a read may stand for is decided by display_snapshot, not by the clock here.
         fp.PAGE_READS = True
-        for when, ok in ((THU.replace(hour=0, minute=5), False), (THU.replace(hour=8, minute=59), False),
-                         (THU.replace(hour=9, minute=0), True), (THU.replace(hour=23, minute=55), True),
-                         (SAT.replace(hour=12, minute=0), False)):
+        for when in (THU.replace(hour=0, minute=5), THU.replace(hour=8, minute=59), THU.replace(hour=9, minute=0),
+                     THU.replace(hour=23, minute=55), SAT.replace(hour=12, minute=0)):
             fp._SNAP_AT.clear()
             with patch.object(fp.threading, 'Thread', side_effect=lambda **kw: Mock()), \
                     patch('server.order_engine._live_creds', return_value=('APPID', 'T')), \
                     patch('radar.utils.now_ist', return_value=when):
-                self.assertEqual(fp.warm_snapshot_async(self.db, self.user), ok, when)
+                self.assertTrue(fp.warm_snapshot_async(self.db, self.user), when)
+
+    # ---- the current session: the last trading day until the next one opens ---------------------------------------------
+    def test_session_day(self):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=IST)
+        cases = {'Thu 23:59': (at(17, 23, 59), 17), 'Fri 00:05': (at(18, 0, 5), 17), 'Fri 08:59': (at(18, 8, 59), 17),
+                 'Fri 09:00': (at(18, 9, 0), 18), 'Fri 15:31': (at(18, 15, 31), 18), 'Sat 12:00': (at(19, 12, 0), 18),
+                 'Sun 23:00': (at(20, 23, 0), 18), 'Mon 08:00': (at(21, 8, 0), 18), 'Mon 09:00': (at(21, 9, 0), 21)}
+        for label, (now, day) in cases.items():
+            self.assertEqual(fp.session_day(now), date(2026, 12, day), label)
+        # a holiday: the session stays the last trading day, all day long
+        holiday = date(2026, 12, 18)
+        with patch('radar.utils.is_market_day', side_effect=lambda d=None: d.weekday() < 5 and d != holiday):
+            self.assertEqual(fp.session_day(at(18, 11, 0)), date(2026, 12, 17))
+            self.assertEqual(fp.session_day(at(21, 8, 0)), date(2026, 12, 17))       # Monday before the open
+        self.assertTrue(fp.in_session_hours(at(18, 9, 0)))
+        self.assertFalse(fp.in_session_hours(at(18, 15, 30)))
+        self.assertFalse(fp.in_session_hours(at(18, 0, 15)))
+        self.assertFalse(fp.in_session_hours(at(19, 11, 0)))
+
+    SNAP17 = {'eq_realized': 996.3, 'eq_unrealized': 0.0, 'eq_total': 996.3,
+              'eq_per_symbol': {'MARUTI': {'realized': 2211.0, 'unrealized': 0.0, 'net_qty': 0, 'ltp': 11000.0},
+                                'POLICYBZR': {'realized': -1214.7, 'unrealized': 0.0, 'net_qty': 0, 'ltp': 1230.0}}}
+
+    def snap(self, read_at, **over):
+        """A positions snapshot read at an IST time."""
+        from datetime import timezone
+        return {**self.SNAP17, 'as_of': read_at.astimezone(timezone.utc).replace(tzinfo=None).isoformat(), **over}
+
+    def test_an_emptied_positions_list_outside_session_hours_is_no_figure_but_a_true_zero_inside(self):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=IST)
+        empty = lambda t: self.snap(t, eq_realized=0.0, eq_total=0.0, eq_per_symbol={})
+        self.assertIsNone(fp.display_snapshot(empty(at(18, 0, 14)), at(18, 0, 15)))        # FYERS cleared its positions
+        self.assertIsNone(fp.display_snapshot(empty(at(17, 15, 40)), at(17, 15, 45)))      # after 15:30 too
+        self.assertIsNotNone(fp.display_snapshot(empty(at(17, 11, 0)), at(17, 11, 1)))     # in the session: nothing traded yet
+        self.assertIsNotNone(fp.display_snapshot(self.snap(at(18, 0, 14)), at(18, 0, 15)))
+        self.assertIsNone(fp.display_snapshot(None, at(18, 0, 15)))
+
+    def test_a_read_from_before_the_session_opened_is_not_that_sessions_figure(self):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=IST)
+        # read at 08:58 on Friday (Thursday's positions), shown at 09:02: Friday's session has opened
+        self.assertIsNone(fp.display_snapshot(self.snap(at(18, 8, 58)), at(18, 9, 2)))
+        self.assertIsNotNone(fp.display_snapshot(self.snap(at(18, 9, 1)), at(18, 9, 2)))
+        self.assertIsNotNone(fp.display_snapshot(self.snap(at(17, 23, 50)), at(18, 0, 5)))   # read before midnight: same session
+
+    def test_a_positions_figure_read_after_the_close_is_kept_as_a_provisional_row_for_the_session(self):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=IST)
+        now = at(18, 0, 15)
+        self.assertTrue(fp.persist_session_snapshot(self.db, self.user, self.snap(at(18, 0, 14)), now))
+        r = self.row(D17)
+        self.assertEqual((r.gross, r.charges, r.net, r.final), (996.3, None, None, 0))
+        self.assertEqual(r.notes, fp.POSITIONS_NOTE)
+        self.assertEqual({x['symbol']: x['pnl'] for x in r.per_symbol}, {'MARUTI': 2211.0, 'POLICYBZR': -1214.7})
+        self.assertFalse(fp.persist_session_snapshot(self.db, self.user, self.snap(at(18, 0, 16)), now))   # unchanged: no write
+        t = fp.today_row(self.db, self.user, now)
+        self.assertEqual((t['day'], t['gross'], t['source'], t['realized'], t['unrealized'], t['final']),
+                         ('2026-12-17', 996.3, 'positions', 996.3, 0.0, False))
+        self.assertIn(D17, fp.wanted(self.db, self.user, D17, D17, at(18, 8, 30)))   # the reports are still asked for
+        # in session hours nothing is persisted (the engine's live figure is the figure), nor an emptied list
+        self.assertFalse(fp.persist_session_snapshot(self.db, self.user, self.snap(at(18, 11, 0)), at(18, 11, 1)))
+        self.assertFalse(fp.persist_session_snapshot(self.db, self.user, self.snap(at(18, 0, 20), eq_per_symbol={}), now))
+
+    def test_a_provisional_positions_row_never_replaces_a_report_based_or_final_row(self):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=IST)
+        self.run_refresh(frm=D16, to=D16, now=THU)                                   # the 16th: from FYERS's reports, final
+        self.assertFalse(fp.persist_session_snapshot(self.db, self.user, self.snap(at(17, 8, 0)), at(17, 8, 30)))
+        self.assertEqual((self.row(D16).gross, self.row(D16).notes), (3195.5, None))
+        self.fy.charges['2026-12-15'] = 99.0                                         # the 15th: report-based but provisional
+        self.fy.realised['2026-12-15'] = ([{'symbol_name': 'NSE:X-EQ', 'realized_pnl': -100.0}], {'gross_pnl': -100.0})
+        self.run_refresh(frm=D15, to=D15, now=at(16, 8, 30))
+        self.assertEqual((self.row(D15).gross, self.row(D15).final), (-100.0, 0))
+        with patch.object(fp, 'session_day', return_value=D15):
+            self.assertFalse(fp.persist_session_snapshot(self.db, self.user, self.snap(at(16, 8, 0)), at(16, 8, 30)))
+        self.assertEqual(self.row(D15).gross, -100.0)
+
+    def test_fyers_reports_replace_the_provisional_positions_row_when_they_publish_the_day(self):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=IST)
+        with patch.object(fp, 'session_day', return_value=D16):
+            fp.persist_session_snapshot(self.db, self.user, self.snap(at(17, 0, 14)), at(17, 0, 15))
+        self.assertEqual((self.row(D16).gross, self.row(D16).notes), (996.3, fp.POSITIONS_NOTE))
+        saved = dict(self.fy.realised), dict(self.fy.charges), dict(self.fy.trades)
+        self.fy.realised.clear(); self.fy.charges.clear(); self.fy.trades.clear()    # 23:25: reports not published yet
+        self.run_refresh(frm=D16, to=D16, now=at(17, 7, 0))
+        r = self.row(D16)
+        self.assertEqual((r.gross, r.notes, r.final), (996.3, fp.POSITIONS_NOTE, 0))  # the provisional figure stays
+        self.fy.realised, self.fy.charges, self.fy.trades = saved                    # next morning: published
+        self.later()
+        self.run_refresh(frm=D16, to=D16, now=THU)
+        r = self.row(D16)
+        self.assertEqual((r.gross, r.charges, r.net, r.final, r.notes), (3195.5, 801.49, 2394.01, 1, None))
+        self.assertEqual(fp.today_row(self.db, self.user, day=D16)['source'], 'report')
+
+    def test_the_insights_view_puts_the_snapshot_on_the_session_day_not_on_a_new_calendar_day(self):
+        at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=IST)
+        now = at(18, 0, 15)
+        self.app_row(D17, -6371.65)
+        v = fp.day_view(self.db, self.user, D10, date(2026, 12, 18), today_snapshot=self.snap(at(18, 0, 14)), now=now,
+                        session=fp.session_day(now))
+        self.assertEqual([(d['day'], d['source'], d['gross'], d['app_gross']) for d in v['days']],
+                         [('2026-12-17', 'fyers_live', 996.3, -6371.65)])            # no row invented for the 18th
+        # no snapshot any more, the provisional row stored: the session's figure, marked provisional
+        fp.persist_session_snapshot(self.db, self.user, self.snap(at(18, 0, 14)), now)
+        v = fp.day_view(self.db, self.user, D10, date(2026, 12, 18), now=now, session=fp.session_day(now))
+        row = v['days'][0]
+        self.assertEqual((row['day'], row['source'], row['gross'], row['final'], row.get('positions'), row['manual_kind']),
+                         ('2026-12-17', 'fyers', 996.3, False, True, 'manual'))
 
     def test_a_failed_page_read_never_raises(self):
         started = []

@@ -129,3 +129,100 @@ class PageReadsFyersWhenItHasNoFigureTest(unittest.TestCase):
     def test_a_paper_view_never_reads(self):
         self.user.trading_mode = 'paper'; self.db.commit()
         self._pnl(None).assert_not_called()
+
+
+class CurrentSessionTest(unittest.TestCase):
+    """The owner's case (2026-12-18 00:15 IST): after midnight the live Trades page must still show the session that
+    just ended - 17 Dec: FYERS realised +996.30 (MARUTI +2,211.00, POLICYBZR -1,214.70), app rows -6,371.65 - not an
+    empty new calendar day."""
+    NOW = datetime(2026, 12, 18, 0, 15, tzinfo=IST)
+
+    def setUp(self):
+        from server import fyers_pnl
+        self.fp = fyers_pnl
+        self.engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool,
+                                    future=True)
+        Base.metadata.create_all(self.engine)
+        self.db = sessionmaker(bind=self.engine, autoflush=False, future=True)()
+        self.user = User(email='u@x', name='U', trading_mode='live', household_id=1)
+        self.db.add(self.user); self.db.commit()
+        for sym, pnl in (('POLICYBZR', -4100.0), ('MARUTI', -2271.65)):           # the app's rows on the 17th: -6,371.65
+            self.db.add(Order(user_id=self.user.id, symbol=f'NSE:{sym}-EQ', side='LONG', qty=10, entry=100.0,
+                              fill_price=100.0, exit_price=90.0, mode='live', sim=0, status='closed', source='fyers',
+                              gross_pnl=pnl, pnl=pnl, closed_at=datetime(2026, 12, 17, 5, 0)))
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close(); self.engine.dispose()
+
+    def snapshot(self, per=None):
+        per = {'MARUTI': {'realized': 2211.0, 'unrealized': 0.0, 'net_qty': 0, 'ltp': 11000.0},
+               'POLICYBZR': {'realized': -1214.7, 'unrealized': 0.0, 'net_qty': 0, 'ltp': 1230.0}} if per is None else per
+        re = round(sum(v['realized'] for v in per.values()), 2)
+        return {'eq_realized': re, 'eq_unrealized': 0.0, 'eq_total': re, 'eq_per_symbol': per,
+                'as_of': datetime(2026, 12, 17, 18, 44).isoformat()}                 # read 00:14 IST on the 18th
+
+    def pnl(self, *, snap, broker, now=None):
+        now = now or self.NOW
+        from unittest.mock import Mock
+        with patch('radar.utils.now_ist', return_value=now), patch.object(trading, '_capital_today', return_value=None), \
+                patch('server.order_engine._price_map', return_value={}), \
+                patch('server.fyers_pnl.refresh_async', return_value=False), \
+                patch('server.fyers_pnl.broker_state', return_value=broker), \
+                patch('server.scanners._own_broker', return_value=Mock(app_id='A')), \
+                patch('server.broker_orders.broker_pnl_cached', return_value=snap), \
+                patch('server.fyers_pnl.warm_snapshot_async', return_value=False) as warm:
+            out = trading.compute_pnl(self.db, self.user, 'live')
+        out['_warm_calls'] = warm.call_count
+        return out
+
+    def test_logged_in_after_midnight_the_page_shows_the_17_dec_session_with_fyers_figure(self):
+        p = self.pnl(snap=self.snapshot(), broker='ok')
+        self.assertEqual((p['session_day'], p['session_is_today']), ('2026-12-17', False))
+        self.assertEqual((p['broker_pnl']['eq_realized'], p['broker_pnl']['eq_unrealized']), (996.3, 0.0))
+        self.assertEqual((p['app_realised_today'], p['app_today_gross']), (-6371.65, -6371.65))   # of which app trades
+        self.assertLess(p['app_today_net'], -6371.65)
+        # ... and the figure is kept for when the login expires or FYERS clears its positions
+        t = p['fyers_today']
+        self.assertEqual((t['day'], t['gross'], t['source'], t['final']), ('2026-12-17', 996.3, 'positions', False))
+
+    def test_not_logged_in_after_midnight_the_stored_provisional_row_is_shown(self):
+        self.pnl(snap=self.snapshot(), broker='ok')                                # 00:15: stored while logged in
+        p = self.pnl(snap=None, broker='no_login', now=self.NOW.replace(hour=6))   # 06:00: the token is gone
+        self.assertEqual((p['session_day'], p['session_is_today'], p['broker_pnl']), ('2026-12-17', False, None))
+        t = p['fyers_today']
+        self.assertEqual((t['gross'], t['realized'], t['unrealized'], t['source']), (996.3, 996.3, 0.0, 'positions'))
+        self.assertEqual(p['app_realised_today'], -6371.65)
+
+    def test_positions_already_cleared_and_nothing_stored_gives_app_only_figures_for_the_17_dec_session(self):
+        p = self.pnl(snap=self.snapshot(per={}), broker='ok')
+        self.assertIsNone(p['broker_pnl'])                                         # never "FYERS 0.00" for a session that traded
+        self.assertIsNone(p['fyers_today'])
+        self.assertEqual(p['fyers_state'], 'cleared')                              # the page can say WHY there is no figure
+        self.assertIsNone(self.pnl(snap=None, broker='ok')['fyers_state'])         # (nothing read yet is not "cleared")
+        self.assertEqual((p['session_day'], p['session_is_today']), ('2026-12-17', False))
+        self.assertEqual((p['app_realised_today'], p['app_today_gross']), (-6371.65, -6371.65))
+        self.assertEqual(self.db.query(self.fp.FyersDayPnl).count(), 0)            # and nothing is stored from an empty list
+
+    def test_a_missing_snapshot_is_asked_for_at_any_hour_when_logged_in(self):
+        self.assertEqual(self.pnl(snap=None, broker='ok')['_warm_calls'], 1)
+        self.assertEqual(self.pnl(snap=None, broker='no_login')['_warm_calls'], 0)
+
+    def test_when_the_next_session_opens_the_page_moves_to_it(self):
+        p = self.pnl(snap=None, broker='ok', now=self.NOW.replace(hour=9, minute=0))
+        self.assertEqual((p['session_day'], p['session_is_today'], p['app_realised_today']), ('2026-12-18', True, 0.0))
+        # a snapshot read before 09:00 (the 17th's positions) is not the 18th's figure
+        p = self.pnl(snap=self.snapshot(), broker='ok', now=self.NOW.replace(hour=9, minute=2))
+        self.assertIsNone(p['broker_pnl'])
+
+    def test_weekend_the_page_stays_on_fridays_session(self):
+        p = self.pnl(snap=None, broker='no_login', now=datetime(2026, 12, 20, 11, 0, tzinfo=IST))   # Sunday
+        self.assertEqual((p['session_day'], p['session_is_today']), ('2026-12-18', False))
+
+    def test_paper_view_is_still_the_calendar_day(self):
+        self.user.trading_mode = 'paper'; self.db.commit()
+        with patch('radar.utils.now_ist', return_value=self.NOW), patch.object(trading, '_capital_today', return_value=None), \
+                patch('server.order_engine._price_map', return_value={}):
+            p = trading.compute_pnl(self.db, self.user, 'paper')
+        self.assertEqual((p['session_day'], p['session_is_today'], p['live_view']), ('2026-12-18', True, False))
+
