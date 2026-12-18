@@ -86,6 +86,50 @@ class AutoVerdictTest(unittest.TestCase):
         self.assertEqual(self.verdicts()['AAA'][0], 'account'); self.assertIn('daily loss limit', self.verdicts()['AAA'][1])
         self.assertEqual(self.orders(), [])
 
+    def test_the_waiting_note_follows_what_became_of_the_ticket(self):
+        # Owner's case 2026-12-18 (FORCEMOT): confirmed and open, yet the card still said "Waiting for you to confirm".
+        from datetime import timezone
+        from server import scanners
+        day = NOW.date().isoformat()
+        for sym in ('AAA', 'BBB', 'CCC', 'DDD', 'EEE'):
+            self.db.add(AutoVerdict(user_id=self.u.id, day=day, strategy='orb', symbol=sym, side='SHORT',
+                                    code='awaiting', reason='Waiting for you to confirm the trade.'))
+        mk = lambda sym, status, source='auto': self.db.add(Order(
+            user_id=self.u.id, symbol=sym, side='SHORT', qty=1, entry=100, stop=101, status=status, source=source,
+            mode='paper', created_at=NOW.astimezone(timezone.utc).replace(tzinfo=None)))
+        mk('AAA', 'open'); mk('BBB', 'awaiting'); mk('CCC', 'cancelled'); mk('DDD', 'closed')
+        mk('EEE', 'open', source='auto_smc')
+        self.db.add(AutoVerdict(user_id=self.u.id, day=day, strategy='orb', symbol='FFF', side='SHORT', code='awaiting', reason='w'))
+        self.db.add(AutoVerdict(user_id=self.u.id, day=day, strategy='orb', symbol='GGG', side='SHORT', code='awaiting', reason='w'))
+        self.db.add(AutoVerdict(user_id=self.u.id, day=day, strategy='orb', symbol='HHH', side='SHORT', code='awaiting', reason='w'))
+        self.db.add(AutoVerdict(user_id=self.u.id, day=day, strategy='orb', symbol='III', side='LONG', code='awaiting', reason='w'))
+        mk('FFF', 'rejected')
+        self.db.add(Order(user_id=self.u.id, symbol='GGG', side='SHORT', qty=1, entry=100, stop=101, status='open', source='auto', mode='live', created_at=NOW.astimezone(timezone.utc).replace(tzinfo=None)))   # the other mode
+        self.db.add(Order(user_id=self.u.id, symbol='HHH', side='SHORT', qty=1, entry=100, stop=101, status='open', source='auto', mode='paper', sim=1, created_at=NOW.astimezone(timezone.utc).replace(tzinfo=None)))   # a practice row
+        mk('III', 'open')                                # the other side: not this note's ticket                 # another strategy's trade says nothing about the ORB ticket
+        self.db.commit()
+        with patch.object(scanners, 'now_ist', return_value=NOW):
+            got = scanners.auto_verdicts(self.db, self.u, 'orb')
+        self.assertEqual((got['AAA']['code'], got['AAA']['reason']), ('placed', 'Confirmed: the trade is placed.'))
+        self.assertEqual(got['BBB']['code'], 'awaiting')
+        self.assertEqual(got['CCC']['code'], 'not_taken')
+        self.assertEqual(got['DDD']['code'], 'placed'); self.assertIn('since closed', got['DDD']['reason'])
+        self.assertEqual(got['EEE']['code'], 'awaiting')
+        self.assertEqual(got['FFF']['code'], 'not_placed'); self.assertIn('broker rejected', got['FFF']['reason'])
+        self.assertEqual(got['GGG']['code'], 'placed')        # a live-mode ticket of a paper user / paper ticket of a live user: same real context
+        self.assertEqual([got[x]['code'] for x in ('HHH', 'III')], ['awaiting'] * 2)
+        self.u.sim_enabled = 1                                  # in practice: only practice rows count
+        with patch.object(scanners, 'now_ist', return_value=NOW):
+            sim = scanners.auto_verdicts(self.db, self.u, 'orb')
+        self.assertEqual((sim['HHH']['code'], sim['AAA']['code']), ('placed', 'awaiting'))
+        self.u.sim_enabled = 0
+        self.assertEqual(got['AAA']['side'], 'SHORT')
+        self.assertEqual(scanners.auto_verdicts(self.db, self.u, 'smc'), {})
+        # yesterday's ticket for the stock says nothing about today's
+        self.db.query(Order).filter_by(symbol='AAA').update({'created_at': datetime(2026, 12, 14, 5, 0)}); self.db.commit()
+        with patch.object(scanners, 'now_ist', return_value=NOW):
+            self.assertEqual(scanners.auto_verdicts(self.db, self.u, 'orb')['AAA']['code'], 'awaiting')
+
     def test_recording_failure_never_breaks_trading(self):
         self.rows = [row('AAA', 900)]
         with patch('server.order_engine._save_verdicts', side_effect=lambda *a, **k: 0):

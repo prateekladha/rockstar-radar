@@ -76,7 +76,18 @@ h1,h2,h3{margin:0;font-weight:650;letter-spacing:-.02em}button{font:inherit}
 .ticket.long::before{background:var(--long)}.ticket.short::before{background:var(--short)}
 .ticket .top{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .ticket .sym{font-size:19px;font-weight:750}
-.ticket .ladder{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0 12px}
+/* The three level boxes share the card's width and can never push past its edge (the card clips, it does not
+   scroll): columns may shrink (minmax(0,…)), the figures scale with the card, and on a narrow card the boxes stack
+   as label-left / figure-right rows so a long price (25,080.42) is always fully visible. */
+.ticket{container-type:inline-size}
+.ticket .ladder{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 0 12px}
+.ticket .ladder .c{min-width:0}
+@container (max-width:360px){
+  .ticket .ladder{grid-template-columns:minmax(0,1fr);gap:6px}
+  .ticket .ladder .c{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+  .ticket .ladder .c .v{margin-top:0}
+}
+@container (min-width:360.01px){.ticket .ladder .c .v{font-size:clamp(13px,3.7cqi,16px)}}
 .ticket .ladder .c{background:#0c1322;border:1px solid var(--border);border-radius:var(--r-sm);padding:8px 10px}
 .ticket .ladder .k{font-size:10px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint)}
 .ticket .ladder .v{font-family:var(--mono);font-size:16px;font-weight:650;margin-top:3px}

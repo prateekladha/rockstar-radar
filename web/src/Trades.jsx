@@ -15,6 +15,33 @@ const istDay = (iso) => {
   return isNaN(d) ? '' : d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
 }
 
+// A semi ticket's risk and reward-to-risk IF it filled at the current price (Confirm sends a market order, so the
+// fill is near CMP, not the prepared Entry). The stop and target are fixed levels: a fill closer to the stop risks
+// less but can be stopped by ordinary noise; a fill further away risks more than the ticket planned.
+export function nowRisk(o) {
+  const { ltp, stop, target, qty, entry, side } = o
+  if (ltp == null || stop == null || !qty) return null
+  const long = side === 'LONG'
+  const perShare = long ? ltp - stop : stop - ltp
+  if (perShare <= 0) return { past: 'stop' }
+  const reward = target != null ? (long ? target - ltp : ltp - target) : null
+  if (reward != null && reward <= 0) return { past: 'target' }
+  const planned = entry != null ? Math.abs(entry - stop) * qty : null
+  return { risk: perShare * qty, rr: reward != null ? reward / perShare : null, planned,
+           stopPct: perShare / ltp * 100 }
+}
+function NowRisk({ o, live }) {
+  const n = nowRisk(o)
+  if (!n) return <span className="faint">—</span>
+  if (n.past) return <span className="down" title={live ? 'Confirm will refuse this ticket' : 'The price has already gone through this level'}>price is past the {n.past}</span>
+  const more = n.planned != null && n.risk > n.planned * 1.1
+  return (
+    <div style={{ lineHeight: 1.35 }}>
+      <div className={more ? 'down' : undefined}>{money(n.risk)} risk{n.rr != null ? <> · R:R {n.rr.toFixed(2)}</> : ''}</div>
+      <div className="faint" style={{ fontSize: 11.5 }}>stop {n.stopPct.toFixed(2)}% away{n.planned != null ? <> · planned {money(n.planned)}</> : ''}</div>
+    </div>)
+}
+
 export default function Trades() {
   const [pnl, setPnl] = useState(null)
   const [positions, setPositions] = useState([])
@@ -277,16 +304,25 @@ export default function Trades() {
           <div className="panel-h"><h2>Awaiting your confirmation</h2>
             <span className="hint">Semi mode — the engine prepared these. Confirm to fire, Skip to drop.</span></div>
           {awaitMsg && <div className="banner err" style={{ margin: '0 0 12px' }}>{awaitMsg}</div>}
+          {mode === 'live' && (
+            <div className="banner warn" style={{ margin: '0 0 12px' }}>
+              <b>Confirm sends a market order.</b> It fills at the price available at that moment (see <b>CMP</b>), which
+              can differ from the <b>Entry</b> shown — Entry is the level the signal was prepared at. The longer a ticket
+              waits, the further the price may have moved, and your actual risk in rupees changes with the fill.
+            </div>)}
           <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
             <table>
               <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
-                <th className="num">Stop</th><th className="num">Target</th><th></th></tr></thead>
+                <th className="num" title="Current market price">CMP</th><th className="num">Stop</th><th className="num">Target</th>
+                <th className="num" title="What the trade would look like if it filled at the current price: rupees at risk down to the stop, and reward-to-risk up to the target. The ticket's own figures are for a fill at Entry.">If confirmed now</th><th></th></tr></thead>
               <tbody>
                 {awaiting.map(o => <tr key={o.id}>
                   <td className="sym-cell">{bare(o.symbol)}</td><td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td><td className="num">{fmt(o.entry)}</td>
+                  <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
                   <td className="num">{fmt(o.stop)}</td><td className="num">{o.target != null ? fmt(o.target) : '—'}</td>
+                  <td className="num"><NowRisk o={o} live={mode === 'live'} /></td>
                   <td><div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
                     <button className="btn primary" disabled={!!halt.halted} title={halt.halted ? 'Trading is stopped' : undefined}
                       onClick={() => confirmOrder(o.id)}>Confirm</button>

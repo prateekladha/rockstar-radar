@@ -212,13 +212,12 @@ function humanNote(e) {
 function PipelineHealth() {
   const [h, setH] = useState(null)
   const [open, setOpen] = useState(false)
-  useEffect(() => {
-    let dead = false
-    const load = () => api('/api/pipeline-health').then(x => { if (!dead) setH(x) }).catch(() => {})
-    load()
-    const id = setInterval(load, 60000)
-    return () => { dead = true; clearInterval(id) }
-  }, [])
+  // Live: pushed over the same server stream as the radar itself (it used to be re-read only once a minute, so a
+  // stage could turn red or recover and the line still showed the old state). Falls back to polling if the stream
+  // cannot connect.
+  const load = () => api('/api/pipeline-health').then(setH).catch(() => {})
+  useEffect(() => { load() }, [])                                       // instant first paint
+  useStream('pipeline', '', (x) => { if (x && x.items) setH(x) }, { fallback: load, fallbackMs: 15000 })
   if (!h) return null
   const bad = h.items.filter(i => i.status !== 'ok')
   const head = bad.length ? bad.map(i => i.label + ': ' + i.text).join(' · ') : 'All stages working.'

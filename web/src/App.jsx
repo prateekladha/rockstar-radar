@@ -22,6 +22,7 @@ import Family from './Family.jsx'
 import Landing from './Landing.jsx'
 import Support from './Support.jsx'
 import Preferences from './Preferences.jsx'
+import { BrowserNotifier } from './notifier.jsx'
 
 function ViewModeToggle({ sim }) {
   const mode = useViewMode()
@@ -235,6 +236,7 @@ function Shell({ user, onLogout }) {
           </div>
         )}
 
+        <BrowserNotifier />
         <Routes>
           <Route path="/radar" element={<Radar />} />
           <Route path="/smc-radar" element={<SMCRadar />} />

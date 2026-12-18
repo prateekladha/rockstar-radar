@@ -27,6 +27,9 @@ from .trading import trades_snapshot
 router = APIRouter(prefix='/api', tags=['stream'])
 
 _POLL_SECONDS = 3
+# Channels that are re-read less often than every tick (the pipeline check re-reads the whole radar state and
+# three tables; 10s is live enough for a status line, and it was 60s as a browser poll).
+_CHANNEL_SECONDS = {'pipeline': 10, 'notify': 5}
 
 
 def _snapshot(channel: str, user_id: int, params: dict) -> dict:
@@ -45,6 +48,12 @@ def _snapshot(channel: str, user_id: int, params: dict) -> dict:
             return scanners.radar_state(db, u)           # ORB radar (replaces the 3s /api/radar poll)
         if channel == 'smc':
             return scanners.smc_state_for_ui(db, u)      # SMC radar (replaces the 3s /api/smc-radar poll)
+        if channel == 'notify':
+            from .trading import notify_snapshot         # today's orders, for browser notifications
+            return notify_snapshot(db, u)
+        if channel == 'pipeline':
+            from .pipeline import pipeline_health        # the Radar page's pipeline line (was a 60s poll)
+            return pipeline_health(user=u, db=db)
         if channel == 'alerts':
             from .alerts import get_alerts
             return get_alerts(user=u, db=db)             # 15s /api/alerts
@@ -65,7 +74,7 @@ def _snapshot(channel: str, user_id: int, params: dict) -> dict:
 @router.get('/stream')
 async def stream(request: Request, channel: str = Query('trades'),
                  user: User = Depends(require_user)) -> StreamingResponse:
-    """SSE stream for a channel (trades/radar/smc/alerts/sim/journal). Pushes a JSON snapshot on change;
+    """SSE stream for a channel (trades/radar/smc/pipeline/alerts/sim/journal). Pushes a JSON snapshot on change;
     comment keepalive otherwise. All extra query params (mode, and Journal's filters) flow to _snapshot."""
     user_id = user.id          # capture before the request session closes; the loop opens its own
     params = {k: v for k, v in request.query_params.items() if k != 'channel'}
@@ -84,7 +93,7 @@ async def stream(request: Request, channel: str = Query('trades'),
                 last = payload
             else:
                 yield ': keepalive\n\n'   # SSE comment — keeps the connection warm, ignored by clients
-            await asyncio.sleep(_POLL_SECONDS)
+            await asyncio.sleep(_CHANNEL_SECONDS.get(channel, _POLL_SECONDS))
 
     return StreamingResponse(gen(), media_type='text/event-stream', headers={
         'Cache-Control': 'no-cache, no-transform',

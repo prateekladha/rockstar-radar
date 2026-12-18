@@ -145,6 +145,13 @@ class SignalWithdrawnTest(unittest.TestCase):
         with patch.object(oe, '_price_map', return_value={}):
             snap = trading.trades_snapshot(self.db, self.u, 'paper')
         self.assertEqual([o['id'] for o in snap['awaiting']['items']], [self.o.id])
+        self.assertIsNone(snap['awaiting']['items'][0]['ltp'])             # no live price known: shown as a dash
+        # The ticket carries the stock's current price, so the page can show CMP next to the prepared entry.
+        sym = self.o.symbol.replace('NSE:', '').replace('-EQ', '')
+        with patch.object(oe, '_price_map', return_value={sym: 123.45}):
+            snap = trading.trades_snapshot(self.db, self.u, 'paper')
+        self.assertEqual(snap['awaiting']['items'][0]['ltp'], 123.45)
+        self.assertIsNone(snap['awaiting']['items'][0]['unrealized'])      # not a position: no P&L invented
         self.o.status = 'cancelled'; self.db.commit()
         with patch.object(oe, '_price_map', return_value={}):
             snap = trading.trades_snapshot(self.db, self.u, 'paper')

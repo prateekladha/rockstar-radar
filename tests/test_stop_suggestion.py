@@ -71,3 +71,120 @@ class WrongSideRefusedTest(unittest.TestCase):
 
     def test_target_on_the_wrong_side_is_refused(self):
         self.assertIn('target must be above', self._err(self._post(side='LONG', entry=1000, stop=990, target=995)) or '')
+
+
+class IntradayMarginForManualOrdersTest(__import__('unittest').TestCase):
+    """Owner's case 2026-12-18: a manual intraday sell of 7 FORCEMOT (~₹1.76 lakh of shares) was refused as if it
+    needed its full value in cash, like a delivery order. An intraday order needs FYERS's intraday margin."""
+    def check(self, margin, balance=60000.0, qty=7, entry=25215.0):
+        from unittest.mock import patch
+        from server.routers import trading
+        with patch('server.broker_orders.fetch_order_margin', **margin) as fm:
+            out = trading._intraday_shortfall('A', 'T', 'FORCEMOT', 'SHORT', qty, entry, balance)
+        return out, fm
+
+    def test_an_order_that_fits_its_intraday_margin_is_allowed_although_its_full_value_exceeds_the_balance(self):
+        out, fm = self.check({'return_value': {'margin_total': 35301.0, 'margin_avail': 60000.0}})
+        self.assertIsNone(out)
+        kw = fm.call_args.kwargs
+        self.assertEqual((kw['symbol'], kw['qty'], kw['side']), ('NSE:FORCEMOT-EQ', 7, 'SHORT'))
+        self.assertNotIn('product', kw)                       # the calculator's default: INTRADAY
+
+    def test_an_order_over_the_available_margin_is_refused_with_both_figures(self):
+        out, _ = self.check({'return_value': {'margin_total': 70000.0, 'margin_avail': 60000.0}})
+        self.assertIn('₹70,000', out); self.assertIn('₹60,000', out); self.assertIn('intraday', out)
+
+    def test_when_the_margin_cannot_be_read_the_full_value_check_still_applies(self):
+        from server.broker_orders import OrderError
+        out, _ = self.check({'side_effect': OrderError('down')})
+        self.assertIn('could not be read', out)
+        out, _ = self.check({'side_effect': OrderError('down')}, balance=500000.0)
+        self.assertIsNone(out)
+        out, _ = self.check({'return_value': {'margin_total': 0, 'margin_avail': 0}})      # an empty answer is no answer
+        self.assertIn('could not be read', out)
+
+
+class BrokerCapitalCapTest(__import__('unittest').TestCase):
+    """Owner 2026-12-18: the manual order form obeys the "share of FYERS balance usable" cap, as Confirm does."""
+    def setUp(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from server.models import Base, Household, Order, User
+        eng = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool, future=True)
+        Base.metadata.create_all(eng)
+        self.db = sessionmaker(bind=eng, autoflush=False, future=True)()
+        h = Household(name='h'); self.db.add(h); self.db.flush()
+        self.u = User(household_id=h.id, email='c@example.test', name='C', trading_mode='live'); self.db.add(self.u); self.db.flush()
+        mk = lambda **k: self.db.add(Order(**{'user_id': self.u.id, 'symbol': 'AAA', 'side': 'LONG', 'qty': 1, 'entry': 100.0,
+                                              'stop': 99.0, 'status': 'open', 'mode': 'live', 'source': 'auto',
+                                              'margin_used': 3000.0, **k}))
+        mk(); mk(symbol='BBB', source='auto_smc', status='pending', margin_used=1000.0)
+        mk(symbol='CCC', status='closed', margin_used=9000.0); mk(symbol='DDD', mode='paper', margin_used=9000.0)
+        self.db.commit()
+
+    def cap(self, pct, need, funds=100000.0):
+        from server.routers import trading
+        return trading._broker_cap_error(self.db, self.u, {'max_broker_capital_pct': pct}, funds, need, 'ADVICE.')
+
+    def test_no_cap_at_100_percent_or_a_bad_value(self):
+        self.assertIsNone(self.cap(100, 10**9)); self.assertIsNone(self.cap(None, 10**9)); self.assertIsNone(self.cap('x', 10**9))
+
+    def test_open_and_pending_live_auto_margin_counts_towards_the_cap(self):
+        self.assertIsNone(self.cap(10, 6000.0))                      # 4,000 in use + 6,000 = the 10,000 cap exactly
+        msg = self.cap(10, 6000.01)
+        self.assertIn('10% broker-capital cap', msg); self.assertIn('₹4,000', msg); self.assertIn('ADVICE.', msg)
+
+    def test_the_form_uses_the_margin_and_falls_back_to_the_full_value(self):
+        from unittest.mock import patch
+        from server.broker_orders import OrderError
+        from server.routers import trading
+        def need(**margin):
+            out = {}
+            with patch('server.broker_orders.fetch_order_margin', **margin) as fm:
+                trading._intraday_shortfall('A', 'T', 'FORCEMOT', 'SHORT', 7, 25215.0, 10**9, out)
+            self.assertEqual(fm.call_count, 1)                     # one broker call serves both checks
+            return out['need']
+        self.assertEqual(need(return_value={'margin_total': 35301.0, 'margin_avail': 1.0}), 35301.0)
+        for bad in ({'side_effect': OrderError('down')}, {'return_value': {'margin_total': 0, 'margin_avail': 0}},
+                    {'return_value': {}}):
+            self.assertEqual(need(**bad), 7 * 25215.0)
+
+    def test_manual_orders_from_the_form_count_towards_the_cap(self):
+        # Owner 2026-12-18: three manual orders of 40% each must not each pass a 50% cap on their own.
+        from server import order_engine as oe
+        from server.models import Order
+        self.assertEqual(oe.committed_margin(self.db, self.u), 4000.0 + 9000.0)        # every mode (the engine's sum)
+        self.assertEqual(oe.committed_margin(self.db, self.u, 'live'), 4000.0)
+        self.assertEqual(oe.committed_margin(self.db, self.u, 'paper'), 9000.0)
+        self.assertIsNone(self.cap(50, 40000.0))                                       # first manual order: fits
+        self.db.add(Order(user_id=self.u.id, symbol='M1', side='LONG', qty=1, entry=100.0, stop=99.0, status='pending',
+                          mode='live', source='manual', margin_used=40000.0))
+        self.db.add(Order(user_id=self.u.id, symbol='FY', side='LONG', qty=1, entry=100.0, stop=99.0, status='open',
+                          mode='live', source='fyers'))                                # taken over: no figure, counts 0
+        self.db.commit()
+        self.assertEqual(oe.committed_margin(self.db, self.u, 'live'), 44000.0)
+        self.assertIn('₹44,000', self.cap(50, 40000.0))                                # the second one is refused
+        self.db.query(Order).filter_by(symbol='M1').update({'status': 'closed'}); self.db.commit()
+        self.assertIsNone(self.cap(50, 40000.0))                                       # closed: its margin is free again
+
+    def test_the_form_records_the_margin_on_the_live_row_only_when_fyers_gave_one(self):
+        import inspect
+        from unittest.mock import patch
+        from server.broker_orders import OrderError
+        from server.routers import trading
+        out = {}
+        with patch('server.broker_orders.fetch_order_margin', return_value={'margin_total': 35301.0, 'margin_avail': 9e9}):
+            trading._intraday_shortfall('A', 'T', 'X', 'LONG', 7, 100.0, 9e9, out)
+        self.assertEqual(out['margin'], 35301.0)
+        with patch('server.broker_orders.fetch_order_margin', side_effect=OrderError('down')):
+            trading._intraday_shortfall('A', 'T', 'X', 'LONG', 7, 100.0, 9e9, out)
+        self.assertIsNone(out['margin'])                           # a guess is never stored as blocked margin
+        self.assertIn("margin_used=(blocks.get('margin') if mode == 'live' else None)", inspect.getsource(trading.place_order))
+
+    def test_place_order_applies_the_cap_after_the_margin_check(self):
+        import inspect
+        from server.routers import trading
+        src = inspect.getsource(trading.place_order)
+        self.assertLess(src.index('_intraday_shortfall('), src.index('_broker_cap_error('))
+        self.assertLess(src.index('_broker_cap_error('), src.index('place_live_order('))

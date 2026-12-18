@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from './api.js'
 import { track } from './analytics.js'
+import { enableNotify, disableNotify, notifyBlocked, notifyOn, notifySupported, showNotification } from './notifier.jsx'
 
 // User-level preferences, available to EVERY user (not just admins): practice simulation + alerts.
 // (Auto-trade settings live on their own "Auto-trade settings" page — not duplicated here.)
@@ -9,6 +10,7 @@ export default function Preferences() {
     <>
       <SimulationSettings />
       <NotificationsSettings />
+      <BrowserNotifySettings />
     </>
   )
 }
@@ -64,6 +66,46 @@ function SimulationSettings() {
         <div style={{ marginTop: 14, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
           <button className="btn danger" onClick={reset}>↻ Reset simulation</button>
           <p className="note" style={{ marginTop: 6 }}>Clears all your practice trades &amp; P&L and restarts a fresh session. Your real paper/live trades are never touched.</p>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function BrowserNotifySettings() {
+  const [on, setOn] = useState(notifyOn())
+  const [msg, setMsg] = useState('')
+  if (!notifySupported()) return null
+  const turnOn = async () => {
+    let ok = await enableNotify()
+    let why = notifyBlocked()
+      ? 'Notifications are blocked for this site in your browser. Allow them in the site settings (the icon left of the address bar), then try again.'
+      : 'Notifications were not allowed. Click Turn on again and choose Allow when your browser asks.'
+    if (ok && !showNotification('Browser notifications are on', 'You will see new tickets, fills and closes here.', 'rr-test')) {
+      // Permission given, yet the browser cannot show one from a page (Chrome on Android): never claim it is on.
+      disableNotify(); ok = false
+      why = 'This browser cannot show notifications from a web page (Chrome on Android, for one). Use the Telegram alerts on this device.'
+    }
+    setOn(ok); setMsg(ok ? '' : why)
+    track('browser_notify_toggled', { enabled: !!ok })
+  }
+  const turnOff = () => { disableNotify(); setOn(false); setMsg(''); track('browser_notify_toggled', { enabled: false }) }
+  return (
+    <div className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel-h"><h2>Browser notifications</h2><span className="hint">On this browser only</span></div>
+      <div className="panel-b">
+        {msg && <div className="banner warn" style={{ marginBottom: 12 }}>{msg}</div>}
+        <p className="note" style={{ marginTop: 0 }}>
+          A desktop notification when a trade is <b>waiting for your Confirm</b>, when an entry <b>fills</b> and when a
+          position <b>closes</b>. They appear while this site is open in any tab of this browser, even in the background.
+          When the site is closed nothing is sent — use the Telegram alerts for that.
+        </p>
+        <div className="row" style={{ gap: 8, marginTop: 12 }}>
+          {on
+            ? <><button className="btn" onClick={turnOff}>Turn off</button>
+                <button className="btn" onClick={() => showNotification('Test notification', 'This is how a trade event will look.', 'rr-test')}>Send a test</button>
+                <span className="faint" style={{ alignSelf: 'center' }}>On for this browser</span></>
+            : <button className="btn primary" onClick={turnOn}>Turn on</button>}
         </div>
       </div>
     </div>

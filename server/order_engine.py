@@ -189,9 +189,7 @@ def _parity_ctx(db: Session, user: User, cfg: dict):
             token = None
         if not token:
             return None
-    committed = sum((o.margin_used or 0.0) for o in db.query(Order).filter(
-        Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
-        Order.status.in_(('open', 'pending'))).all())
+    committed = committed_margin(db, user)
     blocked_manual: set[str] = set()
     if bool(cfg.get('block_reentry_after_manual_exit', True)):
         today = now_ist().date()
@@ -246,6 +244,18 @@ def _log_skipped_old(user_id: int, row: dict, fresh_sec: int, price, day) -> boo
 # short verdict here. Recording never changes what is traded and never raises.
 _VERDICTS_SAVED: dict = {}      # (user_id, day, strategy, symbol) -> (side, code, reason) as last written
 _VERDICTS_LOADED: dict = {'day': None}
+
+
+def committed_margin(db: Session, user: User, mode: str | None = None) -> float:
+    """Broker margin blocked on the user's open and working rows - EVERY row that recorded one: the auto entries
+    and, since 2026-12-18 (owner: "why are we not fixing it?"), manual orders placed from the app's own form. One sum
+    for the engine's gate, Confirm, the manual form and the Trades page's capital bar, so the "share of FYERS balance
+    usable" cap cannot be passed by placing orders by hand one at a time. Rows without a figure (paper manual orders,
+    positions taken over from FYERS) count as 0, as before. `mode`: only rows of that mode."""
+    conds = [Order.user_id == user.id, Order.status.in_(('open', 'pending')), Order.margin_used.isnot(None)]
+    if mode in ('live', 'paper'):
+        conds.append(Order.mode == mode)
+    return sum((o.margin_used or 0.0) for o in db.query(Order).filter(*conds).all())
 
 
 def _verdict(bag, user_id: int, strategy: str, sym: str, side, code: str, reason: str) -> None:

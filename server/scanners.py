@@ -570,10 +570,54 @@ def auto_verdicts(db: Session, user: User, strategy: str) -> dict:
     try:
         from .models import AutoVerdict
         day = now_ist().date().isoformat()
-        return {v.symbol: {'side': v.side, 'code': v.code, 'reason': v.reason}
-                for v in db.query(AutoVerdict).filter_by(user_id=user.id, day=day, strategy=strategy).all()}
+        out = {v.symbol: {'side': v.side, 'code': v.code, 'reason': v.reason}
+               for v in db.query(AutoVerdict).filter_by(user_id=user.id, day=day, strategy=strategy).all()}
     except Exception:
         return {}
+    try:
+        _settle_awaiting(db, user, strategy, out)
+    except Exception:
+        pass
+    return out
+
+
+_AWAIT_SOURCE = {'orb': 'auto', 'smc': 'auto_smc'}       # Order.source of each strategy's auto tickets
+
+
+def _settle_awaiting(db: Session, user: User, strategy: str, notes: dict) -> None:
+    """A semi ticket's note says "Waiting for you to confirm". The engine does not rewrite it once you have confirmed
+    or skipped (it keeps its first word on a signal), so the card kept saying "waiting" on a trade that was already
+    open. Here the note follows what actually became of today's ticket for that stock."""
+    waiting = [sym for sym, v in notes.items() if v.get('code') == 'awaiting']
+    if not waiting:
+        return
+    from datetime import timezone
+    from .models import Order
+    from .watchpins import bare
+    start = now_ist().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).replace(tzinfo=None)
+    last = {}
+    # Practice rows only in practice, real rows otherwise (as routers/trading._scope). No mode filter: the engine
+    # writes a live user's ticket as paper while in practice or without today's FYERS login.
+    for o in (db.query(Order).filter(Order.user_id == user.id, Order.source == _AWAIT_SOURCE.get(strategy, 'auto'),
+                                     Order.created_at >= start, Order.sim == (1 if user.sim_enabled else 0))
+              .order_by(Order.id).all()):
+        last[bare(o.symbol)] = o                     # the latest ticket per stock today
+    for sym in waiting:
+        o = last.get(bare(sym))
+        if o is None or o.status == 'awaiting' or (notes[sym].get('side') and o.side != notes[sym]['side']):
+            continue
+        if o.status == 'rejected':
+            notes[sym] = {**notes[sym], 'code': 'not_placed',
+                          'reason': 'The order was sent, but the broker rejected it. Nothing was opened.'}
+            continue
+        if o.status in ('open', 'pending'):
+            notes[sym] = {**notes[sym], 'code': 'placed', 'reason': 'Confirmed: the trade is placed.'}
+        elif o.status == 'closed':
+            notes[sym] = {**notes[sym], 'code': 'placed',
+                          'reason': 'Confirmed: the trade was placed and has since closed.'}
+        else:
+            notes[sym] = {**notes[sym], 'code': 'not_taken',
+                          'reason': 'The ticket was not taken (skipped, or withdrawn because the signal changed).'}
 
 
 def _with_user_sizing(db: Session, user: User, state: dict) -> dict:

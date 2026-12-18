@@ -88,6 +88,57 @@ def _paginate(q, page, page_size):
     return total, items
 
 
+def _broker_cap_error(db: Session, user: User, sdata: dict, funds: float, need: float, advice: str) -> str | None:
+    """The user's "share of FYERS balance usable" cap (max_broker_capital_pct), one rule for Confirm, the manual order
+    form and (in the engine's own gate) the auto entries: margin already blocked on the platform's live rows, auto
+    and manual (order_engine.committed_margin), plus
+    this order's margin must stay within pct% of the broker funds. None when it fits or no cap is set (100%)."""
+    try:
+        pct = float(sdata.get('max_broker_capital_pct', 100) or 100)
+    except (TypeError, ValueError):
+        pct = 100.0
+    if pct >= 100:
+        return None
+    from ..order_engine import committed_margin
+    committed = committed_margin(db, user, 'live')          # auto AND manual rows that recorded their margin
+    cap = funds * pct / 100.0
+    if committed + need > cap + 1e-6:
+        return (f'This would exceed your {pct:.0f}% broker-capital cap — margin in use ₹{committed:,.0f} + this '
+                f'₹{need:,.0f} > cap ₹{cap:,.0f}. {advice}')
+    return None
+
+
+def _intraday_shortfall(app_id: str, token: str, symbol: str, side: str, qty: int, entry: float,
+                        balance: float, out: dict | None = None) -> str | None:
+    """Why a live manual order does not fit the account, or None when it does.
+
+    The order is an INTRADAY one, so what it needs is FYERS's intraday MARGIN for it - not the full value of the
+    shares (owner's case 2026-12-18: a sell of 7 FORCEMOT was refused for "needing" its full ₹1.76 lakh, as a delivery
+    order would). The margin and what is available come from FYERS's own calculator - the same figures Confirm and the
+    auto entries read. (The max_broker_capital_pct cap is a separate check: _broker_cap_error.) Only if that cannot be read does the old full-value comparison apply (never a looser one)."""
+    from ..broker_orders import OrderError, fetch_order_margin
+    from ..order_engine import _fy_symbol
+    try:
+        m = fetch_order_margin(app_id, token, symbol=_fy_symbol(symbol), qty=int(qty), side=side)
+        need, avail = float(m['margin_total']), float(m['margin_avail'])
+    except (OrderError, KeyError, TypeError, ValueError):
+        need = avail = None
+    if out is not None:          # what the order blocks, for the cap check that follows (no second broker call)
+        out['need'] = need if (need is not None and need > 0) else entry * qty
+        out['margin'] = need if (need is not None and need > 0) else None     # FYERS's own figure only
+    if need is not None and need > 0:
+        if need > avail + 1e-6:
+            return (f'Not enough margin for this intraday order: FYERS needs ₹{round(need):,} for it and '
+                    f'₹{round(avail):,} is available. Add funds or reduce the quantity.')
+        return None
+    cost = entry * qty
+    if balance <= 0 or cost > balance + 1e-6:
+        return (f"FYERS's intraday margin for this order could not be read, so it was checked against its full "
+                f'value: ~₹{round(cost):,} against an available balance of ₹{round(balance):,}. Try again in a '
+                'moment, or reduce the quantity.')
+    return None
+
+
 @router.post('/orders')
 async def place_order(request: Request, user: User = Depends(require_user),
                       db: Session = Depends(get_db)):
@@ -152,6 +203,7 @@ async def place_order(request: Request, user: User = Depends(require_user),
     risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
 
     broker_oid = None
+    blocks: dict = {}
     if mode == 'live':
         from .. import scanners
         from ..broker_orders import OrderError, fetch_funds, place_live_order
@@ -183,11 +235,14 @@ async def place_order(request: Request, user: User = Depends(require_user),
         except OrderError as e:
             return JSONResponse({'error': 'Could not read your broker balance to place a live '
                                  'order: ' + str(e)}, status_code=400)
-        cost = entry * qty
-        if capital <= 0 or cost > capital + 1e-6:
-            return JSONResponse({'error': f'Insufficient broker balance for this live trade. Needs '
-                                 f'~₹{round(cost):,} but your available balance is ₹{round(capital):,}. '
-                                 'Add funds or reduce the quantity.'}, status_code=400)
+        short = _intraday_shortfall(own.app_id, token, symbol, side, qty, entry, capital, blocks)
+        if short:
+            return JSONResponse({'error': short}, status_code=400)
+        # The same "share of FYERS balance usable" cap Confirm and the auto entries obey (owner 2026-12-18).
+        over = _broker_cap_error(db, user, sdata, capital, blocks.get('need') or entry * qty,
+                                 'Raise the cap in My settings or reduce the quantity.')
+        if over:
+            return JSONResponse({'error': over}, status_code=400)
         # Risk ceiling: the SAME intraday capital the engine sizes from (server/capital.py: one account, one
         # capital - FYERS cash this morning less the swing share, plus today's booked P&L).
         from ..order_engine import _effective_capital
@@ -234,6 +289,9 @@ async def place_order(request: Request, user: User = Depends(require_user),
     o = Order(user_id=user.id, symbol=symbol, side=side, qty=qty, entry=entry,
               stop=stop, target=target, status='pending', order_type=order_type, mode=mode,
               sim=1 if sim else 0, broker_order_id=broker_oid,
+              # the margin FYERS blocks for it (live only), so it counts towards the balance-share cap and the
+              # capital bar like an auto entry does (order_engine.committed_margin)
+              margin_used=(blocks.get('margin') if mode == 'live' else None),
               source=b.get('source', 'manual'), note=b.get('note'))
     db.add(o)
     # Log the SMC confluence snapshot at entry so the trader's REAL trades become labelled training
@@ -347,21 +405,9 @@ def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, tok
         return JSONResponse({'error': f'Not enough margin to fire now — needs ₹{need:,.0f}, available '
                              f'₹{avail:,.0f}.'}, status_code=400)
     sdata = user_settings(user.settings.data if user.settings else None)
-    try:
-        pct = float(sdata.get('max_broker_capital_pct', 100) or 100)
-    except (TypeError, ValueError):
-        pct = 100.0
-    if pct < 100:
-        # Margin-blocked cap: already-committed margin on live auto positions + this order's margin must
-        # stay within pct% of broker funds (same rule the engine's gate enforces).
-        committed = sum((x.margin_used or 0.0) for x in db.query(Order).filter(
-            Order.user_id == user.id, Order.mode == 'live', Order.source.in_(('auto', 'auto_smc')),
-            Order.status.in_(('open', 'pending'))).all())
-        cap = funds * pct / 100.0
-        if committed + need > cap + 1e-6:
-            return JSONResponse({'error': f'This would exceed your {pct:.0f}% broker-capital cap — margin '
-                                 f'in use ₹{committed:,.0f} + this ₹{need:,.0f} > cap ₹{cap:,.0f}. '
-                                 f'Raise the cap or skip.'}, status_code=400)
+    over = _broker_cap_error(db, user, sdata, funds, need, 'Raise the cap or skip.')
+    if over:
+        return JSONResponse({'error': over}, status_code=400)
     return None
 
 
@@ -817,6 +863,23 @@ def _fyers_working(user: User, mode: str, pm: dict) -> list:
         return []
 
 
+def notify_snapshot(db: Session, user: User) -> dict:
+    """Today's orders of the user's own trading mode, as the few fields a browser notification needs (new ticket
+    awaiting Confirm, fill, close). One small query; the page works out what changed between two reads."""
+    from datetime import timezone
+    from radar.utils import now_ist
+    start = now_ist().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).replace(tzinfo=None)
+    mode = 'live' if user.trading_mode == 'live' else 'paper'
+    rows = (_scope(db.query(Order).filter(Order.user_id == user.id, Order.created_at >= start), user, mode)
+            .order_by(Order.id.desc()).limit(200).all())
+    # `ctx`: which set of orders this is. When it changes (practice switched on or off, trading mode changed) the page
+    # must start a new baseline, not announce every order of the other set as new.
+    return {'ctx': 'sim' if user.sim_enabled else mode,
+            'items': [{'id': o.id, 'symbol': o.symbol, 'side': o.side, 'qty': o.qty, 'status': o.status,
+                      'entry': o.entry, 'stop': o.stop, 'fill_price': o.fill_price, 'pnl': o.pnl,
+                      'exit_reason': o.exit_reason, 'mode': o.mode, 'source': o.source} for o in rows]}
+
+
 def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
     """Consolidated live Trades view (pnl + open positions + working orders + semi tickets awaiting Confirm) in ONE call — the payload the
     SSE `/api/stream?channel=trades` pushes, so the FE replaces its 5s poll with a server push. Same data
@@ -832,7 +895,7 @@ def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
              .order_by(Order.created_at.desc()).limit(50).all())
     pos = [o.public(last_price=pm.get(_bare(o.symbol))) for o in opens]
     wrk = [o.public(last_price=pm.get(_bare(o.symbol))) for o in pend] + _fyers_working(user, mode, pm)
-    return {'pnl': compute_pnl(db, user, mode), 'awaiting': {'items': [o.public() for o in waits],
+    return {'pnl': compute_pnl(db, user, mode), 'awaiting': {'items': [o.public(last_price=pm.get(_bare(o.symbol))) for o in waits],
                                                              'total': len(waits)},
             'positions': {'items': pos, 'total': len(pos),
                           'running_pnl': round(sum((i['unrealized'] or 0) for i in pos), 2)},
@@ -861,7 +924,7 @@ def _capital_today(db: Session, user: User, mode: str = ''):
         held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
                                       Order.status.in_(('open', 'pending')),
                                       Order.mode == ('live' if live else 'paper')).all()
-        used = sum((o.margin_used or 0.0) for o in held)
+        used = oe.committed_margin(db, user, 'live' if live else 'paper')   # incl. manual orders from the form
         slots = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
         return {'capital': round(intraday), 'source': 'fyers' if live else 'settings',
                 'account_total': round(snap['total']), 'swing_share_pct': snap['swing_share_pct'],
