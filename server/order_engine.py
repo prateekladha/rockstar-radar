@@ -2516,6 +2516,13 @@ def _resolve_entry(o: Order, info: dict) -> bool:
                 o.margin_used = round(o.margin_used * fq / o.qty, 2)
             o.note = ((o.note or '') + f' [PART FILL {fq}/{o.qty}]')[:255]
             o.qty = fq
+        elif st == 'filled' and fq > 0 and fq != int(o.qty or 0):
+            # FYERS filled a different size than the row says (a size change that reached FYERS but was not saved
+            # here, or the reverse). What is HELD is what FYERS filled: the row follows, so the stop is sized to it.
+            if o.margin_used and o.qty:
+                o.margin_used = round(o.margin_used * fq / o.qty, 2)
+            o.note = ((o.note or '') + f' [FILLED {fq}, ROW SAID {o.qty}]')[:255]
+            o.qty = fq
         o.status = 'open'
         o.fill_price = info.get('traded_price') or o.entry
         o.filled_at = datetime.utcnow()

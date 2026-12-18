@@ -19,17 +19,58 @@ const istDay = (iso) => {
 // fill is near CMP, not the prepared Entry). The stop and target are fixed levels: a fill closer to the stop risks
 // less but can be stopped by ordinary noise; a fill further away risks more than the ticket planned.
 export function nowRisk(o) {
-  const { ltp, stop, target, qty, entry, side } = o
+  const { stop, target, qty, entry, side } = o
+  const limit = o.order_type === 'limit'
+  const ltp = limit ? entry : o.ltp            // a limit ticket fills at its own price (or better), not at CMP
   if (ltp == null || stop == null || !qty) return null
   const long = side === 'LONG'
+  // Confirm refuses any ticket whose stop or target the CURRENT price has already passed - also a limit ticket.
+  if (o.ltp != null && (long ? o.ltp <= stop : o.ltp >= stop)) return { past: 'stop' }
+  if (o.ltp != null && target != null && (long ? o.ltp >= target : o.ltp <= target)) return { past: 'target' }
   const perShare = long ? ltp - stop : stop - ltp
   if (perShare <= 0) return { past: 'stop' }
   const reward = target != null ? (long ? target - ltp : ltp - target) : null
   if (reward != null && reward <= 0) return { past: 'target' }
   const planned = entry != null ? Math.abs(entry - stop) * qty : null
-  return { risk: perShare * qty, rr: reward != null ? reward / perShare : null, planned,
-           stopPct: perShare / ltp * 100 }
+  return { risk: perShare * qty, rr: reward != null ? reward / perShare : null, planned: limit ? null : planned,
+           stopPct: perShare / ltp * 100, limit }
 }
+// The Entry of a semi ticket: MKT (Confirm sends a market order; the figure is the signal's level) or LMT (your own
+// price: Confirm places a limit order there). Editing the figure makes it LMT; "use market" turns it back.
+function TicketEntryCell({ o, onSaved, live }) {
+  const limit = o.order_type === 'limit'
+  const [editing, setEditing] = useState(false)
+  const [val, setVal] = useState('')
+  const [err, setErr] = useState('')
+  const post = async (body) => {
+    try { await api(`/api/orders/${o.id}/entry`, { method: 'POST', body }); setErr(''); setEditing(false); onSaved && onSaved() }
+    catch (e) { setErr(e.message || 'Error') }
+  }
+  if (editing) {
+    return (
+      <td className="num">
+        <div style={{ display: 'flex', gap: 4, alignItems: 'center', justifyContent: 'flex-end' }}>
+          <input value={val} autoFocus placeholder="limit price" onChange={e => setVal(e.target.value.replace(/[^\d.]/g, ''))}
+            style={{ width: 76, textAlign: 'right', padding: '3px 5px' }} />
+          <button className="btn primary" style={{ padding: '3px 7px' }} title="Make it a limit order at this price"
+            onClick={() => post({ entry: Number(val) })}>✓</button>
+          <button className="btn" style={{ padding: '3px 7px' }} onClick={() => { setEditing(false); setErr('') }}>✕</button>
+        </div>
+        {err && <div className="err-txt cell-err">{err}</div>}
+      </td>)
+  }
+  return (
+    <td className="num">
+      <span>{fmt(o.entry)}</span>{' '}
+      {live && <><span className="srcchip" title={limit ? 'Confirm places a limit order at this price' : 'Confirm sends a market order; this figure is only a reference level'}>{limit ? 'LMT' : 'MKT'}</span>{' '}</>}
+      <button className="btn" title="Set your own entry price (limit order)" style={{ padding: '2px 6px', fontSize: 11 }}
+        onClick={() => { setErr(''); setVal(o.ltp != null ? String(o.ltp) : (o.entry != null ? String(Math.round(o.entry * 100) / 100) : '')); setEditing(true) }}>✎</button>
+      {live && limit && <>{' '}<button className="btn" title="Back to a market order (the risk is re-checked at the current price)" style={{ padding: '2px 6px', fontSize: 11 }}
+        onClick={() => post({ market: true })}>MKT</button></>}
+      {err && <div className="err-txt cell-err">{err}</div>}
+    </td>)
+}
+
 function NowRisk({ o, live }) {
   const n = nowRisk(o)
   if (!n) return <span className="faint">—</span>
@@ -38,7 +79,7 @@ function NowRisk({ o, live }) {
   return (
     <div style={{ lineHeight: 1.35 }}>
       <div className={more ? 'down' : undefined}>{money(n.risk)} risk{n.rr != null ? <> · R:R {n.rr.toFixed(2)}</> : ''}</div>
-      <div className="faint" style={{ fontSize: 11.5 }}>stop {n.stopPct.toFixed(2)}% away{n.planned != null ? <> · planned {money(n.planned)}</> : ''}</div>
+      <div className="faint" style={{ fontSize: 11.5 }}>{n.limit ? 'at your limit price · ' : ''}stop {n.stopPct.toFixed(2)}% away{n.planned != null ? <> · planned {money(n.planned)}</> : ''}</div>
     </div>)
 }
 
@@ -306,20 +347,23 @@ export default function Trades() {
           {awaitMsg && <div className="banner err" style={{ margin: '0 0 12px' }}>{awaitMsg}</div>}
           {mode === 'live' && (
             <div className="banner warn" style={{ margin: '0 0 12px' }}>
-              <b>Confirm sends a market order.</b> It fills at the price available at that moment (see <b>CMP</b>), which
-              can differ from the <b>Entry</b> shown — Entry is the level the signal was prepared at. The longer a ticket
-              waits, the further the price may have moved, and your actual risk in rupees changes with the fill.
+              <b>A ticket marked MKT is sent as a market order.</b> It fills at the price available at that moment (see{' '}
+              <b>CMP</b>), which can differ from the <b>Entry</b> shown — and your risk in rupees changes with the fill.
+              To choose your own price, edit <b>Entry</b>: the ticket becomes a <b>limit order (LMT)</b> that Confirm
+              places at FYERS at that price; it fills there or better, or waits in Working orders until it does (cancel
+              it there if the trade no longer makes sense).
             </div>)}
           <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
             <table>
-              <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
+              <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num" title="MKT: Confirm sends a market order, Entry is only the signal's level. LMT: Confirm places a limit order at this price.">Entry</th>
                 <th className="num" title="Current market price">CMP</th><th className="num">Stop</th><th className="num">Target</th>
                 <th className="num" title="What the trade would look like if it filled at the current price: rupees at risk down to the stop, and reward-to-risk up to the target. The ticket's own figures are for a fill at Entry.">If confirmed now</th><th></th></tr></thead>
               <tbody>
                 {awaiting.map(o => <tr key={o.id}>
                   <td className="sym-cell">{bare(o.symbol)}</td><td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
-                  <EditLevelCell o={o} field="qty" onSaved={onTargetSaved} /><td className="num">{fmt(o.entry)}</td>
+                  <EditLevelCell o={o} field="qty" onSaved={onTargetSaved} />
+                  <TicketEntryCell o={o} onSaved={onTargetSaved} live={mode === 'live'} />
                   <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
                   <EditLevelCell o={o} field="stop" onSaved={onTargetSaved} /><td className="num">{o.target != null ? fmt(o.target) : '—'}</td>
                   <td className="num"><NowRisk o={o} live={mode === 'live'} /></td>
@@ -498,7 +542,7 @@ function EditLevelCell({ o, field, onSaved }) {
         <button className="btn" style={{ padding: '3px 7px' }}
           onClick={() => { setEditing(false); setErr('') }}>✕</button>
       </div>
-      {err && <div className="err-txt" style={{ fontSize: 10, textAlign: 'right' }}>{err}</div>}
+      {err && <div className="err-txt cell-err">{err}</div>}
     </td>
   )
 }

@@ -276,16 +276,219 @@ class EditAwaitingTicketTest(SignalWithdrawnTest):
         code, msg = self.edit('qty', 10, capital=20000.0)                      # 31,154 of shares on 20,000 capital
         self.assertEqual(code, 400); self.assertIn('larger than one position may be', msg)
 
+    def entry(self, body, cmp_=None, capital=1000000.0):
+        from unittest.mock import Mock
+        req = Mock()
+        async def b():
+            return body
+        req.json = b
+        with patch.object(oe, '_price_map', return_value=({'GLENMARK': cmp_} if cmp_ else {})), \
+             patch.object(oe, '_trading_capital', return_value=capital), \
+             patch.object(oe, '_effective_capital', side_effect=lambda db, u, c, sd, cfg: c):
+            r = asyncio.run(trading.update_entry(self.o.id, req, user=self.u, db=self.db))
+        self.db.refresh(self.o)
+        return (r.status_code, json.loads(r.body)['error']) if hasattr(r, 'status_code') else (200, r)
+
+    def test_setting_your_own_entry_makes_the_ticket_a_limit_order(self):
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()
+        # Owner 2026-12-18: "i understood from the chart what is the right entry ... but i cant fill during confirm".
+        self.assertEqual(self.o.order_type, 'market')
+        code, out = self.entry({'entry': 3100.0}, cmp_=3118.0)
+        self.assertEqual((code, out['entry'], out['order_type'], out['status']), (200, 3100.0, 'limit', 'awaiting'))
+        code, msg = self.entry({'entry': 3050.0})                      # a LONG entry below its stop
+        self.assertEqual(code, 400); self.assertIn('above the stop', msg)
+        code, msg = self.entry({'entry': 3500.0})                      # 3 x (3500 - 3057.57) = 1,327 > the 1,000 limit
+        self.assertEqual(code, 400); self.assertIn('over your limit', msg)
+        self.assertEqual((self.o.entry, self.o.order_type), (3100.0, 'limit'))
+        code, msg = self.entry({'market': True})                       # back to market needs a live price
+        self.assertEqual(code, 409); self.assertIn('no live price', msg)
+        code, out = self.entry({'market': True}, cmp_=3118.0)          # 3 x (3118 - 3057.57) = 181: fits
+        self.assertEqual((code, out['order_type'], out['entry']), (200, 'market', 3118.0))
+
+    def test_a_limit_ticket_cannot_be_enlarged_and_then_fired_at_the_market(self):
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()
+        # Review finding: LMT just above the stop -> tiny risk per share -> a huge quantity fits the limit -> "MKT".
+        self.assertEqual(self.entry({'entry': 3060.0}, cmp_=3118.0)[0], 200)         # 2.43 a share
+        self.assertEqual(self.edit('qty', 300, cmp_=3118.0, capital=1500000.0)[0], 200)   # 729 at the limit price
+        code, msg = self.entry({'market': True}, cmp_=3118.0, capital=1500000.0)     # 300 x 60.43 = 18,129 at the market
+        self.assertEqual(code, 400); self.assertIn('over your limit', msg)
+        self.assertEqual((self.o.order_type, self.o.qty), ('limit', 300))
+
+    def test_a_working_order_keeps_the_risk_ceiling_and_cannot_be_edited_while_confirming(self):
+        self.o.status, self.o.order_type = 'pending', 'limit'; self.db.commit()      # paper working order
+        code, msg = self.edit('qty', 20)                                             # 1,157.60 > 1,000
+        self.assertEqual(code, 400); self.assertIn('over your limit', msg)
+        code, msg = self.edit('stop', 2700.0)
+        self.assertEqual(code, 400)
+        self.o.margin_used = 300.0; self.db.commit()
+        self.assertEqual(self.edit('qty', 6)[0], 200); self.assertEqual(self.o.margin_used, 600.0)
+        self.o.mode = 'live'; self.o.broker_order_id = None; self.db.commit()        # Confirm in flight / unacknowledged
+        code, msg = self.edit('qty', 2)
+        self.assertEqual(code, 409); self.assertIn('still being confirmed', msg); self.assertEqual(self.o.qty, 6)
+
+    def test_the_row_follows_the_size_fyers_actually_filled(self):
+        self.o.mode, self.o.status, self.o.margin_used = 'live', 'pending', 300.0
+        self.assertTrue(oe._resolve_entry(self.o, {'status': 'filled', 'filled_qty': 9, 'traded_price': 3110.0}))
+        self.assertEqual((self.o.status, self.o.qty, self.o.margin_used), ('open', 9, 900.0))
+        self.assertIn('FILLED 9, ROW SAID 3', self.o.note)
+        self.o.status, self.o.note = 'pending', ''
+        self.assertTrue(oe._resolve_entry(self.o, {'status': 'filled', 'filled_qty': 9, 'traded_price': 3110.0}))
+        self.assertEqual(self.o.note, '')                                            # the usual case: nothing noted
+        self.o.status = 'pending'
+        oe._resolve_entry(self.o, {'status': 'filled', 'traded_price': 3110.0})      # no size in the record: row kept
+        self.assertEqual(self.o.qty, 9)
+
+    def confirm_live(self, cmp_=None, capital=1000000.0):
+        sent = []
+        with patch.object(oe, '_account_gate', return_value=(False, '', False)), \
+             patch.object(oe, '_price_map', return_value=({'GLENMARK': cmp_} if cmp_ else {})), \
+             patch.object(oe, '_live_creds', return_value=('A', 'T')), patch.object(oe, '_manual_positions', return_value={}), \
+             patch.object(oe, '_fyers_held', return_value={}), \
+             patch.object(oe, '_trading_capital', return_value=capital), \
+             patch.object(oe, '_effective_capital', side_effect=lambda db, u, c, sd, cfg: c), \
+             patch.object(trading, '_revalidate_live_confirm', return_value=None), \
+             patch('server.broker_orders.place_live_order', side_effect=lambda *a, **k: sent.append(k) or 'OID9'):
+            r = asyncio.run(trading.confirm_order(self.o.id, user=self.u, db=self.db))
+        self.db.refresh(self.o)
+        return r, sent
+
+    def test_confirm_measures_an_edited_ticket_at_the_price_it_fills_at(self):
+        # Third review: [market toggle | limit next to the stop] -> huge quantity -> price comes back -> Confirm.
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()         # LONG 3 @ 3115.45, stop 3057.57
+        self.assertEqual(self.entry({'entry': 3060.0}, cmp_=3060.5)[0], 200)         # LMT a hair above the stop
+        self.assertEqual(self.edit('qty', 320, cmp_=3060.5, capital=4000000.0)[0], 200)   # 2.43 x 320 = 778 at the limit
+        code, _ = self.entry({'market': True}, cmp_=3060.0, capital=4000000.0)       # still tiny at this price
+        self.assertEqual(code, 200)
+        self.assertIn('[EDITED]', self.o.note)
+        r, sent = self.confirm_live(cmp_=3115.45, capital=4000000.0)                 # 57.88 x 320 = 18,522 > 4,000
+        self.assertEqual(r.status_code, 400); self.assertIn('18,522', json.loads(r.body)['error'])
+        self.assertEqual((sent, self.o.status), ([], 'awaiting'))                    # nothing was sent
+        self.assertEqual(self.edit('qty', 60, cmp_=3115.45, capital=4000000.0)[0], 200)   # 3,473: fits
+        r, sent = self.confirm_live(cmp_=3115.45, capital=4000000.0)
+        self.assertFalse(hasattr(r, 'status_code'), getattr(r, 'body', b''))
+        self.assertEqual((sent[0]['qty'], sent[0]['order_type']), (60, 'market'))
+
+    def test_an_edited_market_ticket_is_never_fired_without_a_live_price(self):
+        # Fourth review: with no price the check fell back to the row's entry - possibly a price next to the stop.
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()
+        self.assertEqual(self.edit('stop', 3113.0, capital=4000000.0)[0], 200)       # no price: checked against entry only
+        self.assertEqual(self.edit('qty', 320, capital=4000000.0)[0], 200)           # 2.45 x 320 = 784
+        r, sent = self.confirm_live(cmp_=None, capital=4000000.0)
+        self.assertEqual(r.status_code, 409); self.assertIn('no live price', json.loads(r.body)['error'])
+        self.assertEqual((sent, self.o.status), ([], 'awaiting'))
+        r, sent = self.confirm_live(cmp_=3170.0, capital=4000000.0)                  # 57 x 320 = 18,240
+        self.assertEqual(r.status_code, 400); self.assertEqual(sent, [])
+        self.assertEqual(self.entry({'entry': 3115.45}, cmp_=3170.0, capital=4000000.0)[0], 200)   # as a limit: 784
+        r, sent = self.confirm_live(cmp_=None, capital=4000000.0)                    # a limit needs no live price
+        self.assertFalse(hasattr(r, 'status_code'), getattr(r, 'body', b''))
+        self.assertEqual((sent[0]['order_type'], sent[0]['qty']), ('limit', 320))
+
+    def test_the_edited_marker_survives_a_long_note(self):
+        self.o.note = 'x' * 255; self.db.commit()
+        self.assertEqual(self.edit('qty', 2)[0], 200)
+        self.assertTrue(self.o.note.endswith('[EDITED]')); self.assertEqual(len(self.o.note), 255)
+
+    def test_an_untouched_engine_ticket_is_not_measured_again_at_confirm(self):
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.o.qty = 17; self.db.commit()   # 984 at its level
+        r, sent = self.confirm_live(cmp_=3140.0)                                     # drifted: 1,401 at the price
+        self.assertFalse(hasattr(r, 'status_code'), getattr(r, 'body', b''))        # as before this change
+        self.assertEqual(len(sent), 1)
+
+    def test_small_guards(self):
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()
+        code, out = self.entry({'market': True}, cmp_=3060.0)                        # already market: nothing changes
+        self.assertEqual((code, out['entry'], out['order_type']), (200, 3115.45, 'market'))
+        self.assertNotIn('[EDITED]', self.o.note or '')
+        with patch('server.broker_orders._tick', side_effect=lambda p, sym=None: round(round(p / 0.05) * 0.05, 2)):
+            code, msg = self.entry({'entry': 3057.58})                               # rounds to 3057.60: above the stop
+            self.assertEqual(code, 200); self.assertEqual(self.o.entry, 3057.6)
+            self.o.stop = 3057.59; self.db.commit()
+            code, msg = self.entry({'entry': 3057.6})
+            self.assertEqual(code, 200)
+            code, msg = self.entry({'entry': 3057.61})                               # rounds DOWN to 3057.60 > 3057.59: ok
+            self.assertEqual(code, 200)
+        self.o.stop = None; self.db.commit()
+        code, msg = self.edit('qty', 50)
+        self.assertEqual(code, 400); self.assertIn('no stop', msg)
+        self.assertEqual(self.edit('qty', 2)[0], 200)
+
+    def test_confirm_places_the_limit_order_at_your_price(self):
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()
+        self.assertEqual(self.entry({'entry': 3100.0})[0], 200)
+        r, sent = self.confirm_live()
+        self.assertFalse(hasattr(r, 'status_code'), getattr(r, 'body', b''))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]['order_type'], sent[0]['entry'], sent[0]['qty'], sent[0]['stop']), ('limit', 3100.0, 3, 3057.57))
+        self.db.refresh(self.o)
+        self.assertEqual((self.o.status, self.o.broker_order_id, self.o.order_type), ('pending', 'OID9', 'limit'))
+
+    def test_a_live_working_order_is_changed_at_fyers_before_the_row(self):
+        from server.broker_orders import OrderError
+        self.o.mode, self.o.status, self.o.order_type, self.o.broker_order_id = 'live', 'pending', 'limit', 'OID9'
+        self.db.commit()
+        calls = []
+        def run(fn, body, **mod):
+            from unittest.mock import Mock
+            req = Mock()
+            async def b():
+                return body
+            req.json = b
+            with patch.object(trading, '_live_creds', return_value=('A', 'T')), \
+                 patch('server.broker_orders.modify_live_order', side_effect=mod.get('fail') or (lambda *a, **k: calls.append((a, k)))):
+                r = asyncio.run(fn(self.o.id, req, user=self.u, db=self.db))
+            self.db.refresh(self.o)
+            return r.status_code if hasattr(r, 'status_code') else 200
+        self.assertEqual(run(trading.update_qty, {'qty': 5}), 200)
+        self.assertEqual((calls[-1][0][2], calls[-1][1]['qty'], calls[-1][1]['order_type'], self.o.qty), ('OID9', 5, 1, 5))
+        self.assertEqual(run(trading.update_entry, {'entry': 3090.0}), 200)
+        self.assertEqual((calls[-1][1]['limit_price'], self.o.entry), (3090.0, 3090.0))
+        def boom(*a, **k):
+            raise OrderError('rejected')
+        self.assertEqual(run(trading.update_qty, {'qty': 9}, fail=boom), 400)        # FYERS refused: the row keeps 5
+        self.assertEqual(self.o.qty, 5)
+        self.o.order_type = 'market'; self.db.commit()                               # a market order is never editable
+        n = len(calls)
+        self.assertEqual(run(trading.update_qty, {'qty': 2}), 400)
+        self.assertEqual((len(calls), self.o.qty), (n, 5))
+        self.o.mode, self.o.order_type = 'paper', 'limit'; self.db.commit()          # paper: no broker call
+        self.assertEqual(run(trading.update_qty, {'qty': 2}), 200)
+        self.assertEqual((len(calls), self.o.qty), (n, 2))
+
     def test_a_short_ticket_mirrors_the_rules(self):
         self.o.side, self.o.entry, self.o.stop, self.o.qty = 'SHORT', 25080.42, 25312.65, 7      # FORCEMOT: 1,625.61
         self.db.commit()
-        code, msg = self.edit('stop', 25490.0, cmp_=25215.0, capital=2000000.0)      # 2,867.06 against a 2,000 limit
+        code, msg = self.edit('stop', 25490.0, cmp_=25215.0, capital=2000000.0)      # 409.58 x 7 = 2,867 > 2,000
         self.assertEqual(code, 400); self.assertIn('₹2,867', msg)
         self.assertEqual(self.edit('qty', 4, capital=2000000.0)[0], 200)             # smaller first...
         self.assertEqual(self.edit('stop', 25490.0, cmp_=25215.0, capital=2000000.0)[0], 200)   # ...then 1,638.32 fits
         code, msg = self.edit('stop', 25200.0, cmp_=25215.0, capital=2000000.0)      # a short's stop below the price
         self.assertEqual(code, 400); self.assertIn('already through that stop', msg)
         self.assertEqual((self.o.qty, self.o.stop), (4, 25490.0))
+
+    def test_a_live_market_ticket_is_measured_from_the_worse_of_price_and_signal_level(self):
+        # Verification finding: sized while the price sat next to the stop, fired after it came back -> 15x the limit.
+        self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()         # LONG 3 @ 3115.45, stop 3057.57
+        code, msg = self.edit('qty', 300, cmp_=3060.0)           # 2.43 a share at the price, 57.88 at the level
+        self.assertEqual(code, 400); self.assertIn('over your limit', msg)
+        self.assertEqual(self.edit('qty', 10, cmp_=3150.0)[0], 200)                  # 92.43 x 10 = 924 at the price
+        code, msg = self.edit('qty', 11, cmp_=3150.0)            # 1,017 at the price (636 at the level): the worse counts
+        self.assertEqual(code, 400)
+        self.assertEqual(self.edit('qty', 5, cmp_=3150.0)[0], 200)                   # smaller: always allowed
+        self.assertEqual(self.o.qty, 5)
+
+    def test_a_paper_ticket_is_measured_from_its_entry_where_it_fills(self):
+        self.assertEqual(self.edit('qty', 17, cmp_=3060.0)[0], 200)                  # 57.88 x 17 = 984: the price is ignored
+        code, msg = self.edit('qty', 18, cmp_=3060.0)                                # 1,042
+        self.assertEqual(code, 400)
+        code, msg = self.entry({'market': True}, cmp_=3118.0)                        # paper has no market order
+        self.assertEqual(code, 400); self.assertIn('paper ticket', msg)
+
+    def test_without_a_risk_rule_edits_are_not_blocked(self):
+        from server.models import Settings
+        self.db.query(Settings).filter_by(user_id=self.u.id).update({'data': {'capital_inr': 1000000, 'risk_pct': 0}})
+        self.db.commit(); self.db.refresh(self.u)
+        with patch('radar.utils.load_config', return_value={'risk_pct': 0}):
+            self.assertEqual(self.edit('qty', 50)[0], 200)
 
 
 if __name__ == '__main__':

@@ -269,6 +269,11 @@ textarea{min-height:160px;resize:vertical;font-family:var(--mono)}
 .planrow .pk{color:var(--dim);min-width:92px;flex:none}
 .planrow .pv{font-weight:600}
 .err-txt{color:var(--short-ink);font-size:11.5px;margin-top:5px}
+/* An error under an edit box inside a table cell. It must never set the column's width (a long message used to
+   stretch the whole table): width:0 + min-width:100% makes it exactly as wide as the cell already is, and it wraps.
+   The cell is at least wide enough for the edit box, so the text has room. */
+.cell-err{width:0;min-width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere;text-align:right;
+  font-size:10.5px;line-height:1.35;font-family:var(--sans);font-variant-numeric:normal}
 .tf-tabs{display:inline-flex;gap:4px;margin-left:14px;background:#0c1322;border:1px solid var(--border);border-radius:9px;padding:3px}
 .tf{background:none;border:none;color:var(--dim);font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border-radius:6px;cursor:pointer}
 .tf:hover{color:var(--text)}.tf.active{background:var(--accent);color:#fff}

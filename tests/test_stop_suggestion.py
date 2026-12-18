@@ -242,6 +242,34 @@ class ManualSizeFromFyersTest(__import__('unittest').TestCase):
         code, msg = self.post(100, 1950.0, self.OK)                 # risk 4,700 > 2,650
         self.assertEqual(code, 400); self.assertIn('over your limit', msg); self.assertEqual(self.placed, [])
 
+    def test_a_market_orders_risk_is_measured_from_the_farther_of_price_and_typed_entry(self):
+        # Review: entry typed 0.05 above the stop + a large quantity passed the risk rule and filled at the market.
+        import asyncio
+        from unittest.mock import AsyncMock, Mock, patch
+        from server import order_engine as oe, scanners
+        def post(entry, stop, qty, price, order_type='market'):
+            req = Mock(); req.json = AsyncMock(return_value={'symbol': 'NSE:BHARTIARTL-EQ', 'side': 'LONG', 'qty': qty,
+                                                             'entry': entry, 'stop': stop, 'order_type': order_type})
+            self.placed = []
+            with patch.object(scanners, '_token_is_fresh_today', return_value=True), \
+                 patch('server.crypto.decrypt', return_value='T'), \
+                 patch('server.broker_orders.fetch_funds', return_value=177017.0), \
+                 patch('server.broker_orders.fetch_order_margin', **self.OK), \
+                 patch('server.broker_orders.place_live_order', side_effect=lambda *a, **k: self.placed.append(k) or 'OID1'), \
+                 patch.object(oe, '_manual_positions', return_value={}), patch.object(oe, '_fyers_held', return_value={}), \
+                 patch.object(oe, '_account_gate', return_value=(False, '', False)), \
+                 patch.object(oe, '_price_map', return_value=({'BHARTIARTL': price} if price else {})), \
+                 patch.object(oe, '_trading_capital', return_value=177885.0), \
+                 patch.object(oe, '_effective_capital', side_effect=lambda db, u, c, sd, cfg: 176667.0):
+                r = asyncio.run(tr.place_order(req, self.user, self.db))
+            return r.status_code if hasattr(r, 'status_code') else 200
+        self.assertEqual(post(1975.05, 1975.0, 100, 1997.0), 200)        # 22 x 100 = 2,200 at the price: within 2,650
+        self.assertEqual(post(1975.05, 1975.0, 200, 1997.0), 400)        # 4,400 at the price (10 at the typed entry)
+        self.assertEqual(self.placed, [])
+        self.assertEqual(post(2010.0, 1975.0, 75, 1997.0), 200)          # typed entry farther than the price: 2,625
+        self.assertEqual(post(2010.0, 1975.0, 80, 1997.0), 400)          # 2,800 from the typed entry
+        self.assertEqual(post(1975.05, 1975.0, 200, 1997.0, order_type='limit'), 200)   # a limit fills at its price
+        self.assertEqual(post(1975.05, 1975.0, 200, None), 200)          # no live price here: as before
     def test_without_a_margin_figure_the_platforms_own_cap_applies(self):
         from server.broker_orders import OrderError
         code, msg = self.post(88, 1975.0, {'side_effect': OrderError('down')})      # 1,75,736 fits balance and 1x
