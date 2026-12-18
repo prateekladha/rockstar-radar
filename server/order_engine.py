@@ -3837,6 +3837,102 @@ def _not_reversed(o: Order, positions) -> bool:
     return net >= 0 if o.side == 'LONG' else net <= 0
 
 
+def _added_shares_fills(db: Session, user: User, app_id, token, o: Order, book: dict, extra: int, fq: int):
+    """One book, at the close of a row whose raised leg also closed `extra` shares the user had added in FYERS before
+    the merge confirmed them (see `_sync_book_positions`: two positions sightings): [(qty, price)] of the user's own
+    entry fills that ARE those shares - or None when today's order book does not prove it, and the caller keeps the
+    "[also closed N of your own shares]" close. Nothing is guessed; the proof is the stock's whole intraday book:
+      * the row is a plain app row: not adopted, nothing merged before, its own entry order (tag rr<id>) filled
+        exactly its quantity, and it has a fill price;
+      * it is this user's only open row in the stock, and no other login's order filled in it;
+      * the user's own (untagged) intraday ENTRY-side fills in the stock add up to exactly `extra`;
+      * every exit-side fill - this row's own orders (rr<id>s/t/x..) and the user's untagged ones - is on this row
+        (already booked, or the `fq` being booked now), so none of the user's sales is unaccounted for;
+      * the stock's intraday book nets to zero (every order, any tag): nothing left over, nothing reversed.
+    Each fill's price is the trade book's true average when it has exactly that order's fills (one read, only here),
+    else the order book's traded price; an order with neither -> None."""
+    if o.mode != 'live' or getattr(o, 'sim', 0) or o.source == 'fyers' or getattr(o, 'fyers_merged', 0):
+        return None
+    if extra <= 0 or o.fill_price is None or not o.broker_order_id:
+        return None
+    sym = watchpins.bare(o.symbol)
+    entry_side = 1 if o.side == 'LONG' else -1
+    tag0 = f'rr{o.id}'
+    attached = {o.stop_order_id, o.target_order_id, o.exit_order_id} - {None}
+    if any(x.id != o.id and watchpins.bare(x.symbol) == sym for x in db.query(Order).filter(
+            Order.user_id == o.user_id, Order.mode == 'live', Order.status.in_(('open', 'pending'))).all()):
+        return None                                    # another row of theirs in this stock: whose shares is unclear
+    if _another_users_trade(db, user, sym, book):
+        return None
+    own_entry = own_exit = user_exit = net = 0
+    adds = []
+    for bid, v in (book or {}).items():
+        if watchpins.bare(str(v.get('symbol') or '')) != sym:
+            continue
+        if str(v.get('product') or 'INTRADAY').upper() not in ('INTRADAY', 'CO', 'BO'):
+            continue
+        f = int(v.get('filled_qty') or 0)
+        side = int(v.get('side') or 0)
+        if not f:
+            continue
+        if side not in (1, -1):
+            return None
+        net += f * side
+        tag = str(v.get('tag') or '')
+        mine = bid == o.broker_order_id or bid in attached or tag in (tag0, tag0 + 's', tag0 + 't') \
+            or tag.startswith(tag0 + 'x')
+        if mine:
+            if side == entry_side:
+                own_entry += f
+            else:
+                own_exit += f
+        elif not _app_tagged(tag):
+            if side == entry_side:
+                adds.append((bid, f, v.get('traded_price')))
+            else:
+                user_exit += f
+    if net != 0 or own_entry != int(o.qty or 0) or sum(f for _, f, _ in adds) != int(extra):
+        return None
+    if own_exit + user_exit != int(o.booked_qty or 0) + int(fq):
+        return None
+    try:
+        from .broker_orders import fetch_trade_averages, OrderError
+        try:
+            true = fetch_trade_averages(app_id, token)
+        except OrderError:
+            true = {}
+        out = []
+        for bid, f, px in adds:
+            if bid in true and int(true[bid][0]) == f:
+                px = true[bid][1]
+            px = float(px or 0)
+            if not px > 0:
+                return None                            # FYERS gave no price for it
+            out.append((f, px))
+        return out
+    except (TypeError, ValueError):
+        return None
+
+
+def _absorb_added_at_close(db: Session, o: Order, fills: list, book: dict) -> int:
+    """The row takes in the shares of `_added_shares_fills` just before it is closed - as `_merge_into_row` would have:
+    its quantity grows, its fill price becomes the quantity-weighted average of its own fill and theirs (what FYERS
+    shows for the position), fyers_merged=1. A part booked earlier is re-based to that average, so the closed row's
+    total equals FYERS's realised P&L for the stock. margin_used is left as it is. Returns the shares added."""
+    n = sum(int(q) for q, _ in fills)
+    q0, p0 = int(o.qty or 0), float(o.fill_price)
+    avg = (p0 * q0 + sum(int(q) * float(px) for q, px in fills)) / (q0 + n)
+    booked = int(o.booked_qty or 0)
+    absorbed = _user_exit_fills(book, o, _open_legs(db, o.user_id))   # as _merge_into_row (read before any change)
+    if booked:
+        o.booked_pnl = round(float(o.booked_pnl or 0.0) + (p0 - avg) * booked * (1 if o.side == 'LONG' else -1), 2)
+    o.qty = q0 + n
+    o.fill_price = avg
+    o.user_fills_absorbed = absorbed
+    o.fyers_merged = 1
+    return n
+
+
 def _own_shares_closed(o: Order) -> int:
     """Shares of the user's own that this row's raised leg closed, as recorded in its note at the close."""
     import re
@@ -3958,9 +4054,30 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
         if fq > rem and per['exit_order_id'] and _extra and fq <= rem + _extra:
             note += f' [also closed {fq - rem} of your own shares]'   # sold on purpose: the stock's last row at a close-all
         elif fq > rem and _raised_cover_not_reversed(o, book, per, get_net):
-            note += f' [also closed {fq - rem} of your own shares]'
-            _alert(db, user, o, 'user_cover', f'{watchpins.bare(o.symbol)}: your FYERS order (whose quantity you had '
-                   f'raised) also closed {fq - rem} of your own shares; the app booked only its {rem}.')
+            # The user's raised leg also closed shares they had added in FYERS before the merge confirmed them. When
+            # the order book proves which fills those were, the row takes them in first - it closes exactly as if
+            # the merge had already happened (the whole quantity, FYERS's average, FYERS's P&L); otherwise as before.
+            try:
+                _adds = _added_shares_fills(db, user, app_id, token, o, book, fq - rem, fq)
+            except Exception as e:                      # never a reason not to close the row
+                print(f'[order-engine] added-shares check skipped for order {o.id}: {type(e).__name__}: {e}')
+                _adds = None
+            _n = 0
+            if _adds:
+                try:                                    # its one read comes before any change to the row
+                    _n = _absorb_added_at_close(db, o, _adds, book)
+                except Exception as e:
+                    print(f'[order-engine] added shares not absorbed for order {o.id}: {type(e).__name__}: {e}')
+                    _n = 0
+            if _n:
+                note += f' [includes {_n} shares you added in FYERS]'
+                _alert(db, user, o, 'book_absorbed_at_close', f'{watchpins.bare(o.symbol)}: your FYERS order (whose '
+                       f'quantity you had raised) closed the whole position; this trade now includes the {_n} shares '
+                       f'you added in FYERS ({rem} -> {_remaining(o)} shares, average entry {float(o.fill_price):.2f}).')
+            else:
+                note += f' [also closed {fq - rem} of your own shares]'
+                _alert(db, user, o, 'user_cover', f'{watchpins.bare(o.symbol)}: your FYERS order (whose quantity you '
+                       f'had raised) also closed {fq - rem} of your own shares; the app booked only its {rem}.')
         elif fq > rem:
             note += f' [OVERFILL {fq}/{rem}]'
             _alert(db, user, o, 'overfill', f'{watchpins.bare(o.symbol)}: exit orders filled {fq} shares against a '

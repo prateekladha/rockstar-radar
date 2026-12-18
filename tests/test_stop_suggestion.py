@@ -188,3 +188,63 @@ class BrokerCapitalCapTest(__import__('unittest').TestCase):
         src = inspect.getsource(trading.place_order)
         self.assertLess(src.index('_intraday_shortfall('), src.index('_broker_cap_error('))
         self.assertLess(src.index('_broker_cap_error('), src.index('place_live_order('))
+
+
+class ManualSizeFromFyersTest(__import__('unittest').TestCase):
+    """Owner 2026-12-18 (100 BHARTIARTL @ 1,997 = ₹1,99,700 on ₹1,76,667 intraday capital, FYERS margin ₹40,020):
+    a manual live order's size limit is FYERS's own intraday leverage, not the engine's 1x-capital cap."""
+    def setUp(self):
+        from server.models import BrokerConnection, Settings
+        eng = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool, future=True)
+        Base.metadata.create_all(eng)
+        self.db = sessionmaker(bind=eng, future=True)()
+        self.user = User(email='m@x', name='M', trading_mode='live', household_id=1)
+        self.db.add(self.user); self.db.flush()
+        self.db.add(BrokerConnection(user_id=self.user.id, broker='fyers', app_id='A', secret_enc='s', token_enc=b'x'))
+        self.db.add(Settings(user_id=self.user.id, data={'risk_pct': 1.5}))
+        self.db.commit()
+
+    def post(self, qty, stop, margin, mode='live'):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock, patch
+        from server import order_engine as oe, scanners
+        self.user.trading_mode = mode; self.db.commit()
+        req = Mock(); req.json = AsyncMock(return_value={'symbol': 'NSE:BHARTIARTL-EQ', 'side': 'LONG', 'qty': qty,
+                                                         'entry': 1997.0, 'stop': stop, 'order_type': 'market'})
+        self.placed = []
+        with patch.object(scanners, '_token_is_fresh_today', return_value=True), \
+             patch('server.crypto.decrypt', return_value='T'), patch('server.routers.trading.decrypt', return_value='T', create=True), \
+             patch('server.broker_orders.fetch_funds', return_value=177017.0), \
+             patch('server.broker_orders.fetch_order_margin', **margin), \
+             patch('server.broker_orders.place_live_order', side_effect=lambda *a, **k: self.placed.append(k) or 'OID1'), \
+             patch.object(oe, '_manual_positions', return_value={}), patch.object(oe, '_fyers_held', return_value={}), \
+             patch.object(oe, '_account_gate', return_value=(False, '', False)), patch.object(oe, '_price_map', return_value={}), \
+             patch.object(oe, '_trading_capital', return_value=177885.0), \
+             patch.object(oe, '_effective_capital', side_effect=lambda db, u, c, sd, cfg: 176667.0):
+            r = asyncio.run(tr.place_order(req, self.user, self.db))
+        return (r.status_code, json.loads(r.body).get('error', '')) if hasattr(r, 'status_code') else (200, r)
+
+    OK = {'return_value': {'margin_total': 40020.0, 'margin_avail': 177017.0}}
+
+    def test_100_shares_worth_more_than_the_capital_are_placed_when_fyers_funds_them(self):
+        code, out = self.post(100, 1975.0, self.OK)                 # risk 2,200 <= 2,650
+        self.assertEqual(code, 200, out)
+        self.assertEqual((out['qty'], out['mode']), (100, 'live'))
+        self.assertEqual(len(self.placed), 1)
+        from server.models import Order
+        self.assertEqual(self.db.query(Order).one().margin_used, 40020.0)
+
+    def test_fyers_margin_is_the_limit(self):
+        code, msg = self.post(500, 1995.0, {'return_value': {'margin_total': 200100.0, 'margin_avail': 177017.0}})
+        self.assertEqual(code, 400); self.assertIn('Not enough margin', msg); self.assertEqual(self.placed, [])
+
+    def test_the_risk_rule_still_bounds_it(self):
+        code, msg = self.post(100, 1950.0, self.OK)                 # risk 4,700 > 2,650
+        self.assertEqual(code, 400); self.assertIn('over your limit', msg); self.assertEqual(self.placed, [])
+
+    def test_without_a_margin_figure_the_platforms_own_cap_applies(self):
+        from server.broker_orders import OrderError
+        code, msg = self.post(88, 1975.0, {'side_effect': OrderError('down')})      # 1,75,736 fits balance and 1x
+        self.assertEqual(code, 200, msg)
+        code, msg = self.post(100, 1975.0, {'side_effect': OrderError('down')})
+        self.assertEqual(code, 400); self.assertIn('could not be read', msg)

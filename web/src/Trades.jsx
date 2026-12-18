@@ -319,9 +319,9 @@ export default function Trades() {
                 {awaiting.map(o => <tr key={o.id}>
                   <td className="sym-cell">{bare(o.symbol)}</td><td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
-                  <td className="num">{o.qty}</td><td className="num">{fmt(o.entry)}</td>
+                  <EditLevelCell o={o} field="qty" onSaved={onTargetSaved} /><td className="num">{fmt(o.entry)}</td>
                   <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
-                  <td className="num">{fmt(o.stop)}</td><td className="num">{o.target != null ? fmt(o.target) : '—'}</td>
+                  <EditLevelCell o={o} field="stop" onSaved={onTargetSaved} /><td className="num">{o.target != null ? fmt(o.target) : '—'}</td>
                   <td className="num"><NowRisk o={o} live={mode === 'live'} /></td>
                   <td><div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
                     <button className="btn primary" disabled={!!halt.halted} title={halt.halted ? 'Trading is stopped' : undefined}

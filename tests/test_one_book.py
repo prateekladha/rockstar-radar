@@ -928,9 +928,12 @@ class RaisedLegBeforeMergeTest(OneBookTest):
         return sum(x['qty'] - x['filledQty'] for x in self.fy.orders.values()
                    if x['symbol'] == sym and x['status'] == WORKING and x['side'] == SELL and x['type'] in types)
 
-    def test_a_raised_stop_filling_the_users_shares_too_is_not_an_overfill(self):
+    def test_a_raised_stop_filling_the_users_shares_too_is_not_an_overfill(self, proven=True):
         o = self.open_app_long(qty=3, stop=95.0, target=110.0)
-        self.fy.manual(X, BUY, 50, 100.0)
+        m = self.fy.manual(X, BUY, 50, 100.0)
+        if not proven:                                                       # FYERS gives no price for the added shares
+            self.fy.orders[m]['tradedPrice'] = 0
+            self.fy.trades[:] = [t for t in self.fy.trades if t['orderNumber'] != m]
         self._raise(o, 53)
         r = self.row(o)                                                      # fills before any merge pass
         self.fy.trigger_stop(r.stop_order_id); self.fy.fill(r.stop_order_id, 95.0)
@@ -949,8 +952,16 @@ class RaisedLegBeforeMergeTest(OneBookTest):
             oe._sync_live(self.db, self.user, self.rows(mode='live')); self.db.commit()
         texts = [str(c.args[-1]) for c in self.alerts.call_args_list]
         self.assertFalse(any('reverse position' in t.lower() for t in texts), texts)
-        self.assertTrue(any('also closed 50 of your own shares' in t for t in texts), texts)
-        self.assertEqual(self.row(o).status, 'closed')
+        # 2026-12-18 (owner's FORCEMOT case): when the order book proves the added shares' price the row takes them in
+        # at the close (AbsorbAddAtCloseTest); unproven, it is the old "also closed N of your own shares" close.
+        want = 'now includes the 50 shares you added in FYERS' if proven else 'also closed 50 of your own shares'
+        self.assertTrue(any(want in t for t in texts), texts)
+        self.assertEqual((self.row(o).status, self.row(o).qty), ('closed', 53 if proven else 3))
+
+    def test_the_same_with_the_added_shares_price_unknown_is_the_old_close(self):
+        self.test_a_raised_stop_filling_the_users_shares_too_is_not_an_overfill(proven=False)
+        self.assertIn('[also closed 50 of your own shares]', self.row(self.rows()[0]).note)
+        self.assertIn('own-shares cover confirmed', self.row(self.rows()[0]).note)
 
     def test_an_over_raise_follows_the_holding_not_the_apps_part(self):
         o = self.open_app_long(qty=3, stop=95.0, target=110.0)
@@ -2332,3 +2343,238 @@ class FreshFifteenTest(OneBookTest):
     def test_a_pending_rows_partial_entry_fill_is_not_swept_by_the_last_open_row(self):
         self.flatten_with_pending_fill(4)
         self.assertEqual(self.fy.net(X), 0)                                  # was -4
+
+
+class AbsorbAddAtCloseTest(OneBookTest):
+    """The owner's FORCEMOT case, 2026-12-18 (two-way sync on): shares added by hand in FYERS, the platform's stop
+    raised to cover them, and that stop filling everything BEFORE the merge had its second positions sighting. The row
+    must end exactly as if the merge had happened first: the whole quantity, the weighted entry, FYERS's P&L - provided
+    the order book proves the added shares' price; otherwise the old "also closed N of your own shares" close."""
+    F = 'NSE:FORCEMOT-EQ'
+
+    def setUp(self):
+        super().setUp()
+        oe._HELD_RAISE.clear()
+
+    def open_app(self, sym, side, qty, entry, stop, target=None):
+        self.fy.ltp[f'NSE:{sym}-EQ'] = entry
+        o = oe._place_auto_order(self.db, self.user, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
+                                 target=target, order_type='market', source='auto', margin_used=1234.5,
+                                 note='t', sdata={}, cfg={}, app_id='A', token='T', exec_mode='auto')
+        self.db.commit()
+        self.fy.fill(self.fy.by_tag(f'rr{o.id}')[0]['id'], entry)
+        self.sync()
+        r = self.row(o)
+        r.filled_at = datetime.utcnow() - timedelta(seconds=60)
+        self.db.commit()
+        bo._PNL_CACHE.clear()
+        return r
+
+    def _slow(self):
+        """An engine pass on the SAME positions snapshot (passes are 5 s apart, snapshots ~45 s): never a second
+        sighting, so the merge cannot happen."""
+        live = [o for o in self.rows(mode='live') if o.status in ('pending', 'open')]
+        oe._sync_live(self.db, self.user, live); self.db.commit()
+
+    def _all(self, n=4):
+        """Full passes as in production: a fresh snapshot each, closed rows included (the closed-row sweep)."""
+        for _ in range(n):
+            bo._PNL_CACHE.clear()
+            oe._sync_live(self.db, self.user, self.rows(mode='live')); self.db.commit()
+
+    def _texts(self):
+        return [str(c.args[-1]) for c in self.alerts.call_args_list]
+
+    def _state(self, o):
+        r = self.row(o)
+        return {c.name: getattr(r, c.name) for c in Order.__table__.columns}
+
+    def _fill_leg(self, bid, price):
+        self.fy.trigger_stop(bid) if self.fy.orders[bid]['type'] in (3, 4) else None
+        self.fy.fill(bid, price)
+
+    # ---- (1) the owner's exact case ----------------------------------------------------------------------
+    def test_1_the_owners_forcemot_short_ends_as_one_14_share_trade(self):
+        o = self.open_app('FORCEMOT', 'SHORT', 7, 25215.0, 25490.0)
+        stop_id = o.stop_order_id
+        self.assertEqual((self.fy.orders[stop_id]['qty'], self.fy.orders[stop_id]['side']), (7, BUY))
+        self.fy.manual(self.F, SELL, 7, 25420.0)                             # 10:44:42 sold 7 more by hand
+        self.fy.orders[stop_id]['qty'] = 14                                  # ...and raised the app's stop to 14
+        self._slow(); self._slow()                                           # passes before it fills: no merge yet
+        self.assertEqual((self.row(o).qty, self.fy.orders[stop_id]['qty']), (7, 14))
+        self._fill_leg(stop_id, 25490.0)                                     # 10:45:41 the stop fills all 14
+        self._slow()
+        r = self.row(o)
+        self.assertEqual((r.status, r.qty, r.exit_reason), ('closed', 14, 'stop'))
+        self.assertAlmostEqual(r.fill_price, 25317.5, places=6)
+        self.assertAlmostEqual(r.exit_price, 25490.0, places=6)
+        self.assertEqual((r.pnl, r.gross_pnl), (-2415.0, -2415.0))
+        self.assertEqual(r.note, 'Stopped out (protective stop leg). [includes 7 shares you added in FYERS]')
+        self.assertEqual((r.fyers_merged, r.margin_used, int(r.booked_qty or 0)), (1, 1234.5, 0))
+        self.assertEqual(r.user_fills_absorbed, 0)                           # the user sold nothing against it
+        self.assertEqual(oe._own_shares_closed(r), 0)
+        texts = self._texts()
+        self.assertEqual(len([t for t in texts if 'now includes the 7 shares you added in FYERS' in t]), 1, texts)
+        self.assertFalse(any('also closed' in t or 'reverse position' in t.lower() or 'filled 14' in t
+                             for t in texts), texts)
+        # every later pass: nothing changes, nothing is alerted, nothing is placed or adopted
+        before, n_alerts, n_orders = self._state(o), len(texts), len(self.fy.orders)
+        for _ in range(3):
+            self._slow()
+        self._all(5)
+        self.assertEqual(self._state(o), before)
+        self.assertEqual(len(self._texts()), n_alerts, self._texts())
+        self.assertEqual(len(self.fy.orders), n_orders)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual((self.fy.net(self.F), self.fy.working()), (0, []))
+        self.assertNotIn('OVERFILL', self.row(o).note)
+
+    def test_1b_the_true_trade_book_price_is_used_when_the_order_book_truncates_it(self):
+        self.fy.truncate_traded_price = True
+        o = self.open_app('FORCEMOT', 'SHORT', 7, 25215.0, 25490.0)
+        m = self.fy.manual_order(self.F, SELL, 7, type=1, limit=25420.0)
+        self.fy.fill(m, 25420.0, qty=4); self.fy.fill(m, 25420.05, qty=3)    # true 25420.0214.., book shows 25420.02
+        self.fy.orders[o.stop_order_id]['qty'] = 14
+        self._slow()
+        self._fill_leg(o.stop_order_id, 25490.0)
+        self._slow()
+        r = self.row(o)
+        self.assertEqual((r.status, r.qty), ('closed', 14))
+        self.assertAlmostEqual(r.fill_price, (7 * 25215.0 + 4 * 25420.0 + 3 * 25420.05) / 14, places=6)
+        self.assertEqual(r.pnl, round(7 * 25215.0 + 4 * 25420.0 + 3 * 25420.05 - 14 * 25490.0, 2))
+
+    # ---- (2) LONG mirror, target leg, an earlier part booking ---------------------------------------------
+    def test_2_long_mirror(self):
+        o = self.open_app('X', 'LONG', 3, 100.0, 95.0, target=110.0)
+        self.fy.manual(X, BUY, 50, 101.0)
+        self.fy.orders[o.stop_order_id]['qty'] = 53
+        self.fy.orders[o.target_order_id]['qty'] = 53
+        self._slow()
+        self._fill_leg(o.stop_order_id, 95.0)
+        self._slow()
+        r = self.row(o)
+        self.assertEqual((r.status, r.qty, r.exit_reason), ('closed', 53, 'stop'))
+        self.assertAlmostEqual(r.fill_price, (3 * 100.0 + 50 * 101.0) / 53, places=6)
+        self.assertEqual(r.pnl, round(53 * 95.0 - (3 * 100.0 + 50 * 101.0), 2))      # -315.0, FYERS's figure
+        self.assertEqual(r.note, 'Stopped out (protective stop leg). [includes 50 shares you added in FYERS]')
+        before, n_alerts = self._state(o), len(self._texts())
+        self._all(5)
+        self.assertEqual(self._state(o), before)
+        self.assertEqual(len(self._texts()), n_alerts, self._texts())
+        self.assertFalse(any('also closed' in t or 'reverse position' in t.lower() for t in self._texts()))
+        self.assertEqual((self.fy.net(X), self.fy.working()), (0, []))
+
+    def test_2b_the_target_leg_instead_of_the_stop(self):
+        o = self.open_app('X', 'LONG', 3, 100.0, 95.0, target=110.0)
+        self.fy.manual(X, BUY, 5, 102.0)
+        self.fy.orders[o.stop_order_id]['qty'] = 8
+        self.fy.orders[o.target_order_id]['qty'] = 8
+        self._slow()
+        self.fy.fill(o.target_order_id, 110.0)
+        self._slow()
+        r = self.row(o)
+        self.assertEqual((r.status, r.qty, r.exit_reason), ('closed', 8, 'target'))
+        self.assertAlmostEqual(r.fill_price, (3 * 100.0 + 5 * 102.0) / 8, places=6)
+        self.assertEqual(r.pnl, round(8 * 110.0 - (3 * 100.0 + 5 * 102.0), 2))
+        self.assertEqual(r.note, 'Target hit (protective target leg). [includes 5 shares you added in FYERS]')
+        self._all(4)
+        self.assertFalse(any('also closed' in t or 'reverse position' in t.lower() for t in self._texts()))
+        self.assertEqual((self.fy.net(X), self.fy.working()), (0, []))
+
+    def test_2c_a_part_booked_earlier_keeps_the_total_equal_to_fyers(self):
+        o = self.open_app('X', 'LONG', 10, 100.0, 95.0, target=110.0)
+        tgt = o.target_order_id
+        self.fy.fill(tgt, 110.0, qty=4)                                      # the target part-fills 4...
+        self.fy.orders[tgt]['status'] = CANCELLED                            # ...and the rest is cancelled at FYERS
+        self.passes(3)
+        r = self.row(o)
+        self.assertEqual((r.status, int(r.booked_qty or 0), r.booked_pnl), ('open', 4, 40.0))
+        self.fy.manual(X, BUY, 6, 103.0)                                     # 6 held + 6 added = 12
+        self.fy.orders[r.stop_order_id]['qty'] = 12
+        self._slow()
+        self.assertEqual(self.row(o).qty, 10)                                # not merged yet
+        self._fill_leg(r.stop_order_id, 95.0)
+        self._slow()
+        r = self.row(o)
+        self.assertEqual((r.status, r.qty, int(r.booked_qty or 0)), ('closed', 16, 4))
+        self.assertAlmostEqual(r.fill_price, (10 * 100.0 + 6 * 103.0) / 16, places=6)
+        # FYERS: bought 10@100 + 6@103, sold 4@110 + 12@95 -> -38.00
+        self.assertEqual(r.pnl, round(4 * 110.0 + 12 * 95.0 - (10 * 100.0 + 6 * 103.0), 2))
+        self.assertIn('[includes 6 shares you added in FYERS]', r.note)
+        self._all(4)
+        self.assertFalse(any('also closed' in t or 'reverse position' in t.lower() for t in self._texts()))
+        self.assertEqual(self.fy.net(X), 0)
+
+    # ---- (3) anything not proven by the order book: the old close, unchanged -------------------------------
+    def _old_close(self, o, own, qty=3, fill=100.0, exit_px=95.0):
+        r = self.row(o)
+        self.assertEqual((r.status, r.qty, r.fill_price, r.exit_reason), ('closed', qty, fill, 'stop'))
+        self.assertEqual(r.pnl, round((exit_px - fill) * qty, 2))
+        self.assertEqual(r.note, f'Stopped out (protective stop leg). [also closed {own} of your own shares]')
+        self.assertFalse(bool(r.fyers_merged))
+        texts = self._texts()
+        self.assertTrue(any(f'also closed {own} of your own shares; the app booked only its {qty}.' in t
+                            for t in texts), texts)
+        self.assertFalse(any('now includes' in t for t in texts), texts)
+
+    def test_3a_price_unknown_keeps_the_old_close(self):
+        o = self.open_app('X', 'LONG', 3, 100.0, 95.0)
+        m = self.fy.manual(X, BUY, 50, 101.0)
+        self.fy.orders[m]['tradedPrice'] = 0                                 # FYERS gives no price for it...
+        self.fy.trades[:] = [t for t in self.fy.trades if t['orderNumber'] != m]   # ...in the trade book either
+        self.fy.orders[o.stop_order_id]['qty'] = 53
+        self._slow()
+        self._fill_leg(o.stop_order_id, 95.0)
+        self._slow()
+        self._old_close(o, 50)
+
+    def test_3b_a_quantity_that_does_not_match_keeps_the_old_close(self):
+        o = self.open_app('X', 'LONG', 3, 100.0, 95.0)
+        self.fy.manual(X, BUY, 50, 101.0)
+        self.fy.orders[o.stop_order_id]['qty'] = 43                          # covers only 40 of the 50 added
+        self._slow()
+        self._fill_leg(o.stop_order_id, 95.0)
+        self._slow()
+        self._old_close(o, 40)
+
+    def test_3c_an_earlier_hand_trade_in_the_stock_keeps_the_old_close(self):
+        self.fy.manual(X, BUY, 50, 99.0); self.fy.manual(X, SELL, 50, 99.5)  # a round trip by hand, before the app's
+        self._all(1)
+        o = self.open_app('X', 'LONG', 3, 100.0, 95.0)
+        self.fy.manual(X, BUY, 50, 101.0)
+        self.fy.orders[o.stop_order_id]['qty'] = 53
+        self._slow()
+        self._fill_leg(o.stop_order_id, 95.0)
+        self._slow()
+        self._old_close(o, 50)                                               # which 50 were "the added ones"? unproven
+
+    def test_3d_a_row_with_an_earlier_merge_keeps_the_old_close(self):
+        o = self.open_app('X', 'LONG', 3, 100.0, 95.0)
+        self.fy.manual(X, BUY, 10, 101.0)
+        self.passes(4)
+        r = self.row(o)
+        self.assertEqual((r.qty, r.fyers_merged), (13, 1))
+        fill = r.fill_price
+        self.fy.manual(X, BUY, 7, 102.0)
+        self.fy.orders[r.stop_order_id]['qty'] = 20
+        self._slow()
+        self._fill_leg(r.stop_order_id, 95.0)
+        self._slow()
+        r = self.row(o)
+        self.assertEqual((r.status, r.qty, r.fill_price), ('closed', 13, fill))
+        self.assertIn('[also closed 7 of your own shares]', r.note)
+
+    # ---- (4) two-way sync off: the overfill alert stands ---------------------------------------------------
+    def test_4_one_book_off_changes_nothing(self):
+        with patch.object(oe, '_one_book', return_value=False):
+            o = self.open_app('X', 'LONG', 3, 100.0, 95.0)
+            self.fy.manual(X, BUY, 50, 101.0)
+            self.fy.orders[o.stop_order_id]['qty'] = 53
+            self._fill_leg(o.stop_order_id, 95.0)
+            self._slow()
+            r = self.row(o)
+            self.assertEqual((r.status, r.qty, r.fill_price, r.pnl), ('closed', 3, 100.0, -15.0))
+            self.assertEqual(r.note, 'Stopped out (protective stop leg). [OVERFILL 53/3]')
+            self.assertFalse(bool(r.fyers_merged))
+            self.assertTrue(any('filled 53 shares against a position of 3' in t for t in self._texts()))
+            self.assertFalse(any('now includes' in t for t in self._texts()))

@@ -253,10 +253,16 @@ async def place_order(request: Request, user: User = Depends(require_user),
                                  'share. No live order is placed.'}, status_code=409)
         intraday = _effective_capital(db, user, float(intraday), sdata, cfg)
         from ..order_engine import _cap_qty
-        if _cap_qty(qty, entry, intraday, cfg) < qty:       # the engine's own per-position notional cap
-            return JSONResponse({'error': f'This position (₹{round(entry * qty):,}) is larger than one position may '
-                                 f'be: {cfg.get("max_position_notional_mult", 1.0)}× your intraday capital '
-                                 f'₹{round(intraday):,}. Lower the quantity.'}, status_code=400)
+        # A MANUAL order's size limit is FYERS's own intraday leverage for that stock (owner 2026-12-18: "get the
+        # multiple from FYERS"): the margin check above already proved FYERS will fund it, and the risk rule below
+        # still bounds the loss. The engine's 1x-capital cap on one position's value stays for the AUTO entries (it
+        # stops a tight stop sizing one trade to the whole account) and applies here only when FYERS's margin could
+        # not be read.
+        if blocks.get('margin') is None and _cap_qty(qty, entry, intraday, cfg) < qty:
+            return JSONResponse({'error': f"FYERS's margin for this order could not be read, so the platform's own "
+                                 f'limit applies: this position (₹{round(entry * qty):,}) is larger than '
+                                 f'{cfg.get("max_position_notional_mult", 1.0)}× your intraday capital '
+                                 f'₹{round(intraday):,}. Try again in a moment, or lower the quantity.'}, status_code=400)
         max_risk = intraday * risk_pct / 100 if risk_pct else 0
         if stop and max_risk and abs(entry - stop) * qty > max_risk + 1e-6:
             return JSONResponse({'error': f'This trade risks ₹{round(abs(entry - stop) * qty):,} — '
@@ -429,9 +435,26 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
              .update({'status': 'pending', 'exit_sent_at': datetime.utcnow()}, synchronize_session=False))
         db.commit()
         db.refresh(o)
+        if n == 1 and (o.qty, o.stop) != checked:
+            # The quantity or stop was edited (another tab / the other pod) after this request read and validated the
+            # ticket. Nothing is fired on values nobody checked: the ticket goes back to awaiting.
+            db.query(Order).filter(Order.id == o.id, Order.status == 'pending', Order.broker_order_id.is_(None)) \
+                .update({'status': 'awaiting', 'exit_sent_at': None}, synchronize_session=False)
+            db.commit()
+            db.refresh(o)
+            lost['edited'] = True
+            return False
         return n == 1
 
-    already = JSONResponse({'error': 'This order was already confirmed.'}, status_code=409)
+    checked = (o.qty, o.stop)                # what every check below is made on
+    lost = {}
+
+    def already():
+        # the reply when the claim is lost
+        if lost.get('edited'):
+            return JSONResponse({'error': 'The ticket was changed while you confirmed it. Check its quantity and stop, '
+                                 'then confirm again.'}, status_code=409)
+        return JSONResponse({'error': 'This order was already confirmed.'}, status_code=409)
 
     def _signal_gone():
         """The signal must still stand, checked right before the claim: a provisional retest can be overturned
@@ -488,7 +511,7 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
         if gone is not None:
             return gone
         if not _claim():
-            return already
+            return already()
         try:
             o.broker_order_id = place_live_order(app_id, token,
                                                  symbol=_fy_symbol(o.symbol), side=o.side, qty=o.qty,
@@ -509,7 +532,7 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
         if gone is not None:
             return gone
         if not _claim():
-            return already
+            return already()
     o.note = ((o.note or '') + ' [CONFIRMED]')[:255]
     db.commit()
     return o.public()
@@ -681,6 +704,72 @@ async def update_target(oid: int, request: Request, user: User = Depends(require
     return o.public()
 
 
+def _write_ticket(db: Session, o: Order, vals: dict):
+    """Save an edit to a ticket ONLY while it is still awaiting Confirm (one conditional UPDATE). A Confirm that won
+    the race - on this pod or the other - has already sent the order to the broker at the old size: writing the edit
+    then would leave the row disagreeing with FYERS (stops sized for shares that are not held)."""
+    n = (db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting')
+         .update(vals, synchronize_session=False))
+    db.commit()
+    db.refresh(o)
+    if n != 1:
+        return JSONResponse({'error': 'This ticket was confirmed, skipped or withdrawn in the meantime, so it was not '
+                             'changed.'}, status_code=409)
+    return o.public()
+
+
+def _ticket_edit_error(db: Session, user: User, o: Order, *, qty: int, stop: float | None):
+    """Editing the quantity or stop of a semi ticket BEFORE Confirm (owner 2026-12-18). Two rules, or None when fine:
+
+      * the stop must not already be through the current price - Confirm would refuse the ticket as stale;
+      * the edit must not take the trade's risk (entry to stop x quantity) over the user's risk-per-trade limit - the
+        same ceiling the manual order form enforces. An edit that does not raise the ticket's risk is always allowed
+        (so a ticket can always be made smaller or tighter, also when the limit cannot be worked out)."""
+    from radar.utils import load_config
+    from ..order_engine import _effective_capital, _price_map, _trading_capital
+    try:
+        cmp_ = _price_map(db, user).get(_bare(o.symbol))
+    except Exception:
+        cmp_ = None
+    if cmp_ and stop is not None and ((o.side == 'LONG' and stop >= cmp_) or (o.side == 'SHORT' and stop <= cmp_)):
+        return JSONResponse({'error': f"The price ({round(float(cmp_), 2)}) is already through that stop, so the ticket "
+                             'could not be confirmed. Choose a stop on the other side of the current price, or skip '
+                             'the ticket.'}, status_code=400)
+    if stop is None or o.entry is None:
+        return None
+    new_risk = abs(o.entry - stop) * qty
+    old_risk = abs(o.entry - o.stop) * (o.qty or 0) if o.stop is not None else None
+    if old_risk is not None and new_risk <= old_risk + 1e-6:
+        return None
+    limit = None
+    try:
+        cfg = load_config()
+        sdata = user_settings(user.settings.data if user.settings else None)
+        # the limit the ticket was sized with: SMC has its own, smaller, risk per trade
+        from ..order_engine import _cap_qty, _smc_risk_pct
+        risk_pct = (float(_smc_risk_pct(sdata, cfg) or 0) if o.source == 'auto_smc'
+                    else float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0))
+        intraday = _trading_capital(db, user, sdata, cfg)
+        if intraday and risk_pct:
+            intraday = float(_effective_capital(db, user, float(intraday), sdata, cfg))
+            limit = intraday * risk_pct / 100
+            if qty > (o.qty or 0) and _cap_qty(qty, o.entry, intraday, cfg) < qty:   # the per-position size cap
+                return JSONResponse({'error': f'This position (₹{round(o.entry * qty):,}) is larger than one position '
+                                     f'may be: {cfg.get("max_position_notional_mult", 1.0)}× your intraday capital '
+                                     f'₹{round(intraday):,}. Lower the quantity.'}, status_code=400)
+    except Exception:
+        limit = None
+    if limit is None:
+        return JSONResponse({'error': 'Your risk limit could not be worked out just now, so the ticket can only be made '
+                             'smaller or its stop tighter. Try again in a moment.'}, status_code=409)
+    if new_risk > limit + 1e-6:
+        return JSONResponse({'error': f'That would risk ₹{round(new_risk):,} — over your limit of ₹{round(limit):,} '
+                             f'({risk_pct}% of your intraday capital{" for SMC trades" if o.source == "auto_smc" else ""}). Lower the '
+                             'quantity or tighten the stop.'},
+                            status_code=400)
+    return None
+
+
 @router.post('/orders/{oid}/stop')
 async def update_stop(oid: int, request: Request, user: User = Depends(require_user),
                       db: Session = Depends(get_db)):
@@ -689,9 +778,9 @@ async def update_stop(oid: int, request: Request, user: User = Depends(require_u
     o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
     if o is None:
         return JSONResponse({'error': 'Order not found.'}, status_code=404)
-    if o.status not in ('open', 'pending'):
-        return JSONResponse({'error': 'Only an open position or a working order can have its stop '
-                             'changed.'}, status_code=400)
+    if o.status not in ('open', 'pending', 'awaiting'):
+        return JSONResponse({'error': 'Only an open position, a working order or a ticket awaiting your confirmation '
+                             'can have its stop changed.'}, status_code=400)
     b = await request.json()
     try:
         stop = float(b.get('stop'))
@@ -702,6 +791,11 @@ async def update_stop(oid: int, request: Request, user: User = Depends(require_u
     err = _check_level_side(db, user, o, 'stop', stop)
     if err is not None:
         return err
+    if o.status == 'awaiting':
+        err = _ticket_edit_error(db, user, o, qty=o.qty, stop=stop)
+        if err is not None:
+            return err
+        return _write_ticket(db, o, {'stop': stop})
     err = _modify_live_leg(db, user, o, kind='stop', price=stop)   # move the real broker leg first
     if err is not None:
         return err
@@ -751,9 +845,9 @@ async def update_qty(oid: int, request: Request, user: User = Depends(require_us
     o = db.query(Order).filter_by(id=oid, user_id=user.id).first()
     if o is None:
         return JSONResponse({'error': 'Order not found.'}, status_code=404)
-    if o.status != 'pending':
-        return JSONResponse({'error': 'Only a working (unfilled) order can have its quantity changed.'},
-                            status_code=400)
+    if o.status not in ('pending', 'awaiting'):
+        return JSONResponse({'error': 'Only a working (unfilled) order or a ticket awaiting your confirmation can '
+                             'have its quantity changed.'}, status_code=400)
     b = await request.json()
     try:
         qty = int(b.get('qty'))
@@ -761,6 +855,15 @@ async def update_qty(oid: int, request: Request, user: User = Depends(require_us
         return JSONResponse({'error': 'Quantity must be a whole number.'}, status_code=400)
     if qty < 1:
         return JSONResponse({'error': 'Quantity must be at least 1.'}, status_code=400)
+    if o.status == 'awaiting':
+        err = _ticket_edit_error(db, user, o, qty=qty, stop=o.stop)
+        if err is not None:
+            return err
+        # the margin it was prepared with, scaled to the new size (Confirm checks the real figure with FYERS)
+        vals = {'qty': qty}
+        if o.margin_used and o.qty:
+            vals['margin_used'] = round(o.margin_used * qty / o.qty, 2)
+        return _write_ticket(db, o, vals)
     o.qty = qty
     db.commit()
     return o.public()

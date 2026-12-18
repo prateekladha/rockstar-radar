@@ -194,5 +194,99 @@ class SignalWithdrawnTest(unittest.TestCase):
         self.assertIn(('GLENMARK', 'LONG'), oe._declined_today(self.db, self.u, 'auto'))
 
 
+class EditAwaitingTicketTest(SignalWithdrawnTest):
+    """Owner 2026-12-18: quantity and stop of a ticket awaiting Confirm can be edited (fixture: LONG 3 @ 3115.45,
+    stop 3057.57 -> risk 173.64; risk limit here = 0.1% of 10,00,000 = 1,000)."""
+    def edit(self, field, value, cmp_=None, capital=1000000.0):
+        from unittest.mock import Mock
+        req = Mock()
+        async def body():
+            return {field: value}
+        req.json = body
+        fn = trading.update_qty if field == 'qty' else trading.update_stop
+        with patch.object(oe, '_price_map', return_value=({'GLENMARK': cmp_} if cmp_ else {})), \
+             patch.object(oe, '_trading_capital', return_value=capital), \
+             patch.object(oe, '_effective_capital', side_effect=lambda db, u, c, sd, cfg: c):
+            r = asyncio.run(fn(self.o.id, req, user=self.u, db=self.db))
+        self.db.refresh(self.o)
+        return (r.status_code, json.loads(r.body)['error']) if hasattr(r, 'status_code') else (200, r)
+
+    def test_quantity_can_be_raised_up_to_the_risk_limit_and_no_further(self):
+        self.o.margin_used = 300.0; self.db.commit()
+        code, out = self.edit('qty', 10)                        # 578.80 at risk
+        self.assertEqual((code, out['qty'], out['status']), (200, 10, 'awaiting'))
+        self.assertEqual(self.o.margin_used, 1000.0)            # the prepared margin follows the size
+        code, msg = self.edit('qty', 20)                        # 1,157.60: over the 1,000 limit
+        self.assertEqual(code, 400); self.assertIn('₹1,158', msg); self.assertIn('₹1,000', msg)
+        self.assertEqual(self.o.qty, 10)
+        self.assertEqual(self.edit('qty', 0)[0], 400)
+
+    def test_the_stop_can_be_widened_within_the_limit_and_never_through_the_price(self):
+        code, out = self.edit('stop', 3000.0, cmp_=3100.0)      # 346.35 at risk
+        self.assertEqual((code, out['stop']), (200, 3000.0))
+        code, msg = self.edit('stop', 2700.0)                   # 1,246.35
+        self.assertEqual(code, 400); self.assertIn('over your limit', msg)
+        code, msg = self.edit('stop', 3060.0, cmp_=3050.0)      # the price is already below that stop
+        self.assertEqual(code, 400); self.assertIn('already through that stop', msg)
+        code, msg = self.edit('stop', 3200.0)                   # the wrong side of the entry
+        self.assertEqual(code, 400); self.assertIn('below', msg)
+        self.assertEqual(self.o.stop, 3000.0)
+
+    def test_a_ticket_can_always_be_made_smaller_or_tighter(self):
+        self.assertEqual(self.edit('qty', 4, capital=None)[0], 409)          # the limit is unknown: no increase
+        self.assertEqual(self.edit('qty', 2, capital=None)[0], 200)
+        self.assertEqual(self.edit('stop', 3100.0, capital=None)[0], 200)
+        self.assertEqual((self.o.qty, self.o.stop), (2, 3100.0))
+
+    def test_only_awaiting_working_or_open_rows_can_be_edited(self):
+        self.o.status = 'cancelled'; self.db.commit()
+        self.assertEqual(self.edit('qty', 2)[0], 400)
+        self.assertEqual(self.edit('stop', 3100.0)[0], 400)
+
+    def test_an_edit_that_lost_the_race_to_confirm_changes_nothing(self):
+        # Confirm on the other web pod claimed the ticket (and sent the old size to the broker) after this request
+        # read it as awaiting: the edit must not be written.
+        self.db.query(Order).filter(Order.id == self.o.id).update({'status': 'pending'}, synchronize_session=False)
+        self.db.commit()                                   # the ORM object in this "request" still says awaiting
+        r = trading._write_ticket(self.db, self.o, {'qty': 9})
+        self.assertEqual(r.status_code, 409); self.assertIn('was not', json.loads(r.body)['error'])
+        self.assertEqual((self.o.qty, self.o.status), (3, 'pending'))
+
+    def test_confirm_never_fires_values_edited_after_it_checked_them(self):
+        def other_pod_edits(*a, **k):                      # lands between Confirm's read and its claim
+            self.db.query(Order).filter(Order.id == self.o.id).update({'qty': 9}, synchronize_session=False)
+            return (False, '', False)
+        with patch.object(oe, '_account_gate', side_effect=other_pod_edits), patch.object(oe, '_price_map', return_value={}):
+            r = asyncio.run(trading.confirm_order(self.o.id, user=self.u, db=self.db))
+        self.assertEqual(r.status_code, 409); self.assertIn('changed while you confirmed', json.loads(r.body)['error'])
+        self.db.refresh(self.o)
+        self.assertEqual((self.o.status, self.o.qty), ('awaiting', 9))          # handed back, nothing fired
+        with patch.object(oe, '_account_gate', return_value=(False, '', False)), patch.object(oe, '_price_map', return_value={}):
+            r = asyncio.run(trading.confirm_order(self.o.id, user=self.u, db=self.db))
+        self.assertFalse(hasattr(r, 'status_code') and r.status_code >= 400)
+        self.db.refresh(self.o)
+        self.assertIn(self.o.status, ('pending', 'open')); self.assertEqual(self.o.qty, 9)
+
+    def test_an_smc_ticket_keeps_the_smaller_smc_limit_and_the_size_cap_applies(self):
+        self.o.source = 'auto_smc'; self.db.commit()
+        with patch.object(oe, '_smc_risk_pct', return_value=0.05):             # 500 on 10,00,000
+            code, msg = self.edit('qty', 10)                                   # 578.80
+        self.assertEqual(code, 400); self.assertIn('for SMC trades', msg)
+        self.o.source = 'auto'; self.db.commit()
+        code, msg = self.edit('qty', 10, capital=20000.0)                      # 31,154 of shares on 20,000 capital
+        self.assertEqual(code, 400); self.assertIn('larger than one position may be', msg)
+
+    def test_a_short_ticket_mirrors_the_rules(self):
+        self.o.side, self.o.entry, self.o.stop, self.o.qty = 'SHORT', 25080.42, 25312.65, 7      # FORCEMOT: 1,625.61
+        self.db.commit()
+        code, msg = self.edit('stop', 25490.0, cmp_=25215.0, capital=2000000.0)      # 2,867.06 against a 2,000 limit
+        self.assertEqual(code, 400); self.assertIn('₹2,867', msg)
+        self.assertEqual(self.edit('qty', 4, capital=2000000.0)[0], 200)             # smaller first...
+        self.assertEqual(self.edit('stop', 25490.0, cmp_=25215.0, capital=2000000.0)[0], 200)   # ...then 1,638.32 fits
+        code, msg = self.edit('stop', 25200.0, cmp_=25215.0, capital=2000000.0)      # a short's stop below the price
+        self.assertEqual(code, 400); self.assertIn('already through that stop', msg)
+        self.assertEqual((self.o.qty, self.o.stop), (4, 25490.0))
+
+
 if __name__ == '__main__':
     unittest.main()
