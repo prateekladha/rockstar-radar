@@ -16,8 +16,8 @@ letsencryptEmail: "" # your ACME email
 resourceQuota:
   enabled: true
 # OpenAI Ads Conversions API (server/openai_conversions.py, docs/OPENAI_CONVERSIONS.md). Both Vault secrets exist.
-# validateOnly=true: OpenAI checks events without storing them. Flip to false once the check passes.
+# validateOnly=false: events are stored by OpenAI (switched on 2026-12-19 after the validate-only check passed).
 # Changing this block changes the order-engine pod template: deploy it only with deploy_scanner=true, off-market.
 openaiConversions:
   enabled: true
-  validateOnly: true
+  validateOnly: false
