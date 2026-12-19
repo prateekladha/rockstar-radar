@@ -15,3 +15,9 @@ publicBaseUrl: "https://rockstar.130.210.124.37.sslip.io"
 letsencryptEmail: "" # your ACME email
 resourceQuota:
   enabled: true
+# OpenAI Ads Conversions API (server/openai_conversions.py, docs/OPENAI_CONVERSIONS.md). Both Vault secrets exist.
+# validateOnly=true: OpenAI checks events without storing them. Flip to false once the check passes.
+# Changing this block changes the order-engine pod template: deploy it only with deploy_scanner=true, off-market.
+openaiConversions:
+  enabled: true
+  validateOnly: true
