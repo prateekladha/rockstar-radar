@@ -39,6 +39,13 @@ jobs:
       SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history: real per-page <lastmod> in the sitemap + the changed-page list for IndexNow
+
+      # The Docker build has no .git, so record each public page's last-commit date for the sitemap first
+      # (web/sitemap.mjs reads web/.lastmod.json during `vite build`).
+      - name: Sitemap dates from git
+        run: node web/sitemap.mjs --write-lastmod
 
       # One multi-arch image (amd64 + arm64): the cluster runs on a free Ampere A1 (arm64) node.
       - uses: docker/setup-qemu-action@v3
@@ -77,10 +84,23 @@ jobs:
         run: |
           curl -sSL https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz | tar xz
           HELM=./linux-amd64/helm
+          set -o pipefail      # `helm upgrade | tee` below must still fail the step when helm fails
+          # The running image tag of a Deployment: empty ONLY when the Deployment does not exist (first install).
+          # Any other kubectl failure (API timeout, auth, RBAC) must FAIL the deploy - read as "not installed" it
+          # would roll the scanner / order engine onto new code in the middle of a session.
+          running_tag() {
+            local out err rc
+            err=$(mktemp)
+            out=$(kubectl -n rockstar-radar get deploy "$1" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>"$err") && rc=0 || rc=$?
+            if [ "$rc" = 0 ] && [ -n "$out" ]; then rm -f "$err"; echo "${out##*:}"; return 0; fi
+            if [ "$rc" != 0 ] && grep -q '(NotFound)' "$err"; then rm -f "$err"; echo ""; return 0; fi
+            echo "::error::cannot read deployment/$1 (rc=$rc, not a NotFound): $(cat "$err")" >&2
+            rm -f "$err"; return 1
+          }
           # Keep the scanner pinned to its CURRENTLY-deployed image on a routine (web-only) deploy, so
           # its pod template is unchanged and the stateful scanner is NOT restarted. Only bump it when
           # deploy_scanner=true (or on the very first install, where there's nothing running yet).
-          CUR=$(kubectl -n rockstar-radar get deploy scanner -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://' || true)
+          CUR=$(running_tag scanner) || exit 1
           # deployScanner=true renders (and therefore may roll) the stateful scanner. We do that ONLY
           # on a deliberate manual run (deploy_scanner=true) or the first install (no scanner yet). On
           # a routine auto PR-merge push it stays false: the scanner Deployment is omitted from the
@@ -93,7 +113,7 @@ jobs:
           # The order-engine Deployment (P4, only when orderEngine.enabled) is pinned the same way: a
           # routine deploy must never restart trading. It follows the scanner - new build on a deliberate
           # deploy_scanner=true run or when it does not exist yet, otherwise whatever it runs now.
-          OE_CUR=$(kubectl -n rockstar-radar get deploy order-engine -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://' || true)
+          OE_CUR=$(running_tag order-engine) || exit 1
           if [ "${{ github.event.inputs.deploy_scanner }}" = "true" ] || [ -z "$OE_CUR" ]; then
             OE_TAG="$SHA"
           else
@@ -111,7 +131,12 @@ jobs:
             --set oci.compartmentId="${{ vars.OCI_COMPARTMENT_ID }}" \
             --set domain="${{ vars.DOMAIN }}" --set publicBaseUrl="https://${{ vars.DOMAIN }}" \
             --set letsencryptEmail="${{ secrets.LETSENCRYPT_EMAIL }}" \
-            --wait --timeout 8m
+            --set-string siteVerification.google="${{ vars.SITE_VERIFICATION_GOOGLE }}" \
+            --set-string siteVerification.bing="${{ vars.SITE_VERIFICATION_BING }}" \
+            --set-string siteVerification.yandex="${{ vars.SITE_VERIFICATION_YANDEX }}" \
+            --wait --timeout 8m | tee helm-upgrade.out
+          # The chart's NOTES flag a change that a routine deploy deliberately did NOT apply (order-engine template).
+          grep '^WARNING:' helm-upgrade.out | sed 's/^WARNING: /::warning::/' || true
 
       - name: Smoke test
         run: |
@@ -120,3 +145,14 @@ jobs:
             echo "attempt $i: HTTP $code"; [ "$code" = "200" ] && exit 0; sleep 5
           done
           echo "prod did not return 200"; exit 1
+
+      # IndexNow (Bing, Yandex, Seznam, Naver, ... - not Google): once per successful deploy, submit the public pages
+      # whose source changed since the previous deploy (every sitemap URL on a manual run). Best effort: it can never
+      # fail the deploy (continue-on-error, and the script itself always exits 0). See docs/SEARCH_INDEXING.md.
+      - name: IndexNow - submit changed public pages
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/indexnow.py submit --site "https://${{ vars.DOMAIN }}" --since "$BEFORE" || true

@@ -1,6 +1,7 @@
 """Trading: place orders, track positions, realised/open P&L. Paper mode by default
 (confirmed, never auto-fired). Orders are the source of truth for Journal + Insights."""
 from __future__ import annotations
+import functools
 import os
 from datetime import datetime, timedelta
 from math import floor
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from radar.control import user_settings
 
+from .. import decision_log
 from ..auth import require_user
 from ..db import get_db
 from ..listing import apply_sort
@@ -28,6 +30,21 @@ _ORDERS_SORT = {
 }
 
 router = APIRouter(prefix='/api', tags=['trading'])
+
+
+def _logged(what: str):
+    """Decision log (server/decision_log.py) around a handler: PURE RECORDING. The handler runs exactly as written
+    and its reply is returned untouched; the log looks at the order before, and at the reply after the handler has
+    finished (the order is sent and saved by then). Neither call can raise."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def handler(*args, **kwargs):
+            snap = decision_log.before(fn, args, kwargs)
+            res = await fn(*args, **kwargs)
+            decision_log.after(what, snap, res)
+            return res
+        return handler
+    return deco
 
 
 def _scope(query, user: User, mode: str):
@@ -140,6 +157,7 @@ def _intraday_shortfall(app_id: str, token: str, symbol: str, side: str, qty: in
 
 
 @router.post('/orders')
+@_logged('place')
 async def place_order(request: Request, user: User = Depends(require_user),
                       db: Session = Depends(get_db)):
     b = await request.json()
@@ -224,7 +242,7 @@ async def place_order(request: Request, user: User = Depends(require_user),
         from ..order_engine import _account_gate, _price_map, _trading_capital
         blocked, why, _ = _account_gate(db, user, sdata, cfg,
                                         _trading_capital(db, user, sdata, cfg, for_loss_limit=True),
-                                        _price_map(db, user))
+                                        _price_map(db, user), mode='live')   # the live book's limits
         if blocked:   # trading stopped, daily loss limit hit, or the book is full
             return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
         # Live capital comes from the BROKER (not Settings). Insufficient funds -> clear message,
@@ -308,7 +326,9 @@ async def place_order(request: Request, user: User = Depends(require_user),
               # the margin FYERS blocks for it (live only), so it counts towards the balance-share cap and the
               # capital bar like an auto entry does (order_engine.committed_margin)
               margin_used=(blocks.get('margin') if mode == 'live' else None),
-              source=b.get('source', 'manual'), note=b.get('note'))
+              # only the two sources an order placed by hand can carry: the form ('manual') or the radar's
+              # place-order button ('signal'). A client can never label its order as the engine's or FYERS's.
+              source=(b.get('source') if b.get('source') in ('manual', 'signal') else 'manual'), note=b.get('note'))
     db.add(o)
     # Log the SMC confluence snapshot at entry so the trader's REAL trades become labelled training
     # data for the honest auto-trade path (edge = the trader). Best-effort; never blocks the order.
@@ -358,6 +378,7 @@ async def place_order(request: Request, user: User = Depends(require_user),
 
 
 @router.post('/orders/{oid}/close')
+@_logged('close')
 async def close_order(oid: int, request: Request, user: User = Depends(require_user),
                       db: Session = Depends(get_db)):
     from ..order_engine import _price_map, mark_closed
@@ -384,9 +405,16 @@ async def close_order(oid: int, request: Request, user: User = Depends(require_u
                                 status_code=502)
         db.commit()
         return o.public()   # status stays "open" with closing=true until the fill is confirmed
-    exit_price = float(b.get('exit_price') or live_px or o.target or o.fill_price or o.entry)
+    # With no price given and none from the feed: the entry fill, flat - never the target (a winner nobody made),
+    # the same rule as the engine's paper exits (order_engine._paper_exit_price).
+    blind = not (b.get('exit_price') or live_px)
+    exit_price = float(b.get('exit_price') or live_px or o.fill_price or o.entry)
     # Tag the manual exit so the auto-trader won't fight the override by re-entering this symbol today.
-    mark_closed(o, exit_price, reason='manual')
+    if blind:
+        from ..order_engine import _NO_PRICE_NOTE
+        mark_closed(o, exit_price, note=((o.note or '')[:255 - len(_NO_PRICE_NOTE)] + _NO_PRICE_NOTE).strip(), reason='manual')
+    else:
+        mark_closed(o, exit_price, reason='manual')
     db.commit()
     return o.public()
 
@@ -427,7 +455,21 @@ def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, tok
     return None
 
 
+_CONFIRMED_MARK = ' [CONFIRMED]'
+
+
+def _with_mark(note, mark: str) -> str:
+    """`note` with `mark` at its end, within the 255-character column: the START of a long note gives way, never the
+    mark (a cut mark would let the engine treat a confirmed order as its own to replace)."""
+    note = note or ''
+    if mark.strip() in note:
+        return note[:255]
+    keep = 255 - len(mark)
+    return (note[-keep:] if len(note) > keep else note) + mark
+
+
 @router.post('/orders/{oid}/confirm')
+@_logged('confirm')
 async def confirm_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
     """SEMI mode: the user confirms an `awaiting` auto order -> fire it now. Live places the real
     FYERS order (plain entry; B1 protective legs are attached at fill by _sync_live); paper releases it to
@@ -437,33 +479,71 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
     if o is None:
         return JSONResponse({'error': 'Order not found.'}, status_code=404)
     if o.status != 'awaiting':
+        if o.status == 'cancelled' and o.exit_reason == 'replaced':
+            return JSONResponse({'error': 'Not placed: this ORB ticket was just replaced by a newer ticket for the same '
+                                 'signal. Check the new ticket and confirm that one.'}, status_code=409)
         return JSONResponse({'error': 'This order is not awaiting confirmation.'}, status_code=400)
     def _claim() -> bool:
         """Atomically move awaiting -> pending. Only ONE of several simultaneous confirms (double tap, two
         devices, a retry) wins; the rest see zero rows changed and must not place anything."""
+        # The [CONFIRMED] mark is written BY the claim (same UPDATE): from the moment the row is the owner's, the
+        # engine's replace-don't-stack never touches it (order_engine._orb_replaceable).
         n = (db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting')
-             .update({'status': 'pending', 'exit_sent_at': datetime.utcnow()}, synchronize_session=False))
+             .update({'status': 'pending', 'exit_sent_at': datetime.utcnow(),
+                      'note': _with_mark(note_before, _CONFIRMED_MARK)}, synchronize_session=False))
         db.commit()
         db.refresh(o)
         if n == 1 and (o.qty, o.stop, o.entry, o.order_type) != checked:
             # The quantity or stop was edited (another tab / the other pod) after this request read and validated the
             # ticket. Nothing is fired on values nobody checked: the ticket goes back to awaiting.
             db.query(Order).filter(Order.id == o.id, Order.status == 'pending', Order.broker_order_id.is_(None)) \
-                .update({'status': 'awaiting', 'exit_sent_at': None}, synchronize_session=False)
+                .update({'status': 'awaiting', 'exit_sent_at': None, 'note': note_before}, synchronize_session=False)
             db.commit()
             db.refresh(o)
             lost['edited'] = True
             return False
+        if n == 1:
+            # Two Confirms at once (two tickets, one free slot) can both pass the account gate before either
+            # claims. Re-count now that this ticket is claimed: over the limit -> hand it back and refuse.
+            full = _over_position_limit()
+            if full:
+                db.query(Order).filter(Order.id == o.id, Order.status == 'pending', Order.broker_order_id.is_(None)) \
+                    .update({'status': 'awaiting', 'exit_sent_at': None, 'note': note_before}, synchronize_session=False)
+                db.commit()
+                db.refresh(o)
+                lost['full'] = full
+                return False
         return n == 1
+
+    def _over_position_limit():
+        """The account gate's 'max concurrent positions' message when this book's confirmed / working / open
+        positions (this ticket included) are over the limit, else None."""
+        from radar.utils import load_config as _lc
+        from ..order_engine import _APP_SOURCES, _book
+        sd = user_settings(user.settings.data if user.settings else None)
+        n_max = int(sd.get('max_concurrent_positions', _lc().get('max_concurrent_positions', 0)) or 0)
+        if n_max <= 0:
+            return None
+        bmode, bsim = _book(user, o.mode)
+        held = db.query(Order).filter(Order.user_id == user.id, Order.sim == bsim, Order.mode == bmode,
+                                      Order.source.in_(_APP_SOURCES), Order.status.in_(('open', 'pending'))).count()
+        return f'max concurrent positions ({n_max})' if held > n_max else None
 
     checked = (o.qty, o.stop, o.entry, o.order_type)   # what every check below is made on
     lost = {}
+    note_before = o.note
 
     def already():
         # the reply when the claim is lost
+        if lost.get('full'):
+            return JSONResponse({'error': f"Not placed: {lost['full']}."}, status_code=409)
         if lost.get('edited'):
             return JSONResponse({'error': 'The ticket was changed while you confirmed it. Check its entry, quantity and '
                                  'stop, then confirm again.'}, status_code=409)
+        if o.status == 'cancelled' and o.exit_reason == 'replaced':     # (_claim refreshed the row)
+            # lost the race to the engine replacing this ORB ticket for a newer signal - not to another Confirm
+            return JSONResponse({'error': 'Not placed: this ORB ticket was just replaced by a newer ticket for the same '
+                                 'signal. Check the new ticket and confirm that one.'}, status_code=409)
         return JSONResponse({'error': 'This order was already confirmed.'}, status_code=409)
 
     def _signal_gone():
@@ -486,6 +566,13 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
                                  'trade it.'}, status_code=409)
         ok, why_sig = _signal_still_valid(db, user, o)
         if ok:
+            # SMC: the ticket (as edited) re-checked at this moment's price - fresh price, stop/target sides and
+            # net reward:risk >= the SMC minimum. Refused, not cancelled: confirm again or edit the ticket.
+            from radar.utils import load_config as _lc2
+            from ..order_engine import _smc_confirm_why
+            why_rr = _smc_confirm_why(db, user, o, _lc2())
+            if why_rr:
+                return JSONResponse({'error': f'Not placed: {why_rr}.'}, status_code=409)
             return None
         if 'could not be checked' not in why_sig:
             db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting').update(
@@ -500,9 +587,26 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
     from ..order_engine import _account_gate, _price_map, _trading_capital
     _cfg = load_config()
     _sd = user_settings(user.settings.data if user.settings else None)
+    if o.source == 'auto' and not getattr(user, 'sim_enabled', 0):
+        # An ORB ticket is a new ENTRY: none after the user's new-trade cutoff (default 14:30). It used to be
+        # confirmable until the square-off and was then cancelled ~30 s later by the cutoff sweep.
+        from ..order_engine import _orb_entry_cutoff_on, _trading_times
+        from radar.utils import now_ist as _now
+        if _orb_entry_cutoff_on(_cfg) and _now().strftime('%H:%M') >= _trading_times(_sd, _cfg)[0]:
+            return JSONResponse({'error': 'Not placed: past your new-trade cutoff '
+                                 f'({_trading_times(_sd, _cfg)[0]}); no new ORB entries today.'}, status_code=409)
+        from ..order_engine import _in_no_entry_window
+        if _in_no_entry_window(_sd, _cfg, sim=False):
+            return JSONResponse({'error': 'Not placed: inside your midday no-entry window for ORB '
+                                 f"({_sd.get('orb_no_entry_start', _cfg.get('orb_no_entry_start'))} to "
+                                 f"{_sd.get('orb_no_entry_end', _cfg.get('orb_no_entry_end'))}); confirm it after the "
+                                 'window if the signal still stands.'}, status_code=409)
+    # for_confirm: tickets still waiting for a Confirm (this one included) use no position slot and are not
+    # trades of the day here - only what is already confirmed, working or open does. Otherwise the ticket being
+    # confirmed would count against itself and, with a limit of N, N waiting tickets could never be confirmed.
     blocked, why, _ = _account_gate(db, user, _sd, _cfg,
                                     _trading_capital(db, user, _sd, _cfg, for_loss_limit=True),
-                                    _price_map(db, user))
+                                    _price_map(db, user), for_confirm=True, mode=o.mode)
     if blocked:
         return JSONResponse({'error': f'Not placed: {why}.'}, status_code=409)
     if o.mode == 'live':
@@ -530,11 +634,12 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
                                                  order_tag=f'rr{o.id}')
         except BrokerUncertain:
             # No reply: the order may exist. Stay pending; the engine matches it by tag or releases it.
-            o.note = ((o.note or '') + ' [CONFIRMED, LIVE UNCONFIRMED]')[:255]
+            o.note = _with_mark(o.note, ' [LIVE UNCONFIRMED]')
             db.commit()
             return o.public()
         except OrderError as e:
             o.status = 'awaiting'            # definitely not placed: hand the ticket back for another try
+            o.note = note_before
             db.commit()
             return JSONResponse({'error': 'Broker rejected the order: ' + str(e)}, status_code=400)
     else:
@@ -543,12 +648,13 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
             return gone
         if not _claim():
             return already()
-    o.note = ((o.note or '') + ' [CONFIRMED]')[:255]
+    o.note = _with_mark(o.note, _CONFIRMED_MARK)
     db.commit()
     return o.public()
 
 
 @router.post('/orders/{oid}/skip')
+@_logged('skip')
 async def skip_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
     """SEMI mode: the user declines an `awaiting` order -> cancel it (it was never placed)."""
     from datetime import datetime
@@ -685,6 +791,7 @@ def _check_level_side(db: Session, user: User, o: Order, kind: str, level: float
 
 
 @router.post('/orders/{oid}/target')
+@_logged('edit')
 async def update_target(oid: int, request: Request, user: User = Depends(require_user),
                         db: Session = Depends(get_db)):
     """Change the target (take-profit) of an open position or a working order. The auto-exit uses the
@@ -775,8 +882,10 @@ def _confirm_risk_error(db: Session, user: User, o: Order):
     """The risk ceiling AT CONFIRM for a live ticket the user has edited. Edit-time checks measure against the price
     of that moment; a market order fills at the price of THIS moment. So, whatever was edited and in whatever order,
     what is about to be sent is measured once more: a market ticket from the current price (its entry when there is
-    no live price), a limit ticket from its limit price. An untouched engine ticket is not affected."""
-    if _EDITED not in (o.note or '') or o.stop is None:
+    no live price), a limit ticket from its limit price. An untouched SMC ticket (a MARKET entry sized from its plan
+    price) is measured the same way (final review O1); other untouched engine tickets are not affected."""
+    smc = o.source == 'auto_smc' and (o.order_type or 'market') != 'limit'
+    if (_EDITED not in (o.note or '') and not smc) or o.stop is None:
         return None
     from ..order_engine import _price_map
     ref = o.entry
@@ -785,6 +894,8 @@ def _confirm_risk_error(db: Session, user: User, o: Order):
             cmp_ = _price_map(db, user).get(_bare(o.symbol))
         except Exception:
             cmp_ = None
+        if not cmp_ and smc and _EDITED not in (o.note or ''):
+            cmp_ = o.entry               # an untouched SMC ticket with no live price: its own (fresh) plan price
         if not cmp_:
             # Never measured from the row's entry: after edits that may be a price from another moment (even one
             # next to the stop), and a market order fills wherever the price is now.
@@ -891,6 +1002,7 @@ def _ticket_edit_error(db: Session, user: User, o: Order, *, qty: int, stop: flo
 
 
 @router.post('/orders/{oid}/stop')
+@_logged('edit')
 async def update_stop(oid: int, request: Request, user: User = Depends(require_user),
                       db: Session = Depends(get_db)):
     """Change the stop of an open position or working order. The auto-exit uses the new stop on its
@@ -929,6 +1041,7 @@ async def update_stop(oid: int, request: Request, user: User = Depends(require_u
 
 
 @router.post('/orders/{oid}/entry')
+@_logged('edit')
 async def update_entry(oid: int, request: Request, user: User = Depends(require_user),
                        db: Session = Depends(get_db)):
     """Change the limit ENTRY of a WORKING (pending) order before it fills. A filled position's entry is
@@ -945,6 +1058,13 @@ async def update_entry(oid: int, request: Request, user: User = Depends(require_
                              'switch to.'}, status_code=400)
     if o.status == 'awaiting' and b.get('market') and (o.order_type or 'market') != 'limit':
         return o.public()                                # already a market ticket: nothing to change
+    if b.get('market') and o.source == 'auto':
+        from radar.utils import load_config as _lc
+        from ..order_engine import _orb_limit_rules
+        if _orb_limit_rules(_lc()):
+            # Owner's rule (2026-12-19): an ORB entry is a LIMIT at the opening-range edge, never chased at the market.
+            return JSONResponse({'error': 'An ORB ticket is a limit order at the opening-range edge and is never sent '
+                                 'at the market. You can set another limit price instead.'}, status_code=400)
     if o.status == 'awaiting' and b.get('market'):
         # Back to "Confirm sends a market order". The ticket's size may have been set against the limit price, so
         # the risk is re-measured from the CURRENT price (where a market order fills) and must fit the limit - else
@@ -1003,6 +1123,7 @@ async def update_entry(oid: int, request: Request, user: User = Depends(require_
 
 
 @router.post('/orders/{oid}/qty')
+@_logged('edit')
 async def update_qty(oid: int, request: Request, user: User = Depends(require_user),
                      db: Session = Depends(get_db)):
     """Change the QUANTITY of a WORKING (pending) order before it fills. A filled position's size can't
@@ -1040,6 +1161,7 @@ async def update_qty(oid: int, request: Request, user: User = Depends(require_us
 
 
 @router.post('/orders/{oid}/cancel')
+@_logged('cancel')
 async def cancel_order(oid: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
     o = db.query(Order).filter_by(id=oid, user_id=user.id, status='pending').first()
     if o is None:
@@ -1194,17 +1316,41 @@ def _capital_today(db: Session, user: User, mode: str = ''):
         if snap is None or not snap.get('total'):
             return None
         intraday = oe._effective_capital(db, user, float(snap['intraday']), sdata, cfg)   # + today's booked P&L
-        held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
-                                      Order.status.in_(('open', 'pending')),
-                                      Order.mode == ('live' if live else 'paper')).all()
-        used = oe.committed_margin(db, user, 'live' if live else 'paper')   # incl. manual orders from the form
+        # The ENGINE's own figure (the sum its margin gate and Confirm use): margin recorded on the app's open and
+        # working rows of this mode. Positions taken in the FYERS app carry no figure here - the label says so.
+        # (No practice page reaches here: _capital_today is None in practice.)
+        used = oe.committed_margin(db, user, 'live' if live else 'paper')
         slots = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
+        # "N of M positions": the ENGINE's own count for its position limit, from the engine's own helpers (the
+        # formula of order_engine._slots_left: auto rows open / being filled / awaiting Confirm + hand-placed FYERS
+        # positions + adopted rows). A web request never starts a broker read: the hand-placed positions are counted
+        # from the FYERS snapshot ALREADY CACHED, fetched once here and passed in; with no cached snapshot they are
+        # left out and the page says so.
+        held, excl_manual = None, False
+        if slots:
+            manual = 0
+            if live:
+                try:
+                    from .. import broker_orders as bo
+                    app_id, _tok = oe._live_creds(db, user)
+                    bsnap = bo._pnl_cache_get(app_id, bo._PNL_TTL) if app_id else None
+                    if bsnap:
+                        manual = len(oe._manual_positions(db, user, bsnap))
+                    elif app_id:
+                        excl_manual = True
+                except Exception:
+                    excl_manual = True
+            held = (db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
+                                           Order.status.in_(oe._HELD_STATES)).count()
+                    + manual + len(oe._fyers_held(db, user)))
         return {'capital': round(intraday), 'source': 'fyers' if live else 'settings',
                 'account_total': round(snap['total']), 'swing_share_pct': snap['swing_share_pct'],
                 'swing_target': round(snap['swing_target']), 'swing_value': round(snap['swing_value']),
                 'swing_reserved': round(snap['swing_reserved']),
                 'used': round(used), 'free': round(max(0.0, intraday - used)),
-                'positions': len(held), 'max_positions': slots or None}
+                'used_scope': 'app_orders',          # margin on app-placed orders only
+                'positions': held, 'positions_full': bool(slots and held is not None and held >= slots),
+                'positions_excl_manual': excl_manual, 'max_positions': slots or None}
     except Exception:
         return None
 
@@ -1295,7 +1441,10 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
                 open_charges += charges.row_charges(o, px, rates).get('total', 0.0)
             except Exception:
                 pass
-    wins = [o for o in closed if (o.pnl or 0) > 0]
+    # A win is a trade that made money AFTER charges (live: after the ESTIMATED charges - a live row's `pnl` is
+    # gross, so a trade whose gross did not cover its costs is not a win). All of this book's closed app trades,
+    # all time: `win_scope` says so, for the tile's label.
+    wins = [o for o in closed if net_pnl(o, rates) > 0]
     # Live insights come from the BROKER (#9/#10): the engine warms a realized/unrealized/net snapshot;
     # here we only READ the cache (no broker call, no quota spent). None when cold (engine idle / no broker).
     broker_pnl = None
@@ -1311,8 +1460,10 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     # a part of them. `fyers_today` carries FYERS's ACTUAL charges for today once its reports have the day.
     fyers_today = None
     fyers_state = None            # 'cleared': FYERS was read but has already cleared the session's positions
+    fyers_error = False           # True: the live figures could not be prepared (see the except below)
     broker = None                 # 'ok' | 'no_login' (not logged in to FYERS yet today) | 'no_broker'
     if live_view:
+        checked = False           # True once display_snapshot has vetted broker_pnl for the session
         try:
             from datetime import timedelta as _td
             from .. import fyers_pnl
@@ -1329,18 +1480,27 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
             had = bool(broker_pnl)
             emptied = had and not broker_pnl.get('eq_per_symbol')
             broker_pnl = fyers_pnl.display_snapshot(broker_pnl, now)
+            checked = True
             if had and broker_pnl is None and emptied:
                 fyers_state = 'cleared'               # FYERS answered, but no longer lists the session's positions
             fyers_today = fyers_pnl.today_row(db, user, now, day=sday)
             # After the close this also asks FYERS's reports for the day (throttled, in the background), so the
             # actual charges show here without the Insights page being opened.
             fyers_pnl.refresh_async(db, user, today - _td(days=5), today, slot='recent')   # its own throttle slot
-        except Exception:
+        except Exception as e:
+            # A failure BEFORE display_snapshot vetted the snapshot: it could be the PREVIOUS session's. Never show it
+            # unchecked - drop it and say so (a snapshot already vetted stays).
+            print(f'[pnl] live FYERS figures unavailable for user {user.id}: {type(e).__name__}: {e}')
             fyers_today = None
+            if not checked:
+                broker_pnl = None
+            fyers_error = True
     return {'capital': _capital_today(db, user, mode),
             'live_view': live_view, 'fyers_today': fyers_today, 'broker': broker,
             # the session the live figures are about (ISO day) and whether that is the calendar day
             'session_day': sday.isoformat(), 'session_is_today': sday == today, 'fyers_state': fyers_state,
+            'fyers_error': fyers_error,
+            'win_scope': 'all_time', 'win_basis': 'est_charges' if (mode == 'live' and not sim_ctx) else 'charges',
             # The app's own trades TODAY (IST day), for the "of which app trades" lines and the app-only tiles. NOT
             # the running/realised split below: that moves today's closes to "realised" at 15:30, which made these
             # read 0.00 all evening. Charges are an estimate.

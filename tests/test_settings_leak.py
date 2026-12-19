@@ -11,6 +11,10 @@ import unittest
 from radar.control import EDITABLE_CONFIG
 from server.main import api_get_settings
 
+# Read-only status reported next to the settings, never a setting: the administrator's global halt (shown apart from
+# the user's own trading_halted switch; the pages never send it back - they PATCH only the keys they changed).
+READ_ONLY = {'trading_halted_global'}
+
 
 class SettingsLeakTest(unittest.TestCase):
     def test_non_editable_key_filtered_out(self):
@@ -20,12 +24,12 @@ class SettingsLeakTest(unittest.TestCase):
         self.assertNotIn('sim_speed', out)                        # the leaked sim key is gone
         self.assertEqual(out['capital_inr'], 196000.0)            # editable overrides preserved
         self.assertEqual(out['risk_pct'], 1.0)
-        self.assertTrue(set(out).issubset(set(EDITABLE_CONFIG)))  # nothing outside the allowlist
+        self.assertTrue((set(out) - READ_ONLY).issubset(set(EDITABLE_CONFIG)))  # nothing outside the allowlist
 
     def test_no_settings_row(self):
         user = types.SimpleNamespace(settings=None)
         out = api_get_settings(user)
-        self.assertTrue(set(out).issubset(set(EDITABLE_CONFIG)))
+        self.assertTrue((set(out) - READ_ONLY).issubset(set(EDITABLE_CONFIG)))
 
 
 if __name__ == '__main__':

@@ -2,13 +2,14 @@ import React, { useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Routes, Route, NavLink, Navigate, useNavigate, useLocation } from 'react-router-dom'
 import { api } from './api.js'
 import { Select } from './ui.jsx'
-import { useViewMode, setViewMode } from './viewmode.js'
+import { useViewMode, setViewMode, initViewMode } from './viewmode.js'
 import { useUpdateAvailable } from './useAppVersion.js'
 import { initAnalytics, identify, resetIdentity, pageview, track, markPending, takePending } from './analytics.js'
 import Login from './Login.jsx'
 import Radar from './Radar.jsx'
 import SMCRadar from './SMCRadar.jsx'
 import DebugRadar from './DebugRadar.jsx'
+import StockDay from './StockDay.jsx'
 import Watchlist from './Watchlist.jsx'
 import Trades from './Trades.jsx'
 import AutoTrade from './AutoTrade.jsx'
@@ -35,7 +36,7 @@ function ViewModeToggle({ sim }) {
   )
 }
 
-const NAV = [['/radar', 'Radar'], ['/smc-radar', 'SMC Radar'], ['/debug', 'Debug'], ['/watchlist', 'Watchlist'], ['/trades', 'Trades'], ['/swing', 'Swing'], ['/journal', 'Journal'], ['/insights', 'Insights']]
+const NAV = [['/radar', 'Radar'], ['/smc-radar', 'SMC Radar'], ['/debug', 'Debug'], ['/stock', 'Stock day'], ['/watchlist', 'Watchlist'], ['/trades', 'Trades'], ['/swing', 'Swing'], ['/journal', 'Journal'], ['/insights', 'Insights']]
 const ACCOUNT_PATHS = ['/brokers', '/alerts', '/family', '/auto-trade', '/preferences']
 
 export default function App() {
@@ -54,6 +55,7 @@ export default function App() {
       if (signingOutRef.current) return      // logged out while this request was in flight: ignore it
       loadedOnce.current = true
       if (r.__unauth) { setUser(null); return }   // a real 401 — genuinely logged out
+      initViewMode(r.trading_mode)   // a live account opens in Actual on a browser with no earlier choice
       setUser(r); identify(r)
       const signin = takePending('signin')     // set by the Login page just before the sign-in redirect
       if (signin) track('sign_in_completed', { method: signin, new_user: !r.onboarded })
@@ -241,6 +243,7 @@ function Shell({ user, onLogout }) {
           <Route path="/radar" element={<Radar />} />
           <Route path="/smc-radar" element={<SMCRadar />} />
           <Route path="/debug" element={<DebugRadar />} />
+          <Route path="/stock" element={<StockDay />} />
           <Route path="/watchlist" element={<Watchlist />} />
           <Route path="/trades" element={<Trades />} />
           <Route path="/journal" element={<Journal />} />

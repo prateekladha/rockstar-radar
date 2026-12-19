@@ -45,7 +45,7 @@ class OneBookTest(unittest.TestCase):
                   oe._USER_FILL_SEEN, oe._CAP_ZERO, oe._COVERED_BY_USER,
                   oe._COVER_ALERTS, oe._BOOK_URGENT, oe._ROW_LEGS, oe._FLAT_SEEN, oe._HELD_RAISE, oe._UNKNOWN_HOLD,
                   oe._TRUE_PRICED, oe._ABSORB_MISMATCH, oe._REDRIVE_AT, oe._CLOSE_ALL_SEEN, oe._FLAT_STOCK_SEEN, oe._SQ_ENTRIES,
-                  oe._SQ_ENTRY_RUN):
+                  oe._SQ_ENTRY_RUN, oe._SOCKET_OCO, oe._FLAT_WAITS, oe._STOP_REJECT_AT, oe._STOP_WORKING_SINCE, oe._HAND_STOP_ROWS):
             d.clear()
         own = Mock(app_id='A', token_enc=b'x')
         self.alerts = Mock()
@@ -126,7 +126,8 @@ class MergeTest(OneBookTest):
         self.passes(3)
         r = self.row(o)
         self.assertEqual((r.status, r.qty, oe._remaining(r)), ('open', 53, 53))
-        self.assertAlmostEqual(r.fill_price, round((3 * 100 + 50 * 101) / 53, 2))   # FYERS's average
+        # The added 50's own fills (audit L-B, 2026-12-18) - not FYERS's netAvg, which is rounded to the paisa (100.94)
+        self.assertAlmostEqual(r.fill_price, (3 * 100 + 50 * 101) / 53)
         self.assertIn('FYERS-PLACED QTY', r.note)
         self.assertEqual((r.stop_order_id, r.target_order_id), (stop_id, tgt_id))     # same legs, resized
         self.assertEqual((self.fy.orders[stop_id]['qty'], self.fy.orders[stop_id]['type']), (53, 4))
@@ -136,7 +137,8 @@ class MergeTest(OneBookTest):
         self.fy.report_pnl = True; self.fy.ltp[X] = 104.0
         fy_unreal = self.fy._unreal(X, 'INTRADAY', lambda s, p: [x for x in self.fy.orders.values()
                                     if x['symbol'] == s and x['filledQty']], self._avg)
-        self.assertAlmostEqual((104.0 - r.fill_price) * oe._remaining(r), fy_unreal, places=2)
+        # (within a paisa a share: FYERS's P&L is off its netAvg rounded to the paisa)
+        self.assertAlmostEqual((104.0 - r.fill_price) * oe._remaining(r), fy_unreal, delta=0.01 * 53)
 
     def _avg(self, s, prod, side):
         f = [(x['filledQty'], x['tradedPrice']) for x in self.fy.orders.values()
@@ -340,7 +342,9 @@ class PnlTest(OneBookTest):
         snap = bo.broker_pnl_snapshot('A', 'T')
         mine = sum((self.fy.ltp[f'NSE:{oe.watchpins.bare(r.symbol)}-EQ'] - r.fill_price) * oe._remaining(r)
                    * (1 if r.side == 'LONG' else -1) for r in self.rows(status='open'))
-        self.assertAlmostEqual(mine, snap['eq_total'], places=1)
+        # (within a paisa a share: the rows hold the exact average of the fills, FYERS's P&L is off its netAvg rounded
+        # to the paisa - 100.94 for 100.9434 here, 0.18 over 53 shares)
+        self.assertAlmostEqual(mine, snap['eq_total'], delta=0.01 * 93)
         self.assertEqual({oe.watchpins.bare(r.symbol): r.qty for r in self.rows(status='open')}, {'X': 53, 'Y': 40})
         self.assertEqual(self.row(o).qty, 53)
 
@@ -2292,6 +2296,12 @@ class FreshFourteenTest(OneBookTest):
         self.book_lag(e['id'], 2)                                            # the book shows the entry fill late
         apply_order_event(self.db, self.user, 'A', 'T', {'id': e['id'], 'status': 2, 'tradedPrice': 100.0,
                                                           'qty': 10, 'filledQty': 10})
+        # Since audit L-A2 (2026-12-18) the socket never opens the row: it stays pending - nothing can be exited from
+        # it - until the poll sees the fill in the order book; then the exit sells exactly the 10.
+        self.assertEqual(self.row(b).status, 'pending')
+        self.assertFalse(oe._exit_live(self.db, self.user, 'A', 'T', self.row(b), 'manual'))
+        self.passes(3)
+        self.assertEqual(self.row(b).status, 'open')
         self.fy.auto_fill_market = True
         oe._exit_live(self.db, self.user, 'A', 'T', self.row(b), 'manual'); self.db.commit()
         self.assertEqual([x['qty'] for x in self.fy.by_tag(f'rr{b.id}x1')], [10])

@@ -46,7 +46,7 @@ EDITABLE_CONFIG = {
     'use_one_minute_candles': ('bool', None, None),
     'watch_start': ('time', None, None),
     'new_signals_stop': ('time', None, None),
-    'square_off_time': ('time', None, None),            # intraday force-flat time (paper square-off)
+    'square_off_time': ('time', None, None),            # intraday force-flat time, paper AND live (default 15:00; never after 15:19)
     'new_trade_cutoff': ('time', None, None),           # no NEW auto entries at/after this IST time (default 14:30)
     'near_boundary_pct': ('num', 0, 10),
     'ready_boundary_pct': ('num', 0, 10),
@@ -75,9 +75,10 @@ EDITABLE_CONFIG = {
     'capital_inr': ('num', 0, 1000000000),
     'risk_pct': ('num', 0.1, 10),
     'smc_risk_pct': ('num', 0.1, 10),      # SMC's own risk per trade (ORB uses risk_pct)
-    # Account-level safety net (all OFF at 0/false). trading_halted = manual kill switch (block new auto
-    # entries). daily_max_loss_pct = halt+FLATTEN when the day's net P&L crosses -X% of capital.
-    # max_concurrent_positions / max_trades_per_day / consecutive_loss_pause = portfolio caps.
+    # Account-level safety net. trading_halted = manual kill switch (blocks NEW entries; a global true stops
+    # everyone, whatever a user's own switch says). daily_max_loss_pct = halt+FLATTEN when the day's net P&L
+    # crosses -X% of capital (never off: 0 falls back to config.json's value, else 3%).
+    # max_concurrent_positions / max_trades_per_day / consecutive_loss_pause = portfolio caps (off at 0).
     'trading_halted': ('bool', None, None),
     # Two-way sync ("one book"): adopt, protect and square off intraday positions the user places in the FYERS app.
     'fyers_one_book': ('bool', None, None),
@@ -105,9 +106,10 @@ EDITABLE_CONFIG = {
     'max_broker_capital_pct': ('num', 1, 100),
     # Swing (multi-day DELIVERY) trading out of the SAME account (server/capital.py: one account, one
     # capital). swing_share_pct = the share of the account swing aims to hold; intraday trades with the cash
-    # left. manual = no orders (default); semi = orders prepared, you confirm; auto = placed for you.
+    # left. manual = Off, no orders (default); advise = Manual: advice rows, you place each one; semi = orders
+    # prepared, you confirm; auto = placed for you.
     'swing_share_pct': ('num', 0, 100),
-    'swing_exec_mode': ('choice', ('manual', 'semi', 'auto'), None),
+    'swing_exec_mode': ('choice', ('manual', 'advise', 'semi', 'auto'), None),
     # (auto_trade_smc_min_score removed from the UI 2026-12-03 — with the Level Engine ON, SMC enters on
     #  OB-tap/sweep + R:R, not the score, so this gate did nothing. Kept in config.json for LE-off fallback.)
     'auto_trade_smc_atr_stop_mult': ('float', 0.5, 5.0),
@@ -147,7 +149,8 @@ EDITABLE_CONFIG = {
     'smc_atr_stop_floor_mult': ('float', 0.0, 5.0),
     'orb_stop_mode': ('choice', ('atr_floor', 'structure'), None),
     'orb_struct_buffer_pct': ('num', 0, 5),
-    # Max auto entries per symbol per day (both auto strategies share the count); re-entry churn guard.
+    # Max auto entries per symbol per day (both auto strategies share the count; only orders that filled
+    # count); re-entry churn guard.
     'max_trades_per_symbol': ('int', 1, 20),
     # --- Paper→live parity (docs/PAPER_LIVE_PARITY.md) --------------------------------------------
     # Make paper auto-trading a faithful replica of a real FYERS INTRADAY order so paper P&L is
@@ -192,7 +195,7 @@ USER_SETTINGS = (
     'fyers_one_book',            # two-way sync: manage intraday trades placed directly in FYERS
     'fyers_opposite_stop_rule',  # two-way sync: is the user's own FYERS stop-loss order a position's stop? stop | entry
     'swing_share_pct',           # swing: share of the ONE account it aims to hold (%)
-    'swing_exec_mode',           # swing: manual | semi | auto
+    'swing_exec_mode',           # swing: manual (off) | advise (manual) | semi | auto
 )
 USER_EDITABLE = frozenset(USER_SETTINGS)
 # Settings that exist ONLY per user: the global (admin) config writer refuses them, so no config change can
@@ -215,6 +218,22 @@ class ControlError(Exception):
     pass
 
 
+# FYERS squares intraday positions off by itself from 15:20, so the app's own square-off must come before it.
+LATEST_SQUARE_OFF = '15:19'
+
+
+def check_trading_times(effective: dict) -> None:
+    """Refuse a new-trade cutoff later than the square-off time. `effective` is what would be in force after
+    the change (the user's own values over config.json's). A cutoff after the square-off would let the engine
+    open a position after everything was meant to be closed. Raises ControlError; missing values are not checked."""
+    cutoff, square = effective.get('new_trade_cutoff'), effective.get('square_off_time')
+    if not (isinstance(cutoff, str) and isinstance(square, str) and _TIME_RE.match(cutoff) and _TIME_RE.match(square)):
+        return
+    if cutoff > square:
+        raise ControlError(f'new_trade_cutoff ({cutoff}) cannot be later than square_off_time ({square}): '
+                           'no new trade is opened after everything is closed')
+
+
 def validate_config_patch(patch: dict, allowed_keys=None) -> dict:
     """Validate + coerce a config patch. `allowed_keys` restricts WHICH keys may be set (the per-user
     settings path passes USER_EDITABLE, so a global-only key is REJECTED rather than silently no-op'd);
@@ -230,6 +249,9 @@ def validate_config_patch(patch: dict, allowed_keys=None) -> dict:
         if kind == 'time':
             if not isinstance(value, str) or not _TIME_RE.match(value):
                 raise ControlError(f'{key} must be HH:MM (24h), got {value!r}')
+            if key == 'square_off_time' and value > LATEST_SQUARE_OFF:
+                raise ControlError(f'square_off_time cannot be later than {LATEST_SQUARE_OFF} (FYERS closes '
+                                   f'intraday positions itself from 15:20), got {value!r}')
         elif kind == 'enum':
             choices = lo  # for enum, the 2nd slot holds the tuple of allowed values
             sval = str(value).upper()
@@ -304,6 +326,7 @@ class ControlCenter:
             raise ControlError('min_daily_atr_pct cannot exceed max_daily_atr_pct')
         if cfg.get('min_open_range_width_pct', 0) > cfg.get('max_open_range_width_pct', 0):
             raise ControlError('min_open_range_width_pct cannot exceed max_open_range_width_pct')
+        check_trading_times(cfg)
         self.config_path.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
         return self.editable_config()
 

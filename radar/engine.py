@@ -3,7 +3,6 @@
 No order placement. Live alerts are only hypotheses; execution requires manual checking.
 """
 from __future__ import annotations
-import statistics
 import threading
 from collections import defaultdict
 from dataclasses import asdict
@@ -12,7 +11,7 @@ from typing import Callable
 from . import levels as level_engine
 from .models import Candle, Instrument, Signal, SymbolState, Tick
 from .risk import position_size
-from .rvol import RvolConfig, baseline_has_data, rvol_runtime, rvol_thresholds
+from .rvol import RvolConfig, baseline_has_data, in_session, rvol_runtime, rvol_thresholds, today_complete
 from .utils import IST, bar_start, market_dt, now_ist, signal_bar_minutes
 
 
@@ -21,24 +20,6 @@ SIGNAL_STATES = {'WATCH', 'READY', 'BREAKOUT_PENDING', 'CONFIRMED',
                  'EXPIRED', 'RETRACTED'}
 PERSISTENT_STATES = {'CONFIRMED', 'RETEST_CANDIDATE', 'RETEST_READY',
                      'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED', 'SESSION_CONSUMED'}
-
-
-def same_time_baseline(history: list[Candle], cutoff: date, lookback_sessions: int = 20):
-    """Median volume of the same clock slot on previous sessions.
-
-    Slot width is whatever the supplied history uses, so feeding 1-minute candles yields a
-    1-minute baseline. RVOL is then a ratio of like for like and stays comparable across both
-    settings — a 1-minute bar is measured against 1-minute norms, not against a 5-minute one.
-    """
-    days = sorted({c.at.date() for c in history if c.at.date() < cutoff})[-lookback_sessions:]
-    included = set(days)
-    volumes = defaultdict(list)
-    for c in history:
-        if c.at.date() in included and c.volume > 0 and c.at.hour in range(9, 16):
-            volumes[c.at.strftime('%H:%M')].append(c.volume)
-    # Only use sufficiently populated history; don't fake normal volumes when missing.
-    return {key: statistics.median(v) for key, v in volumes.items()
-            if len(v) >= min(8, len(days)) and len(days) >= 10}
 
 
 class RadarEngine:
@@ -230,9 +211,11 @@ class RadarEngine:
         if not baseline:
             return None
         today = {c.at: c for c in st.completed.values()
-                 if c.at.date() == candle.at.date() and c.at.hour in range(9, 16)
+                 if c.at.date() == candle.at.date() and in_session(c.at)
                  and c.at <= candle.at}
         today[candle.at] = candle
+        if self.rvol_cfg.mode != 'per_bar' and not today_complete([today[k] for k in sorted(today)], baseline):
+            return None        # bars missing (a restart): a cumulative sum would be understated
         today_cum = sum((c.volume or 0.0) for c in today.values())
         return rvol_runtime(self.rvol_cfg, baseline, slot=candle.at.strftime('%H:%M'),
                             bar_volume=(candle.volume or 0.0), today_cum=today_cum)
@@ -344,19 +327,24 @@ class RadarEngine:
 
     def _breakout_levels(self, st: SymbolState, op, entry: float, side: str,
                          ref_low: float, ref_high: float):
-        """Stop / nearest prior-session target / net-R:R for an entry at `entry`. Shared by the retest
-        entry and the aggressive CONFIRMED (breakout) entry so both price the trade identically.
-        `ref_low`/`ref_high` are the signal candle's wick (the retest candle, or the confirming candle
-        for a breakout entry).
+        """Stop / nearest prior-session target / net-R:R for an entry at `entry` - the FORMULA ticket.
+        Used for the breakout (CONFIRMED) ticket, and for the retest when the Level Engine is off
+        (`use_level_engine` false; with it on - the shipped setting - the retest is priced by the Level Engine
+        instead, see `_price_retest`). `ref_low`/`ref_high` are the signal candle's wick (the retest candle, or
+        the confirming candle for a breakout entry). The target is the NEAREST prior-session level ahead (None
+        when there is none - then rr is None and there is no trade).
 
         Stop placement (orb_stop_mode):
-          'atr_floor': stop beyond the OR level and the signal wick, WIDENED to at least atr_mult ×
-              daily ATR so it isn't a sub-0.2% hair-trigger noise takes out. Risk = max(structure
-              distance, atr_mult × ATR). On a nearby target the wide risk can drop net R:R under the
-              gate (setup then hidden / not entered).
-          'structure': stop at the structural level only (just beyond the OR level / wick), no ATR
-              widening — the way a discretionary trader places it. Tighter risk, better R:R, more
-              exposed to noise. ATR is still the fallback when there's no structural level.
+          'structure': stop at the structural level (just beyond the OR level / the signal wick), then floored
+              at `orb_min_stop_pct` % of price only (the hair-trigger guard: ANGELONE 0.23% -> qty 2207). No
+              ATR widening - the way a discretionary trader places it. (Key `orb_structure_floor_pct_only`; false
+              restores the old floor that also took the ATR term.)
+          'atr_floor': the structural stop WIDENED to at least `intraday_atr_stop_mult` x daily ATR, and floored
+              at the larger of `orb_min_stop_pct` % and `orb_min_stop_atr_mult` x daily ATR. (Before 2026-12-19
+              'structure' also took the ATR floor, which made the two modes identical - audit O-A5; setting
+              'atr_floor' gives exactly that old stop.)
+          With `orb_stop_beyond_liquidity` (key absent = off; config.json ships it ON) the stop is then moved
+          beyond the OPPOSITE OR boundary when that is farther.
         The struct buffer (orb_struct_buffer_pct, default 0.10%) is how far beyond the OR level the
         stop sits; the wick buffer tracks at half of it, preserving the original 2:1 ratio."""
         atr_mult = self.config.get('intraday_atr_stop_mult', 0.5)
@@ -376,36 +364,51 @@ class RadarEngine:
             targets = sorted((x for x in st.info.support if x < entry * 0.999), reverse=True)
         # Minimum stop-distance floor: a sub-0.4% structure stop is a hair-trigger that noise/slippage
         # takes out live, and the tiny risk over-sizes the position (e.g. ANGELONE 0.23% -> qty 2207).
-        # Floor the risk at the larger of a % of price and a fraction of DAILY ATR, in any stop mode.
-        min_dist = max(entry * (self.config.get('orb_min_stop_pct', 0.4) or 0) / 100.0,
-                       entry * (st.info.daily_atr_pct or 0) / 100.0
-                       * (self.config.get('orb_min_stop_atr_mult', 0.5) or 0))
+        # 'structure' floors at the % of price only; 'atr_floor' also at a fraction of DAILY ATR.
+        min_dist = entry * (self.config.get('orb_min_stop_pct', 0.4) or 0) / 100.0
+        pct_only = stop_mode == 'structure' and bool(self.config.get('orb_structure_floor_pct_only', True))
+        if not pct_only:
+            min_dist = max(min_dist, entry * (st.info.daily_atr_pct or 0) / 100.0
+                           * (self.config.get('orb_min_stop_atr_mult', 0.5) or 0))
         if min_dist > 0:
             stop = (entry - min_dist) if (side == 'LONG' and stop > entry - min_dist) else \
                    (entry + min_dist) if (side == 'SHORT' and stop < entry + min_dist) else stop
         # Sweep-aware stop (orb_stop_beyond_liquidity): widen the stop BEYOND the OPPOSITE OR boundary —
         # the obvious liquidity shelf where the crowd's breakout stops sit — so a sweep of the range that
-        # then reverses doesn't stop us out. Wider risk => lower R:R / fewer trades: a deliberate trade-off,
-        # default OFF. rr (below) recomputes against the widened stop.
+        # then reverses doesn't stop us out. Wider risk => lower R:R / fewer trades: a deliberate trade-off.
+        # OFF when the key is absent; config.json ships it ON. rr (below) is computed against this final stop.
         if bool(self.config.get('orb_stop_beyond_liquidity', False)):
             liq = op.low * (1 - wick_buf) if side == 'LONG' else op.high * (1 + wick_buf)
             stop = min(stop, liq) if side == 'LONG' else max(stop, liq)
+        cost_pct = self.config['estimated_roundtrip_cost_pct']
         target = targets[0] if targets else None
+        if targets and bool(self.config.get('orb_stop_before_target', True)):
+            # The stop above is final (far-side included); the target is the NEAREST level that clears the minimum
+            # against it - farther levels are tried in order, as in the Level Engine. With none clearing it, the
+            # nearest is reported (its rr fails the gate: no trade).
+            target = next((t for t in targets if level_engine.rr_meets(
+                level_engine.net_rr(entry, stop, t, side, cost_pct), self.config['min_net_reward_risk'])), targets[0])
         rr = None
         if target:
-            cost = entry * self.config['estimated_roundtrip_cost_pct'] / 100
+            cost = entry * cost_pct / 100
             reward = ((target - entry) if side == 'LONG' else (entry - target)) - cost
             risk = abs(entry - stop) + cost
             if risk > 0:
                 rr = reward / risk
         return stop, target, rr
 
-    def _level_plan(self, st: SymbolState, op, entry: float, side: str):
+    def _level_plan(self, st: SymbolState, op, entry: float, side: str, upto: datetime | None = None,
+                    fixed_entry: bool = False):
         """Build a Level-Engine trade plan from the full ORB confluence pool: intraday completed
         candles (→ EMA / volume profile / EQH-EQL), Fib pivots (prior-day OHLC), the opening range,
-        prior-session S/R, and the SMC engine's order blocks / FVGs (via `smc_provider`). Returns None
-        when no valid confluence trade exists."""
-        candles = [st.completed[k] for k in sorted(st.completed)]
+        prior-session S/R, and the SMC engine's order blocks / FVGs (via `smc_provider`).
+        `upto`: only candles up to and including that bar - the ticket of a retest is priced from what was known
+        when the retest bar closed, also when its official copy is judged later and newer bars are stored (audit
+        O-B4). (The SMC blocks/gaps come from the SMC engine as they are now; they are not time-sliced.)
+        `fixed_entry`: the entry is `entry` itself (the LIMIT at the OR edge), never snapped.
+        Returns None when no plan can be made; a plan with no targets when no real level qualifies."""
+        candles = [st.completed[k] for k in sorted(st.completed)
+                   if upto is None or st.completed[k].at <= upto]
         if not candles:
             return None
         info = st.info
@@ -424,12 +427,13 @@ class RadarEngine:
             direction=side, price=entry, candles=candles, config=self.config,
             or_high=op.high, or_low=op.low, prev_day=prev_day,
             mtf=level_engine.mtf_from_instrument(info),
-            order_blocks=obs, fvgs=fvgs, extra_levels=extra)
+            order_blocks=obs, fvgs=fvgs, extra_levels=extra, fixed_entry=fixed_entry)
 
     def _attach_breakout_ticket(self, st: SymbolState, side: str, candle: Candle):
         """Price the breakout (CONFIRMED) entry itself and attach it to the state, so auto-trade with
-        trigger=CONFIRMED can enter on the breakout instead of only on a later retest. Entry is the
-        confirming close; stop/target/net-R:R come from the shared pricing. Gated by the SAME net-R:R
+        trigger=CONFIRMED can enter on the breakout instead of only on a later retest. Entry is a LIMIT at
+        the OR edge (`orb_entry_limit_at_level`; off = the confirming close) - the order rests there and is filled
+        by the retest; stop/target/net-R:R come from the shared pricing. Gated by the SAME net-R:R
         floor as the retest: if the breakout entry doesn't clear it (or there's no prior-session
         target), the ticket is left UNSET and the signal simply waits for a tighter-risk retest entry
         — exactly the pre-fix behaviour for those breakouts. Idempotent: safe to re-run when an
@@ -438,9 +442,11 @@ class RadarEngine:
         if op is None:
             st.entry = st.stop = st.target = st.net_rr = None
             return
-        entry = candle.close
+        # One entry rule for every ORB ticket (owner, 2026-12-19): a LIMIT at the OR edge, not the breakout close.
+        entry = self._retest_level(st, side) if self._entry_at_level() else candle.close
         stop, target, rr = self._breakout_levels(st, op, entry, side, candle.low, candle.high)
-        if rr is not None and rr >= self.config['min_net_reward_risk']:
+        st.target_synthetic = False
+        if level_engine.rr_meets(rr, self.config['min_net_reward_risk']):
             st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
         else:
             st.entry = st.stop = st.target = st.net_rr = None
@@ -489,6 +495,8 @@ class RadarEngine:
           - the user, who was alerted to the provisional retest, is told it was withdrawn."""
         st.entry = st.stop = st.target = st.net_rr = None
         st.retest_bar_ts = 0
+        st.invalidation_ts.clear()               # flags / held bars belonged to the withdrawn retest
+        st.held_ts.clear()
         st.retest_withdrawn = True
         st.reason = 'Provisional retest not confirmed by authoritative data; still waiting for a retest'
         st.score = min(st.score, st.pre_retest_score or 65)   # back to the breakout's score, not the retest's 80
@@ -568,8 +576,22 @@ class RadarEngine:
                 if ok:
                     self._apply_confirmation(st, side, level, candle, ts, False)
             return
+        if (bool(self.config.get('orb_late_copy_rejudges', True)) and st.confirmed_at and st.retest_provisional
+                and st.retest_bar_ts and st.confirm_bar_ts < ts < st.retest_bar_ts
+                and st.state in ('RETEST_READY', 'RISK_FAIL')
+                and self._retest_verdict(st, candle) == 'failed'):
+            # Audit O-B3: the official copy of an EARLIER bar (N+1) arrives after a live bar (N+2) already gave the
+            # retest verdict, and it closed back inside the range: the breakout FAILED before the live retest, which
+            # is therefore void. (It used to be ignored, leaving a retest of a failed breakout on the radar.) A late
+            # copy that merely shows a retest, or nothing, changes nothing: the live retest at the same OR level
+            # stands, and what price did AFTER the retest is judged only by bars after it.
+            st.state = 'CONFIRMED'
+            st.retest_provisional = False
+            self._evaluate_retest(st, candle, wall, provisional=False)     # -> FAILED; its levels are cleared
+            return
         if ts == st.retest_bar_ts and st.retest_provisional and st.confirmed_at:
             # Re-run the retest on the authoritative bar; it may validate or overturn it.
+            held = sorted(st.held_ts)           # later bars that waited for this verdict (see below)
             was_ready = st.state == 'RETEST_READY'          # a provisional retest the user may have been sent
             # the live bar produced a verdict (announced, rejected on reward:risk, failed or expired)
             had_verdict = st.state in ('RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED')
@@ -589,20 +611,41 @@ class RadarEngine:
             elif was_ready and st.state in ('FAILED', 'EXPIRED'):
                 # Overturned outright: the provisional retest's levels must not stay on a dead row.
                 st.entry = st.stop = st.target = st.net_rr = None
+            # The retest is settled. Bars after it that arrived while it was provisional were held, not judged
+            # against its unvalidated live levels: judge them now, in order, against the settled ticket (a
+            # live copy only flags; its official copy decides, as for any bar).
+            for t in held:
+                if st.state != 'RETEST_READY' or st.retest_provisional:
+                    break
+                bar = st.completed.get(t)
+                if bar is not None:
+                    self._standing_retest_bar(st, bar, t, provisional=t in st.provisional_ts)
             return
         if st.confirmed_at and st.state == 'RETEST_READY':
-            # Only bars AFTER the retest can invalidate it. A late authoritative copy of an older bar
-            # (REST lagging the live stream) says nothing about what price did since.
-            if st.retest_bar_ts is not None and ts > st.retest_bar_ts:
-                self._check_retest_runaway(st, candle)       # invalidate a RETEST_READY that ran past entry
-                if st.state == 'RETEST_READY':               # still ready? check the opposite failure
-                    self._check_retest_reversal(st, candle)  # ...reversed back past its own stop (breakout failed)
+            # The official copy of a bar first seen live: judge the standing retest on it (once - this copy
+            # is no longer provisional, so a further delivery is ignored as "already stored").
+            self._standing_retest_bar(st, candle, ts, provisional=False)
         elif st.confirmed_at and st.state not in (
                 'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED'):
             self._evaluate_retest(st, candle, wall, provisional=False)
 
     def ingest_closed_bar(self, symbol: str, candle: Candle,
                           observed_at: datetime | None = None, provisional: bool = False):
+        """Ingest a COMPLETED candle (see _ingest_closed_bar). The RVOL the radar shows for a stock is that of
+        its LATEST bar: a bar older than the latest one (a restart-gap or late-start official candle judged
+        after newer live bars) is judged on its own RVOL, then the displayed figure goes back to the latest
+        bar's instead of staying on the old bar's."""
+        with self.lock:
+            st = self.states.get(symbol)
+            older = bool(st is not None and st.completed and int(candle.at.timestamp()) < max(st.completed))
+            try:
+                return self._ingest_closed_bar(symbol, candle, observed_at=observed_at, provisional=provisional)
+            finally:
+                if older and st is self.states.get(symbol) and st.completed:
+                    st.rvol = self._rvol(st, st.completed[max(st.completed)])
+
+    def _ingest_closed_bar(self, symbol: str, candle: Candle,
+                           observed_at: datetime | None = None, provisional: bool = False):
         """Ingest a COMPLETED 5m candle.
 
         provisional=False: authoritative FYERS history candle — the source of truth.
@@ -680,7 +723,15 @@ class RadarEngine:
                     return
                 self._reconcile(st, candle, ts, prev, wall)
                 return
-            if st.state in ('RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED',
+            if st.state == 'RETEST_READY':
+                # A standing RETEST_READY is judged against every closed bar AFTER its retest bar: it is
+                # withdrawn when price ran away from the entry or closed back through the stop. This is the
+                # first sighting of this bar (a second delivery returned above as "already stored"); the
+                # official copy of a bar first seen live is judged in `_reconcile` instead - so each bar is
+                # judged exactly once, by its official candle.
+                self._standing_retest_bar(st, candle, ts, provisional)
+                return
+            if st.state in ('RISK_FAIL', 'FAILED', 'EXPIRED',
                             'RETRACTED', 'SESSION_CONSUMED'):
                 return
             if not (market_dt(self.session, self.config['watch_start']) <= candle.at <
@@ -689,6 +740,16 @@ class RadarEngine:
                 if not (st.confirmed_at is not None and
                         candle.at < market_dt(self.session, self.config['new_signals_stop']) +
                         timedelta(minutes=self.config['retest_expiry_minutes'])):
+                    if (st.confirmed_at is not None and st.state == 'CONFIRMED' and candle.at >= st.confirmed_at
+                            and bool(self.config.get('orb_expire_at_window_close', True))):
+                        # Audit O-B5: a breakout confirmed in the last minutes (e.g. 14:55) whose retest window
+                        # ran past the signal window was never closed off - it stayed CONFIRMED (tracked, offered
+                        # to the CONFIRMED trigger) for the rest of the day. It ends here, as EXPIRED.
+                        op = st.opening
+                        st.state, st.reason = 'EXPIRED', 'No clean retest before the signal window closed'
+                        st.entry = st.stop = st.target = st.net_rr = None
+                        self._event(st, 'EXPIRED', candle.at + self.bar_delta, st.reason,
+                                    op.high if st.confirmed_side == 'LONG' else op.low, provisional=provisional)
                     return
             st.rvol = self._rvol(st, candle)
             st.vwap = self._candle_vwap(st)
@@ -745,21 +806,66 @@ class RadarEngine:
                 return
             self._apply_confirmation(st, side, level, candle, ts, provisional)
 
-    def _check_retest_runaway(self, st: SymbolState, candle: Candle):
-        """Invalidate a RETEST_READY whose price has run too far PAST the entry to still be a clean retest
-        fill. RETEST_READY is otherwise persistent (never re-evaluated), so a signal that broke out and ran
-        away keeps showing as tradeable and the auto-trader would chase a limit that no longer fills. When
-        the latest close is more than `retest_runaway_pct` beyond the entry (in the trade direction), mark
-        it EXPIRED. 0 disables. Gates the SIGNAL only; open positions are unaffected."""
+    def _standing_retest_bar(self, st: SymbolState, candle: Candle, ts: int, provisional: bool):
+        """(Caller holds the lock; state is RETEST_READY.) Judge a standing retest against one closed bar.
+
+        Only bars AFTER the retest bar count: a late official copy of an older bar (REST lagging the live
+        stream) says nothing about what price did since the retest.
+
+        Official bar: run the runaway check, then (if still standing) the reversal check.
+        Provisional (live, built from ticks) bar: it must NOT withdraw a signal by itself - live candles can
+        differ from the official ones. If it WOULD invalidate, the bar is remembered in `invalidation_ts`,
+        which makes `pending_reconcile` true so the reconcile loop fetches the official candle; that copy
+        then decides (in `_reconcile`). A quiet live bar costs no REST request."""
+        if not st.confirmed_at or not st.retest_bar_ts or ts <= st.retest_bar_ts:
+            return
+        if st.retest_provisional:
+            # The retest itself is still provisional: its entry / stop are the LIVE bar's and may change when
+            # its official copy arrives. Do not judge a later bar against them - hold it; the retest's
+            # official copy (`_reconcile`) settles the ticket and then judges the held bars in order.
+            st.held_ts.add(ts)
+            return
+        if provisional:
+            if self._runaway_pct(st, candle) is not None or self._reversed_past_stop(st, candle):
+                st.invalidation_ts.add(ts)
+            return
+        st.invalidation_ts.discard(ts)
+        self._check_retest_runaway(st, candle)           # ran more than retest_runaway_pct past the entry
+        if st.state == 'RETEST_READY':                   # still standing? the opposite failure
+            self._check_retest_reversal(st, candle)      # closed back through its own stop
+        if st.state != 'RETEST_READY':
+            st.invalidation_ts.clear()
+
+    def _runaway_pct(self, st: SymbolState, candle: Candle):
+        """How far (%) this bar closed past the entry in the trade direction, when that is more than
+        `retest_runaway_pct`; else None."""
         runaway = float(self.config.get('retest_runaway_pct', 0) or 0)
         if runaway <= 0 or not st.entry or not st.confirmed_side:
-            return
+            return None
         beyond = ((candle.close - st.entry) / st.entry * 100) if st.confirmed_side == 'LONG' \
             else ((st.entry - candle.close) / st.entry * 100)
-        if beyond > runaway:
+        return beyond if beyond > runaway else None
+
+    def _reversed_past_stop(self, st: SymbolState, candle: Candle) -> bool:
+        if not bool(self.config.get('retest_reversal_invalidate', True)):
+            return False
+        if not st.stop or not st.confirmed_side:
+            return False
+        return (candle.close < st.stop) if st.confirmed_side == 'LONG' else (candle.close > st.stop)
+
+    def _check_retest_runaway(self, st: SymbolState, candle: Candle):
+        """Invalidate a RETEST_READY whose price has run too far PAST the entry to still be a clean retest
+        fill. Without it a signal that broke out and ran away keeps showing as tradeable and the auto-trader
+        would chase a limit that no longer fills. When a closed bar after the retest closes more than
+        `retest_runaway_pct` beyond the entry (in the trade direction), mark it EXPIRED. 0 disables. Gates
+        the SIGNAL only; open positions are unaffected. Called for every official bar after the retest bar,
+        on both ingest paths, via `_standing_retest_bar`."""
+        beyond = self._runaway_pct(st, candle)
+        if beyond is not None:
             st.reason = f'Price ran {beyond:.2f}% past the retest entry — no longer a clean entry'
             st.state = 'EXPIRED'
             st.retest_provisional = False
+            st.retest_invalidated = True
             self._event(st, 'EXPIRED', candle.at + self.bar_delta, st.reason, st.entry)
             st.entry = st.stop = st.target = st.net_rr = None   # a dead row offers no levels
 
@@ -767,26 +873,124 @@ class RadarEngine:
         """Invalidate a RETEST_READY whose price has REVERSED back past its own stop — the breakout failed
         AFTER the signal became retest-ready, so the setup is dead (any entry would already be stopped out).
         The mirror of `_check_retest_runaway` (price running too far the OTHER way). Without this, a standing
-        RETEST_READY (a persistent state, never re-evaluated) keeps showing as tradeable while price collapses
-        through it, and the auto-trader would enter an already-failed setup. Config `retest_reversal_invalidate`
-        (default ON). Gates the SIGNAL only; an open position has its own protective stop."""
-        if not bool(self.config.get('retest_reversal_invalidate', True)):
-            return
-        if not st.stop or not st.confirmed_side:
-            return
-        reversed_past_stop = (candle.close < st.stop) if st.confirmed_side == 'LONG' \
-            else (candle.close > st.stop)
-        if reversed_past_stop:
+        RETEST_READY keeps showing as tradeable while price collapses through it, and the auto-trader would
+        enter an already-failed setup. Config `retest_reversal_invalidate` (default ON). Gates the SIGNAL
+        only; an open position has its own protective stop. Called for every official bar after the retest
+        bar, on both ingest paths, via `_standing_retest_bar`."""
+        if self._reversed_past_stop(st, candle):
             st.reason = 'Breakout reversed — price closed past the stop; retest no longer valid'
             st.state = 'RETRACTED'
             st.retest_provisional = False
+            st.retest_invalidated = True
             self._event(st, 'RETRACTED', candle.at + self.bar_delta, st.reason, st.stop)
             st.entry = st.stop = st.target = st.net_rr = None   # a dead row offers no levels
 
+    def _true_retest(self) -> bool:
+        """Owner decision (2026-12-19): a retest is price TRADING BACK TO the OR edge (key `orb_true_retest`,
+        default on). Off = the old rule: any bar after the breakout whose low came within `retest_tolerance_pct`
+        of the edge (82% fired on the very next bar; 52% never touched the edge - audit O-A1)."""
+        return bool(self.config.get('orb_true_retest', True))
+
+    def _entry_at_level(self) -> bool:
+        """Owner decision (2026-12-19): the retest ticket's entry is a LIMIT at the retest level (the OR edge) - a
+        price the retest actually traded - and reward:risk is computed from it (key `orb_entry_limit_at_level`,
+        default on). Off = the old entry at the retest bar's close."""
+        return bool(self.config.get('orb_entry_limit_at_level', True))
+
+    def _retest_level(self, st: SymbolState, side: str | None = None) -> float:
+        """The price a true retest must trade back to, and the LIMIT entry: the OR edge, moved outward by the
+        touch tolerance `orb_retest_touch_pct` (default 0 = the edge itself; a positive value lets a low that
+        stopped that % short of the edge count, and the limit then sits there, where such a touch fills)."""
+        op = st.opening
+        touch = float(self.config.get('orb_retest_touch_pct', 0.0) or 0.0) / 100.0
+        return op.high * (1 + touch) if (side or st.confirmed_side) == 'LONG' else op.low * (1 - touch)
+
+    def _retest_verdict(self, st: SymbolState, c: Candle) -> str | None:
+        """Pure: what bar `c` (after the breakout) says about the retest - 'expired' (past the retest window),
+        'failed' (closed back inside the range beyond `retest_tolerance_pct`), 'retest', or None (keep waiting).
+
+        True retest (default): LONG - the bar's LOW traded at/below the retest level (ORH) and it CLOSED back at
+        or above ORH; SHORT mirrors (HIGH at/above ORL, close at or below ORL)."""
+        op = st.opening
+        age = (c.at + self.bar_delta - st.confirmed_at).total_seconds() / 60
+        if age > self.config['retest_expiry_minutes']:
+            return 'expired'
+        tol = self.config['retest_tolerance_pct'] / 100
+        true = self._true_retest()
+        if st.confirmed_side == 'LONG':
+            if c.close < op.high * (1 - tol):
+                return 'failed'
+            reach = self._retest_level(st) if true else op.high * (1 + tol)
+            return 'retest' if (c.low <= reach and c.close >= op.high) else None
+        if c.close > op.low * (1 + tol):
+            return 'failed'
+        reach = self._retest_level(st) if true else op.low * (1 - tol)
+        return 'retest' if (c.high >= reach and c.close <= op.low) else None
+
+    @staticmethod
+    def _zone_words(zone) -> str:
+        """Which indicators make up a Level-Engine zone, for the reason text (e.g. 'PIVOT R1 + MTF day_high')."""
+        out = []
+        for m in (getattr(zone, 'members', None) or []):
+            name = (getattr(m, 'meta', None) or {}).get('name') or (getattr(m, 'meta', None) or {}).get('src') or ''
+            w = f"{getattr(m, 'kind', '?')}{(' ' + str(name)) if name else ''}"
+            if w not in out:
+                out.append(w)
+        return ' + '.join(out[:4]) or 'confluence level'
+
+    def _price_retest(self, st: SymbolState, op, entry: float, c: Candle):
+        """Price the retest ticket at `entry`. Sets st.entry/stop/target/net_rr/target_synthetic and returns
+        (tradeable, why_not, target_words). `why_not` is the honest RISK_FAIL reason."""
+        side = st.confirmed_side
+        min_rr = self.config['min_net_reward_risk']
+        stop, target, rr = self._breakout_levels(st, op, entry, side, c.low, c.high)
+        words = 'nearest prior-session level'
+        synthetic = False
+        no_level_rule = bool(self.config.get('orb_no_level_no_trade', True))
+        lp = None
+        if level_engine.enabled(self.config):
+            upto = c.at if bool(self.config.get('orb_plan_from_retest_bar', True)) else None
+            lp = self._level_plan(st, op, entry, side, upto=upto, fixed_entry=self._entry_at_level())
+            if lp is not None and lp.targets:
+                entry, stop, target, rr = lp.entry, lp.stop, lp.targets[0], lp.rr
+                synthetic = bool(getattr(lp, 'target_synthetic', False))
+                words = ('no prior level ahead - set at the minimum reward-to-risk' if synthetic
+                         else self._zone_words((lp.zones_used or {}).get('target')))
+            elif no_level_rule:
+                # Owner decision: NO REAL LEVEL => NO TRADE. The Level Engine found no real level ahead that clears
+                # the minimum against the stop really used - the formula ticket is not offered instead.
+                if lp is None:
+                    st.entry, st.stop, st.target, st.net_rr = entry, stop, None, None
+                    st.target_synthetic = False
+                    return False, 'No reward-to-risk plan could be made (too little intraday data)', words
+                st.entry, st.stop, st.target, st.net_rr = lp.entry, lp.stop, None, lp.nearest_rr
+                st.target_synthetic = False
+                if lp.nearest_target is None:
+                    return (False, f'No real level ahead of the entry {lp.entry:.2f} to target - no trade', words)
+                return (False, f'No real level ahead clears net R:R {min_rr:g}: the nearest, '
+                               f'{lp.nearest_target:.2f}, gives net R:R {self._rr_below(lp.nearest_rr or 0, min_rr)} '
+                               f'against the stop {lp.stop:.2f}', words)
+            # (legacy, orb_no_level_no_trade=false: no plan -> the formula ticket below stands)
+        st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
+        st.target_synthetic = synthetic
+        if level_engine.rr_meets(rr, min_rr):
+            return True, '', words
+        if rr is not None and not lp and bool(self.config.get('orb_stop_before_target', True)):
+            return False, (f'No prior-session level ahead clears net R:R {min_rr:g}: the nearest, {target:.2f}, gives '
+                           f'net R:R {self._rr_below(rr, min_rr)}'), words
+        if rr is None:
+            return False, ('No known prior-session level above the entry' if side == 'LONG'
+                           else 'No known prior-session level below the entry'), words
+        if synthetic:
+            return False, (f'No prior level ahead; target set at the minimum reward-to-risk gives net R:R '
+                           f'{self._rr_below(rr, min_rr)} against the final stop, below the minimum {min_rr:g}'), words
+        return False, (f'Target {target:.2f} ({words}) gives net R:R {self._rr_below(rr, min_rr)} < {min_rr:g}'), words
+
     def _evaluate_retest(self, st: SymbolState, c: Candle, now: datetime,
                          provisional: bool = False, first_seen: bool = True):
-        """`first_seen=False`: the authoritative re-run of a bar that was already judged live. It only
-        validates or overturns that verdict; how long the authoritative copy took to arrive is irrelevant."""
+        """Judge one bar after the breakout as the retest. `first_seen=False`: the authoritative re-run of a bar
+        that was already judged live. It only validates or overturns that verdict; how long the authoritative
+        copy took to arrive is irrelevant."""
         if st.state in ('RETEST_READY', 'FAILED', 'EXPIRED', 'RISK_FAIL'):
             return
         # A retest comes AFTER the breakout. REST history can lag the live stream by minutes or hours, so
@@ -798,33 +1002,27 @@ class RadarEngine:
         assert op is not None
         st.retest_bar_ts = int(c.at.timestamp())
         st.retest_provisional = provisional
+        st.invalidation_ts.clear()               # a (re)judged retest: earlier bars' flags are not about it
+        st.held_ts.clear()
+        st.retest_invalidated = False
         prov_tag = 'PROVISIONAL (live) — ' if provisional else ''
-        age = (c.at + self.bar_delta - st.confirmed_at).total_seconds() / 60
-        if age > self.config['retest_expiry_minutes']:
+        verdict = self._retest_verdict(st, c)
+        if verdict == 'expired':
             st.state, st.reason = 'EXPIRED', 'No clean retest in allowed window'
             st.entry = st.stop = st.target = st.net_rr = None
             self._event(st, 'EXPIRED', c.at + self.bar_delta, st.reason,
                         op.high if st.confirmed_side == 'LONG' else op.low,
                         provisional=provisional)
             return
-        tol = self.config['retest_tolerance_pct'] / 100
-        if st.confirmed_side == 'LONG':
-            if c.close < op.high * (1 - tol):
-                st.state, st.reason = 'FAILED', 'Retest candle closed below ORH support'
-                st.entry = st.stop = st.target = st.net_rr = None
-                self._event(st, 'FAILED', c.at + self.bar_delta, st.reason, op.high,
-                            provisional=provisional)
-                return
-            retest_ok = c.low <= op.high * (1 + tol) and c.close >= op.high
-        else:
-            if c.close > op.low * (1 + tol):
-                st.state, st.reason = 'FAILED', 'Retest candle closed above ORL resistance'
-                st.entry = st.stop = st.target = st.net_rr = None
-                self._event(st, 'FAILED', c.at + self.bar_delta, st.reason, op.low,
-                            provisional=provisional)
-                return
-            retest_ok = c.high >= op.low * (1 - tol) and c.close <= op.low
-        if not retest_ok:
+        if verdict == 'failed':
+            st.state = 'FAILED'
+            st.reason = ('Retest candle closed below ORH support' if st.confirmed_side == 'LONG'
+                         else 'Retest candle closed above ORL resistance')
+            st.entry = st.stop = st.target = st.net_rr = None
+            self._event(st, 'FAILED', c.at + self.bar_delta, st.reason,
+                        op.high if st.confirmed_side == 'LONG' else op.low, provisional=provisional)
+            return
+        if verdict != 'retest':
             return
         # A retest is only tradeable when it is seen as it happens. If REST delivered this bar long after
         # it closed, and it was never judged live (`first_seen`), entering now would be at a price from the past: the
@@ -839,33 +1037,37 @@ class RadarEngine:
                 self._event(st, 'EXPIRED', c.at + self.bar_delta, st.reason,
                             op.high if st.confirmed_side == 'LONG' else op.low)
                 return
-        entry = c.close
-        # Retest enters at the OR level; stop / nearest prior-session target / net-R:R are priced by the
-        # shared helper (orb_stop_mode honoured) — the identical math the aggressive CONFIRMED entry uses.
-        stop, target, rr = self._breakout_levels(st, op, entry, st.confirmed_side, c.low, c.high)
-        st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
-        # Level Engine (flag `use_level_engine`): ENRICH + FALL BACK. A confluence plan re-prices
-        # entry/stop/target; if none is found, the retest FORMULA stands (entry at the OR level, stop/
-        # target from `_breakout_levels`) — ORB still trades the retest. (Not authoritative: retests are
-        # rare, so blocking the non-confluence ones left ORB at ~0 trades.) Flag OFF = formula only.
-        if level_engine.enabled(self.config):
-            lp = self._level_plan(st, op, entry, st.confirmed_side)
-            if lp is not None:
-                entry, stop, target, rr = lp.entry, lp.stop, lp.targets[0], lp.rr
-                st.entry, st.stop, st.target, st.net_rr = entry, stop, target, rr
-        if rr is None or rr < self.config['min_net_reward_risk']:
+        # The ticket. Entry (default): a LIMIT at the retest level - the OR edge the retest bar traded at - so the
+        # entry is a price that was really offered and reward:risk is measured from it. (Legacy: the bar's close.)
+        level = self._retest_level(st)
+        at_level = self._entry_at_level()
+        entry = level if at_level else c.close
+        ok, why, words = self._price_retest(st, op, entry, c)
+        if not ok:
             st.state = 'RISK_FAIL'
-            st.reason = (prov_tag + ('No known prior-session target above/below entry'
-                         if rr is None else f"Nearest-target net R:R {rr:.2f} < {self.config['min_net_reward_risk']:g}"))
+            st.reason = prov_tag + why
         else:
+            back = 'above ORH' if st.confirmed_side == 'LONG' else 'below ORL'
+            how = (f'LIMIT entry {st.entry:.2f} at the OR edge' if at_level
+                   else f'entry {st.entry:.2f} at the retest close')
             st.state = 'RETEST_READY'
-            st.reason = (prov_tag + f'Price retested OR, nearest prior-session target supports '
-                         f'net {rr:.2f}:1 (ESTIMATE ONLY). Check MIS, spreads, resistance.')
+            what = (f'Price traded back to the OR edge {level:.2f} and closed {back}' if self._true_retest()
+                    else f'Price came within the retest tolerance of the OR edge and closed {back}')
+            st.reason = (prov_tag + f'{what}. {how}; '
+                         f'stop {st.stop:.2f}; target {st.target:.2f} ({words}); net {st.net_rr:.2f}:1 '
+                         '(ESTIMATE ONLY). Check MIS, spreads, resistance.')
         st.side = st.confirmed_side
         st.pre_retest_score = st.score
         st.score = max(st.score, 80 if st.state == 'RETEST_READY' else 40)
         self._event(st, st.state, c.at + self.bar_delta, st.reason,
                     op.high if st.side == 'LONG' else op.low, provisional=provisional)
+
+    @staticmethod
+    def _rr_below(rr: float, min_rr: float) -> str:
+        """A reward:risk that FAILED the gate, printed floored to 2 decimals so it always reads below the
+        minimum: 0.49999999999999406 against 0.5 is "0.49", never "0.50" (which gave "net R:R 0.50 < 0.5")."""
+        from decimal import Decimal, ROUND_FLOOR
+        return str(Decimal(repr(float(rr))).quantize(Decimal('0.01'), rounding=ROUND_FLOOR))
 
     def needs_verification(self, symbol: str) -> bool:
         with self.lock:
@@ -977,7 +1179,9 @@ class RadarEngine:
 
     def pending_reconcile(self, symbol: str) -> bool:
         """Symbols REST reconciliation must re-fetch this cycle: those with a FIRED-but-unvalidated
-        provisional breakout/retest signal, or a confirmed setup still tracking toward its retest.
+        provisional breakout/retest signal, a confirmed setup still tracking toward its retest, or a
+        standing RETEST_READY that a live bar says has run away / reversed through its stop (the official
+        candle of that bar decides - see `_standing_retest_bar`).
 
         Deliberately NARROWER than needs_verification (which returns True for ANY symbol merely within
         ~0.7% of its opening range — most of the universe, most of the day). A breakout is always
@@ -996,6 +1200,10 @@ class RadarEngine:
                 return True                                  # bars missed while the scanner was down
             if st.confirmed_at and st.state not in ('RETEST_READY', 'FAILED', 'EXPIRED', 'RISK_FAIL', 'RETRACTED'):
                 return True                                  # confirmed, tracking toward the retest
+            if st.state == 'RETEST_READY' and any(t > st.retest_bar_ts and t in st.provisional_ts
+                                                  for t in st.invalidation_ts):
+                return True                                  # a live bar says the standing retest is dead:
+                                                             # fetch its official candle to decide
             return False
 
     def _ticket_size(self, st: SymbolState) -> dict:
@@ -1155,6 +1363,17 @@ class RadarEngine:
                     'signal_age_sec': signal_age_sec,
                     # a live retest was announced and then withdrawn by the official candle (alerts stand down)
                     'retest_withdrawn': bool(st.retest_withdrawn),
+                    # the target is not a real level: no prior level ahead cleared the minimum reward:risk,
+                    # so the Level Engine set it AT the minimum reward:risk (informational; see _evaluate_retest)
+                    'target_synthetic': bool(st.target_synthetic and st.target is not None),
+                    # a live bar says this standing retest ran away / closed through its stop; its official
+                    # candle has been requested and will decide
+                    'retest_invalidation_pending': bool(
+                        st.state == 'RETEST_READY'
+                        and any(t > st.retest_bar_ts and t in st.provisional_ts for t in st.invalidation_ts)),
+                    # the standing retest was withdrawn by a LATER bar (ran away / closed through its stop),
+                    # not overturned by its own official copy (alerting words / times the stand-down by this)
+                    'retest_invalidated': bool(st.retest_invalidated and st.state in ('EXPIRED', 'RETRACTED')),
                     # wall-clock time of the row's last state change. A late official candle stamps its event
                     # with the BAR's time (maybe hours ago); this says when the change actually happened.
                     'state_changed_at': st.state_changed_at.isoformat() if st.state_changed_at else None,

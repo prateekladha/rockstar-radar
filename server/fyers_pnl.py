@@ -129,7 +129,8 @@ def _app_days(db: Session, user: User, frm: date, to: date, intraday_only: bool 
                 out.add(ist_day(t))
     if intraday_only:
         return out
-    for o in db.query(SwingOrder).filter(SwingOrder.user_id == user.id, SwingOrder.mode == 'live').all():
+    for o in db.query(SwingOrder).filter(SwingOrder.user_id == user.id, SwingOrder.mode == 'live',
+                                         ~SwingOrder.side.like('ADJ%')).all():   # a split/bonus row is no trade
         if o.filled_at is not None and frm <= ist_day(o.filled_at) <= to:
             out.add(ist_day(o.filled_at))
     return out

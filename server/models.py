@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from sqlalchemy import (Column, DateTime, Float, ForeignKey, Identity, Integer, String,
+from sqlalchemy import (Column, DateTime, Float, ForeignKey, Identity, Index, Integer, String,
                         Text, UniqueConstraint)
 from sqlalchemy.orm import relationship
 
@@ -224,6 +224,16 @@ class Order(Base):
     # replaced or dropped after filling keeps its id here, so its fills are still known as the app's (reports).
     # Kept by the attribute listeners below; nothing in the engine reads it.
     past_order_ids = Column(Text)
+    # Broker order ids whose FILLS ARE ALREADY BOOKED on this row (a stop/target/exit that part-filled and was then
+    # detached), comma-separated. Durable, so a leg found again by its tag (rr<id>s / rr<id>t) after an exit retry or
+    # an engine restart is never attached - and booked - a second time. Written by order_engine._drop_leg only.
+    booked_order_ids = Column(Text)
+    # One book: how this row's prices were worked out (letters; NULL = a row from before this column = not proven):
+    #   F  the FYERS-placed shares in it are priced from the user's own fills (order_engine._lot_cost)
+    #   A  ...or only approximately (FYERS's day average / the last price) - the row's P&L is then approximate
+    #   P  shares closed outside the app were priced from the user's own exit fills
+    #   X  ...or only approximately (the last price)
+    price_flags = Column(String(16))
     stop_sent_at = Column(DateTime)          # the STOP leg was sent and its reply lost (wait before re-placing)
     target_sent_at = Column(DateTime)        # same, for the TARGET leg
     fill_price = Column(Float)               # actual entry fill price (set when it fills -> open)
@@ -259,6 +269,17 @@ class Order(Base):
         basis = self.fill_price if self.fill_price is not None else self.entry
         if self.status == 'open' and last_price and self.qty and basis is not None:
             unreal = round((last_price - basis) * self.qty * (1 if self.side == 'LONG' else -1), 2)
+        # A LIVE close books FYERS's GROSS result with no charges (FYERS reports none per trade), so `pnl` on such a
+        # row is NOT net. The pages show an ESTIMATE instead, labelled as one: charges_est / net_est (None otherwise).
+        charges_est = net_est = None
+        if self.status == 'closed' and self.mode == 'live' and not (self.charges or 0) and self.exit_price is not None:
+            try:
+                from . import charges as _ch
+                g = self.gross_pnl if self.gross_pnl is not None else (self.pnl or 0)
+                charges_est = round(_ch.row_charges(self, self.exit_price, _ch.config_rates()).get('total', 0.0), 2)
+                net_est = round(g - charges_est, 2)
+            except Exception:
+                charges_est = net_est = None
         return {
             'id': self.id, 'created_at': self.created_at.isoformat() if self.created_at else None,
             'closed_at': self.closed_at.isoformat() if self.closed_at else None,
@@ -270,6 +291,7 @@ class Order(Base):
             'working': self.status == 'pending', 'source': self.source,
             'pnl': self.pnl, 'result_r': self.result_r, 'unrealized': unreal, 'note': self.note,
             'ltp': last_price,   # live price (open positions) so the UI can show it next to entry
+            'charges_est': charges_est, 'net_est': net_est,
             'gross_pnl': self.gross_pnl, 'charges': self.charges, 'exit_reason': self.exit_reason, 'closing': bool(self.exit_order_id),
         }
 
@@ -473,6 +495,31 @@ class AutoVerdict(Base):
     __table_args__ = (UniqueConstraint('user_id', 'day', 'strategy', 'symbol', name='uq_auto_verdict'),)
 
 
+class DecisionLog(Base):
+    """One row per decision on a ticket or position, with the market/engine context of that moment - what the
+    engine offered, what the owner did with it (confirm, skip, edit, a manual order, a FYERS trade the platform
+    took over) and how it ended (fill, exit). PURE RECORDING: written by server/decision_log.py, read only by the
+    export (GET /api/decision-log) and the daily study; nothing in the engine or the UI reads it.
+
+    Deliberately NO foreign keys: a log row is written from its own short session, sometimes for an order the
+    writer's transaction has only just committed - a constraint could only ever make a log write wait or fail."""
+    __tablename__ = 'decision_log'
+    id = Column(Integer, Identity(), primary_key=True)
+    # `at` in Python; the column is named at_utc because AT is an Oracle keyword (AT TIME ZONE) and a table that
+    # failed to create would stop every pod at start-up - not a risk worth taking for a name.
+    at = Column('at_utc', DateTime, default=_now)   # when it happened (UTC)
+    day = Column(String(10))                        # YYYY-MM-DD (IST trading day)
+    user_id = Column(Integer, nullable=False)
+    order_id = Column(Integer, index=True)          # orders.id, when the decision is about a row
+    symbol = Column(String(40))                     # bare symbol, e.g. GLENMARK
+    strategy = Column(String(8))                    # orb | smc | manual | fyers
+    kind = Column(String(24))                       # ticket_shown, ticket_confirmed, ... (see decision_log.KINDS)
+    mode = Column(String(8))                        # live | paper
+    sim = Column(Integer, default=0)                # 1 = practice simulation
+    data = Column(DecimalSafeJSON, default=dict)    # the kind's own fields + the context snapshot
+    __table_args__ = (Index('ix_decision_log_user_day', 'user_id', 'day'),)
+
+
 class SwingBars(Base):
     """Daily bars for one symbol, kept for the swing (multi-day) momentum list. `bars` is a JSON list of
     [day, open, high, low, close, volume] rows, oldest first (about a year)."""
@@ -520,6 +567,9 @@ class SwingOrder(Base):
     cost = Column(Float)                          # paper: modelled 0.25% of the traded value
     note = Column(Text)
     error = Column(Text)
+    # live: the FYERS orderTag of the CURRENT attempt. NULL = the first attempt's plain sw<id>; a same-day Re-place gets
+    # its own (sw<id>r<n>) so a lost reply is never matched to the earlier, cancelled order (swing_orders._tag)
+    tag = Column(String(32))
     __table_args__ = (UniqueConstraint('user_id', 'day', 'symbol', 'side', name='uq_swing_order_once'),)
 
     def public(self) -> dict:

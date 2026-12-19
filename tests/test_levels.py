@@ -144,8 +144,10 @@ class PriceTradeTest(unittest.TestCase):
 
     def test_fallback_target_when_no_confluence_ahead(self):
         # only a support, no resistance above -> target is an R:R-multiple fallback, still a valid plan
+        # LEGACY switch orb_no_level_no_trade=false only (default: no made-up target - see test_no_target_when_no_level)
         zones = [ConfluenceZone(97.9, 98.1, 98.0, SUPPORT, 2.0, [])]
-        plan = price_trade('LONG', 100.0, zones, atr=2.0, config={'min_net_reward_risk': 2.0})
+        plan = price_trade('LONG', 100.0, zones, atr=2.0, config={'min_net_reward_risk': 2.0,
+                                                                   'orb_no_level_no_trade': False})
         self.assertIsNotNone(plan)
         self.assertGreaterEqual(plan.rr, 2.0 - 0.01)                # fallback meets the floor
         self.assertGreater(plan.targets[0], plan.entry)

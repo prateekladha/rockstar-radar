@@ -151,10 +151,12 @@ class StateMachineTests(unittest.TestCase):
     def test_retest_reaches_retest_ready(self):
         e = engine()
         self._confirmed(e)
-        feed(e, '09:22', 1005, 1006, 1004.2, 1004.8, 3000)   # dips to the level and holds above
+        # trades back to the level (ORH 1004) and holds above. (Was low 1004.2: within the old 0.25% tolerance but never
+        # at the level - not a retest under the 2026-12-19 rule.)
+        feed(e, '09:22', 1005, 1006, 1003.9, 1004.8, 3000)
         st = e.states[SYM]
         self.assertEqual(st.state, 'RETEST_READY')
-        self.assertEqual(st.entry, 1004.8)
+        self.assertEqual(st.entry, 1004)                     # a LIMIT at the OR edge (was the close, 1004.8)
         self.assertGreaterEqual(st.net_rr, 2.0)
         self.assertTrue(any(ev.state == 'RETEST_READY' for ev in e.events))
 

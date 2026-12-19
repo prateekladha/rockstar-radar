@@ -22,54 +22,100 @@ SWITCHING ON - do both steps in ONE off-market window:
      take it, which is safe but is why step 2 should follow at once.)
   2. run the deploy workflow with deploy_scanner=true. The scanner restarts without the engine.
 SWITCHING OFF - also off-market: set it false, push (the chart REFUSES this routine deploy on purpose),
-  then run the workflow with deploy_scanner=true, which removes this pod and gives the scanner the
-  engine back in one step.
+  then run the workflow with deploy_scanner=true, which scales this Deployment to ZERO (it carries
+  resource-policy: keep, so Helm does not delete it) and gives the scanner the engine back in one step.
+  The empty Deployment stays (replicas 0, keep): later routine deploys with the flag off pass (the chart only
+  refuses them while it is RUNNING). Deleting it by hand is optional: kubectl -n rockstar-radar delete deploy
+  order-engine. Switching it back ON later: flag true + deploy_scanner=true (renders it again at 1).
+
+ROUTINE DEPLOYS NEVER TOUCH IT (2026-12-19, like the scanner). The Deployment carries
+helm.sh/resource-policy: keep and is rendered only when scanner.deployScanner=true (the deliberate off-market
+"Run workflow" path), on first install, or while the live object predates the keep annotation (migration).
+On a routine run the running engine is therefore never touched - even if this template changed. That is
+not silent: the chart's NOTES (printed by `helm upgrade`, turned into a ::warning:: by the deploy workflow)
+say so whenever the would-be pod template (annotation rockstar/pod-template-sha256) differs from the running
+one. Such a change takes effect only with deploy_scanner=true, off-market.
+
+openaiConversions.enabled (docs/OPENAI_CONVERSIONS.md) adds the OpenAI env to this pod template, so turning it on
+(or flipping openaiConversions.validateOnly) CHANGES the template: it reaches this pod only on a deploy_scanner=true
+run, off-market (which restarts the order engine). With the flag off the template is byte-identical to before.
 
 Known limits: no volume, so after a mid-day restart with the exchange's symbol file unreachable there is
 no cached tick-size table and LIVE entries pause for the day (exits are unaffected). */}}
+{{- define "rockstar.orderEngine.podTemplate" -}}
+template:
+  metadata:
+    labels: { app: order-engine }
+  spec:
+    imagePullSecrets: [{ name: ocir-pull }]
+    {{- include "rockstar.podSecurity" . | nindent 4 }}
+    terminationGracePeriodSeconds: 60
+    containers:
+      - name: order-engine
+        image: {{ .Values.image.repository }}:{{ .Values.orderEngine.imageTag | default .Values.image.tag }}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        env:
+          {{- include "rockstar.commonEnv" . | nindent 10 }}
+          - { name: RADAR_ORDER_ENGINE, value: "1" }   # owns the order engine loop
+          {{- if .Values.openaiConversions.enabled }}
+          {{- include "rockstar.openaiEnv" . | nindent 10 }}
+          {{- end }}
+          - { name: RADAR_SCHED, value: "0" }          # not the scheduler (scanner owns it)
+          - { name: RADAR_SIM_WORKER, value: "0" }     # not the sim worker
+          - { name: SCANNER_HOST, value: "scanner" }   # read radar/SMC state from the scanner Service
+          - { name: HOST, value: "0.0.0.0" }
+          - { name: PORT, value: "8080" }
+        ports: [{ name: http, containerPort: 8080 }]
+        readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10, timeoutSeconds: 3 }
+        livenessProbe:  { httpGet: { path: /healthz, port: http }, periodSeconds: 20, failureThreshold: 3 }
+        startupProbe:   { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
+        resources: {{- toYaml .Values.orderEngine.resources | nindent 10 }}
+        {{- include "rockstar.containerSecurity" . | nindent 8 }}
+{{- end }}
 {{- $oe := lookup "apps/v1" "Deployment" .Release.Namespace "order-engine" }}
-{{- if and (not .Values.orderEngine.enabled) $oe (not .Values.scanner.deployScanner) }}
-{{- fail "orderEngine.enabled is false but an order-engine Deployment is running. A routine deploy would delete it while the scanner still has the order engine switched off - leaving NO order engine (no stops, no square-off). Run the deploy workflow with deploy_scanner=true (off-market): that removes the pod and gives the scanner the engine back in one step." }}
+{{- $oeReplicas := 1 }}
+{{- if $oe }}{{ $spec := ($oe.spec | default dict) }}{{ if hasKey $spec "replicas" }}{{ $oeReplicas = int $spec.replicas }}{{ end }}{{ end }}
+{{- /* switched off earlier (scaled to 0 by a deploy_scanner run, kept by resource-policy): nothing runs, so a routine
+       deploy with the flag off is fine - the guard is only for a RUNNING engine. */}}
+{{- if and (not .Values.orderEngine.enabled) $oe (gt $oeReplicas 0) (not .Values.scanner.deployScanner) }}
+{{- fail "orderEngine.enabled is false but an order-engine Deployment is running. A routine deploy would delete it while the scanner still has the order engine switched off - leaving NO order engine (no stops, no square-off). Run the deploy workflow with deploy_scanner=true (off-market): that scales it to zero and gives the scanner the engine back in one step." }}
 {{- end }}
+{{- $tmpl := include "rockstar.orderEngine.podTemplate" . }}
+{{- $sha := sha256sum $tmpl }}
+{{- $keep := false }}
+{{- $liveSha := "" }}
+{{- if $oe }}
+{{-   $keep = hasKey ($oe.metadata.annotations | default dict) "helm.sh/resource-policy" }}
+{{-   $liveSha = index ($oe.metadata.annotations | default dict) "rockstar/pod-template-sha256" | default "" }}
+{{- end }}
+{{- $render := false }}
+{{- $replicas := 1 }}
 {{- if .Values.orderEngine.enabled }}
-{{- if eq (toString .Values.resourceQuota.limitsMemory) "4Gi" }}
-{{- fail "orderEngine.enabled needs more memory quota: with this pod the namespace's limits come to 3424Mi of 4Gi, and a web rollout at 2 replicas (or a 3rd web replica) no longer fits - the deploy would hang. Raise resourceQuota.limitsMemory (e.g. 5Gi) in the same change." }}
+{{-   if or .Values.scanner.deployScanner (not $oe) (not $keep) }}
+{{-     $render = true }}
+{{-   end }}
+{{-   if eq (toString .Values.resourceQuota.limitsMemory) "4Gi" }}
+{{-     fail "orderEngine.enabled needs more memory quota: with this pod the namespace's limits come to 3424Mi of 4Gi, and a web rollout at 2 replicas (or a 3rd web replica) no longer fits - the deploy would hang. Raise resourceQuota.limitsMemory (e.g. 5Gi) in the same change." }}
+{{-   end }}
+{{- else if and $oe .Values.scanner.deployScanner }}
+{{-   $render = true }}
+{{-   $replicas = 0 }}   {{- /* switching OFF: keep prevents deletion, so scale it to zero in the same run */}}
 {{- end }}
+{{- if $render }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: order-engine
+  annotations:
+    helm.sh/resource-policy: keep                 # a routine deploy that omits it leaves the running engine alone
+    rockstar/pod-template-sha256: {{ $sha | quote }}
   labels:
     app: order-engine
     {{- include "rockstar.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ $replicas }}
   revisionHistoryLimit: 3
   strategy: { type: Recreate }   # singleton — one order engine, never two (would double-trade)
   selector: { matchLabels: { app: order-engine } }
-  template:
-    metadata:
-      labels: { app: order-engine }
-    spec:
-      imagePullSecrets: [{ name: ocir-pull }]
-      {{- include "rockstar.podSecurity" . | nindent 6 }}
-      terminationGracePeriodSeconds: 60
-      containers:
-        - name: order-engine
-          image: {{ .Values.image.repository }}:{{ .Values.orderEngine.imageTag | default .Values.image.tag }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          env:
-            {{- include "rockstar.commonEnv" . | nindent 12 }}
-            - { name: RADAR_ORDER_ENGINE, value: "1" }   # owns the order engine loop
-            - { name: RADAR_SCHED, value: "0" }          # not the scheduler (scanner owns it)
-            - { name: RADAR_SIM_WORKER, value: "0" }     # not the sim worker
-            - { name: SCANNER_HOST, value: "scanner" }   # read radar/SMC state from the scanner Service
-            - { name: HOST, value: "0.0.0.0" }
-            - { name: PORT, value: "8080" }
-          ports: [{ name: http, containerPort: 8080 }]
-          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10, timeoutSeconds: 3 }
-          livenessProbe:  { httpGet: { path: /healthz, port: http }, periodSeconds: 20, failureThreshold: 3 }
-          startupProbe:   { httpGet: { path: /healthz, port: http }, periodSeconds: 5, failureThreshold: 60 }
-          resources: {{- toYaml .Values.orderEngine.resources | nindent 12 }}
-          {{- include "rockstar.containerSecurity" . | nindent 10 }}
+  {{- $tmpl | nindent 2 }}
 {{- end }}

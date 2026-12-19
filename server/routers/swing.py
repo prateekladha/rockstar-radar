@@ -93,3 +93,58 @@ async def resolve_swing_order(order_id: int, request: Request, user: User = Depe
     except swing_orders.SwingError as e:
         return JSONResponse({'error': str(e)}, status_code=e.status)
     return {'order': o.public()}
+
+
+# ---- Manual swing mode ('advise'): the owner places each advised order, and may adopt hand trades ---------------
+async def _body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    return body if isinstance(body, dict) else {}
+
+
+@router.post('/api/swing/orders/{order_id}/place')
+async def place_swing_advice(order_id: int, request: Request, user: User = Depends(require_user),
+                             db: Session = Depends(get_db)):
+    """Manual mode: place one advice row (owner only). Optional {"qty": n} places fewer shares than advised. Inside the
+    session (09:20-15:00 on a trading day) a live order is sent at once; otherwise it waits for the next session."""
+    from .. import swing_orders
+    body = await _body(request)
+    try:
+        o = swing_orders.place_advice(db, user, order_id, qty=body.get('qty'))
+    except swing_orders.SwingError as e:
+        return JSONResponse({'error': str(e)}, status_code=e.status)
+    return {'order': o.public()}
+
+
+@router.get('/api/swing/adoptable')
+def swing_adoptable(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """Today's untagged delivery (CNC) fills in the caller's FYERS trade book: candidates to adopt (one broker read)."""
+    from .. import swing_orders
+    try:
+        return {'trades': swing_orders.adoptable(db, user)}
+    except swing_orders.SwingError as e:
+        return JSONResponse({'error': str(e)}, status_code=e.status)
+
+
+@router.post('/api/swing/adopt')
+async def swing_adopt(request: Request, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """Adopt ONE of today's hand-placed FYERS delivery trades into the swing ledger: {"symbol": "NSE:X-EQ", "side": "BUY"}."""
+    from .. import swing_orders
+    body = await _body(request)
+    if body.get('side') not in ('BUY', 'SELL') or not isinstance(body.get('symbol'), str):
+        return JSONResponse({'error': 'Give "symbol" and "side" (BUY or SELL).'}, status_code=400)
+    try:
+        o = swing_orders.adopt(db, user, body['symbol'], body['side'])
+    except swing_orders.SwingError as e:
+        return JSONResponse({'error': str(e)}, status_code=e.status)
+    return {'order': o.public()}
+
+
+@router.post('/api/swing/orders/{order_id}/replace')
+def replace_swing_order(order_id: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """One-tap Re-place of a swing order that ended without a fill (cancelled at FYERS, rejected, expired). Owner only;
+    never automatic."""
+    from .. import swing_orders
+    return _act(swing_orders.replace_order, user, order_id, db)

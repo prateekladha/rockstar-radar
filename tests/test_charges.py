@@ -14,18 +14,18 @@ def test_worked_example_long_round_trip():
     assert c['brokerage'] == 40.0
     # STT: 0.025% of sell 101000 = 25.25
     assert c['stt'] == 25.25
-    # Exchange txn: 0.00297% of turnover 201000 = 5.9697 -> 5.97
-    assert c['exch_txn'] == 5.97
+    # Exchange txn: 0.0030699% of turnover 201000 = 6.1705 -> 6.17   (FYERS charges list, read 2026-12-19)
+    assert c['exch_txn'] == 6.17
     # SEBI: 10/cr of 201000 = 0.201 -> 0.20
     assert c['sebi'] == 0.20
-    # IPFT: 10/cr of 201000 = 0.201 -> 0.20
-    assert c['ipft'] == 0.20
+    # IPFT: 0.01/cr of 201000 = 0.0002 -> 0.00   (FYERS: NSE IPFT Rs 0.01/Crore)
+    assert c['ipft'] == 0.0
     # Stamp: 0.003% of buy 100000 = 3.0
     assert c['stamp'] == 3.0
-    # GST: 18% of (brokerage 40 + exch 5.9697 + ipft 0.201) = 18% of 46.1707 = 8.3107 -> 8.31
-    assert c['gst'] == 8.31
-    # Total = 40 + 25.25 + 5.97 + 0.20 + 0.20 + 3.0 + 8.31 (component-rounded sum)
-    assert abs(c['total'] - 82.93) < 0.05
+    # GST: 18% of (brokerage 40 + exch 6.1705 + SEBI 0.201 + ipft 0.0002) = 18% of 46.3717 = 8.3469 -> 8.35
+    assert c['gst'] == 8.35
+    # Total = 40 + 25.25 + 6.17 + 0.20 + 0.00 + 3.0 + 8.35 (component-rounded sum)
+    assert abs(c['total'] - 82.97) < 0.05
     # Net on a +1,000 gross trade: still positive but costs are ~8% of the gross edge.
     assert c['total'] < 1000
 

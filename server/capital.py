@@ -50,7 +50,7 @@ def swing_prefs(user: User) -> dict:
     change can never switch swing on or give it money. Swing off (manual) means a 0 % share."""
     mine = _settings(user)
     mode = mine.get('swing_exec_mode')
-    mode = mode if mode in ('manual', 'semi', 'auto') else 'manual'
+    mode = mode if mode in ('manual', 'advise', 'semi', 'auto') else 'manual'
     try:
         pct = float(mine.get(PCT_KEY)) if mine.get(PCT_KEY) not in (None, '') else 0.0
     except (TypeError, ValueError):
@@ -72,9 +72,8 @@ def _swing_book(db: Session, user: User, mode: str) -> tuple[float, float]:
     try:
         from . import swing_orders as so
         held = so.holdings(db, user.id, mode)
-        if mode == 'live':
-            snap = so._get(db, f'broker:{user.id}') or {}
-            held = so.capped_holdings(held, snap.get('holdings'))
+        if mode == 'live':                    # the last broker read, never older than the newest fills it caps
+            held = so.capped_holdings(held, so.stored_broker_cap(db, user.id, held))
         value = cost = 0.0
         cache: dict = {}
         for sym, h in held.items():
@@ -105,7 +104,7 @@ def compute(db: Session, user: User, cfg: dict, cash_sod: float | None, source: 
         cash_sod, source = max(0.0, _paper_capital(user, cfg) - cost + booked), 'paper capital setting'
     cash_sod = max(0.0, float(cash_sod or 0))
     prefs = swing_prefs(user)
-    share = prefs['share_pct'] if prefs['mode'] in ('semi', 'auto') else 0.0
+    share = prefs['share_pct'] if prefs['mode'] in ('advise', 'semi', 'auto') else 0.0
     total = cash_sod + value
     target = total * share / 100.0
     reserved = max(0.0, target - value)

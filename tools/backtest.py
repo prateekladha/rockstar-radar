@@ -304,12 +304,36 @@ def _daily_atr_pct(candles, lookback=14):
     return sum(rngs) / len(rngs) if rngs else 0.0
 
 
+def _daily_atr_pct_by_day(candles, lookback=14) -> dict:
+    """{date: daily ATR %} known at that session's OPEN - `_daily_atr_pct` over the sessions BEFORE it only
+    (audit S-B2: one constant over the whole series, today and the future included, set the stop floor).
+    A day with no earlier session in the series keeps the last figure known rather than 0 (no stop floor)."""
+    from collections import OrderedDict
+    days = OrderedDict()
+    for c in candles:
+        d = c.at.date()
+        o = days.get(d)
+        if o is None:
+            days[d] = [c.high, c.low, c.close]
+        else:
+            o[0] = max(o[0], c.high); o[1] = min(o[1], c.low); o[2] = c.close
+    out, rngs, known = {}, [], 0.0
+    for d, (hi, lo, cl) in days.items():
+        last = rngs[-lookback:]
+        if last:
+            known = sum(last) / len(last)
+        out[d] = known                # no session before it: the last figure known (0 only for the very first)
+        if cl:
+            rngs.append((hi - lo) / cl * 100)
+    return out
+
+
 def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw', conf_min=0,
         target_mode='plan', min_rr=MIN_RR, stop_mode='plan', tight_mult=0.5, regime=False, reg_thr=0.005,
         adx_min=0.0, adx_period=14, averaging=False, avg_frac=0.5, dynamic_target='off',
         ema_filter=False, daily_adx_min=0.0, midday_skip=False, structure_exit=False,
         pyramid=False, pyramid_at_r=1.0, pyramid_add_frac=1.0, structure_break=True,
-        runner=False, dynamic_stop='off', full_ticks=False, block_after_stop=False) -> list:
+        runner=False, dynamic_stop='off', full_ticks=False, block_after_stop=False, live_order=True) -> list:
     """...
     Production-faithful SMC exits (2026-12-15):
       dynamic_target='live'  the order engine's own rule (_smc_dyn_target + _floor_dyn_target): each bar an
@@ -322,6 +346,10 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                              at the first tradeable one, so the opportunity read for an open position is the
                              bar's close - what the live engine holds when the order engine looks.
       block_after_stop=True  smc_block_reentry_after_stop: no re-entry in a stock that was stopped out today.
+      live_order=True        (default; audit S-B2) as live: a bar's intrabar prices are fed BEFORE the bar is
+                             appended (live sees a bar's ticks while the bar is still forming), and the daily
+                             ATR (stop floor) is the one known at each session's open. False = the previous
+                             harness (ticks after the bar - its close already known - and one series-wide ATR).
       dynamic_stop           research only (NOT in production): how the stop follows a moving target -
                              'swing'  behind the latest 5-bar swing, 'major' behind the latest 50-bar swing
                                       (both: only ever tighter, and never nearer the price than the entry
@@ -337,7 +365,10 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
     mid_end = str(cfg.get('orb_no_entry_end', '13:00') or '13:00')
     for sym, candles in history.items():
         days, slots, by_day_vol = _day_slots(candles)
-        eng = SMCEngine([Instrument(symbol=sym, daily_atr_pct=_daily_atr_pct(candles))], cfg)
+        datr_by_day = _daily_atr_pct_by_day(candles) if live_order else None
+        eng = SMCEngine([Instrument(symbol=sym, daily_atr_pct=(datr_by_day.get(candles[WARMUP].at.date(), 0.0)
+                                                               if live_order and len(candles) > WARMUP
+                                                               else _daily_atr_pct(candles)))], cfg)
         eng.load_historical_candles(sym, candles[:WARMUP])
         state = eng.states[sym]
         daily = _daily_ohlc_map(candles) if daily_adx_min > 0 else []
@@ -348,6 +379,8 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
         for i in range(WARMUP, len(candles)):
             bar = candles[i]
             day = days[i]
+            if live_order:
+                state.info.daily_atr_pct = datr_by_day.get(bar.at.date(), state.info.daily_atr_pct)
             if pos is not None:
                 # Structure-exit: close on an OPPOSING CHoCH/BOS after entry (textbook for SMC — the smart-
                 # money read has flipped against us). Checked first, exits at this bar's close.
@@ -425,7 +458,8 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                                    'reason': reason, 'score': pos.score, 'conf': pos.conf,
                                    'sig': pos.sig, 'qty': pos.qty, 't_entry': pos.opened_at, 'entry': pos.entry})
                     pos = None
-            eng.process_candle(sym, bar)
+            if not live_order:
+                eng.process_candle(sym, bar)
             # Intrabar tick simulation (fidelity): live runs the SMC opportunity on EVERY tick, so it
             # catches OB-taps / liquidity sweeps that happen mid-bar and revert by the close. The old
             # close-only sampling only saw a tap when the CLOSE itself landed in the OB, so it missed
@@ -443,6 +477,8 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                     _opp = _o
                     if not full_ticks:
                         break
+            if live_order:
+                eng.process_candle(sym, bar)        # the bar closes after its prices were seen
             if pos is None and bar.at.strftime('%H:%M') < '15:00' and trades_today[day] < max_tps \
                     and not (block_after_stop and day in stopped_days):
                 opp = _opp

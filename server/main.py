@@ -61,6 +61,12 @@ async def lifespan(_app: FastAPI):
         # Let them finish their shutdown work: the order engine waits for its running pass and only then
         # releases the engine lease, so the next pod never overlaps with this one.
         await asyncio.gather(*tasks, return_exceptions=True)
+        # Give queued OpenAI conversion events a bounded moment to go out (no-op when the feature is off).
+        try:
+            from . import openai_conversions
+            await asyncio.wait_for(asyncio.to_thread(openai_conversions.shutdown, 5.0), timeout=6.0)
+        except Exception:
+            pass
 
 
 app = FastAPI(title='Rockstar Radar', lifespan=lifespan)
@@ -87,6 +93,8 @@ app.include_router(alerts.router)
 app.include_router(insights.router)
 app.include_router(family.router)
 app.include_router(trading.router)
+from .routers import decision_log as decision_log_router   # noqa: E402
+app.include_router(decision_log_router.router)   # GET /api/decision-log (read-only export)
 app.include_router(watchlist.router)
 app.include_router(charts.router)
 app.include_router(symbols.router)
@@ -95,6 +103,8 @@ app.include_router(simulation.router)
 app.include_router(swing_router.router)
 app.include_router(pipeline_router.router)
 app.include_router(analytics_proxy.router)   # /ingest/* -> PostHog (first-party analytics)
+from . import openai_conversions  # noqa: E402
+openai_conversions.install_order_hooks()     # first paper/live trade -> OpenAI conversions (no-op unless configured)
 
 
 # ----------------------------------------------------------------- auth
@@ -274,6 +284,10 @@ def api_get_settings(user: User = Depends(require_user)):
     cfg = load_config()
     mine = user_settings(user.settings.data if user.settings else None)
     out = {k: mine.get(k, cfg.get(k)) for k in USER_SETTINGS}
+    # The user's own switch, and apart from it the administrator's global halt, which stops everyone whatever the
+    # user's own switch says (order_engine._account_gate). Reported separately so the page can say which one holds.
+    out['trading_halted'] = bool(mine.get('trading_halted', False))
+    out['trading_halted_global'] = bool(cfg.get('trading_halted', False))
     if float(out.get('daily_max_loss_pct') or 0) <= 0:      # older rows stored 0 (= off): show what applies
         out['daily_max_loss_pct'] = float(cfg.get('daily_max_loss_pct', 0) or 0) or 3.0
     # The modes have no config default: show what the engine actually does for this user.
@@ -312,6 +326,14 @@ async def api_patch_settings(request: Request, user: User = Depends(require_user
     from radar.control import user_settings
     data = user_settings(st.data)
     data.update(cleaned)
+    if 'new_trade_cutoff' in cleaned or 'square_off_time' in cleaned:
+        # checked on what would be in force: the user's own values over config.json's
+        from radar.control import check_trading_times
+        cfg = load_config()
+        try:
+            check_trading_times({k: data.get(k, cfg.get(k)) for k in ('new_trade_cutoff', 'square_off_time')})
+        except ControlError as e:
+            return JSONResponse({'error': str(e)}, status_code=400)
     st.data = data
     db.add(st)
     db.commit()
@@ -699,11 +721,23 @@ def readyz():
                     f'http://{scanners.SCANNER_HOST}:{scanners.SCANNER_INTERNAL_PORT}/healthz',
                     timeout=3) as r:
                 if r.status == 200:
-                    return {'ready': True}
+                    return {'ready': True, **_conversions_health()}
         except Exception:
             pass
         return JSONResponse({'ready': False, 'reason': 'scanner unreachable'}, status_code=503)
-    return {'ready': True}
+    return {'ready': True, **_conversions_health()}
+
+
+def _conversions_health() -> dict:
+    """Informational only (never affects readiness): 'ok' / 'auth_failed' (OpenAI rejected the key) while the feature is
+    on; nothing when it is off. Never counters, the key or the pixel id."""
+    try:
+        from . import openai_conversions
+        h = openai_conversions.health()
+        # /readyz is public through the ingress: the state only. Counters stay in-process (health()), not exposed.
+        return {'openai_conversions': {'state': h['state']}} if h.get('enabled') else {}
+    except Exception:
+        return {}
 
 
 @app.get('/version')
@@ -905,6 +939,37 @@ def blog_nested(slug: str, rest: str):
     return HTMLResponse(_BLOG_404, status_code=404)
 
 
+# ----------------------------------------------------------------- search-engine site verification
+# Optional <meta> verification tags for Google Search Console / Bing Webmaster Tools / Yandex Webmaster, injected into
+# the app shell from env (Helm values siteVerification.*). No code is kept in the repo. The DNS TXT route needs none of
+# this (docs/SEARCH_INDEXING.md). Values are restricted to the characters these tokens use, so nothing can be injected.
+_VERIFY_META = (('SITE_VERIFICATION_GOOGLE', 'google-site-verification'),
+                ('SITE_VERIFICATION_BING', 'msvalidate.01'),
+                ('SITE_VERIFICATION_YANDEX', 'yandex-verification'))
+_VERIFY_TOKEN = __import__('re').compile(r'^[A-Za-z0-9_\-]{1,128}$')
+
+
+def _verification_tags() -> str:
+    tags = []
+    for env, name in _VERIFY_META:
+        v = (os.environ.get(env) or '').strip()
+        if v and _VERIFY_TOKEN.match(v):
+            tags.append(f'<meta name="{name}" content="{v}" />')
+    return ''.join(tags)
+
+
+_NO_STORE = {'Cache-Control': 'no-store, no-cache, must-revalidate', 'Pragma': 'no-cache'}
+
+
+def _app_shell(index: Path):
+    tags = _verification_tags()
+    if tags:
+        html = index.read_text(encoding='utf-8')
+        if '</head>' in html:
+            return HTMLResponse(html.replace('</head>', tags + '</head>', 1), headers=_NO_STORE)
+    return FileResponse(str(index), headers=_NO_STORE)
+
+
 # ----------------------------------------------------------------- SPA
 if WEB_DIST.exists():
     app.mount('/assets', StaticFiles(directory=str(WEB_DIST / 'assets')), name='assets')
@@ -925,8 +990,7 @@ if WEB_DIST.exists():
         if index.exists():
             # Never cache index.html — it points at hashed asset files; caching it would
             # keep serving an old build's CSS/JS. (Assets themselves are content-hashed = safe to cache.)
-            return FileResponse(str(index), headers={
-                'Cache-Control': 'no-store, no-cache, must-revalidate', 'Pragma': 'no-cache'})
+            return _app_shell(index)
         return HTMLResponse('<h1>SPA not built — run: cd web && npm install && npm run build</h1>')
 else:
     @app.get('/', response_class=HTMLResponse)

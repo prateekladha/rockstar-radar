@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from radar.fyers import ApiAuthError
 from radar.models import Candle
-from radar.service import (cache_smc_history, load_smc_history,
+from radar.service import (cache_smc_history, iter_smc_cache, load_smc_history,
                            smc_cache_path)
 from radar.utils import load_config, market_dt
 
@@ -24,8 +24,9 @@ SYMS = ['NSE:AAA-EQ', 'NSE:BBB-EQ', 'NSE:CCC-EQ', 'NSE:DDD-EQ']
 
 
 def make_candles(n: int) -> list[Candle]:
-    """n sequential 5-minute candles starting at the session open."""
-    start = market_dt(DAY, '09:15')
+    """n sequential 5-minute candles starting at the PREVIOUS session's open (the SMC seed is prior sessions
+    only: a bar of DAY itself is dropped from it)."""
+    start = market_dt(DAY - timedelta(days=1), '09:15')
     out = []
     for i in range(n):
         out.append(Candle(start + timedelta(minutes=5 * i), 100, 101, 99, 100, 1000))
@@ -66,7 +67,8 @@ class SmcHistoryCacheTests(unittest.TestCase):
             self.assertTrue(bh.called)                     # broker was actually hit
             self.assertEqual(set(engine.loaded), set(SYMS))
             # The poisoned cache was overwritten with real, non-empty data.
-            rewritten = json.loads(path.read_text(encoding='utf-8'))
+            rewritten = dict(iter_smc_cache(path))          # the compact per-symbol cache (2026-12-19)
+            self.assertEqual(set(rewritten), set(SYMS))
             self.assertTrue(all(len(v) == 120 for v in rewritten.values()))
 
     def test_healthy_cache_is_used_without_broker_fetch(self):
@@ -106,7 +108,7 @@ class SmcHistoryCacheTests(unittest.TestCase):
                 result = cache_smc_history(adapter=None, symbols=SYMS, day=DAY,
                                            config=self.cfg, force=True)
 
-            stored = json.loads(path.read_text(encoding='utf-8'))
+            stored = dict(iter_smc_cache(path))              # the compact per-symbol cache (2026-12-19)
             # Only the symbols that returned candles are persisted; no empty arrays.
             self.assertEqual(set(stored), good)
             self.assertNotIn(SYMS[1], stored)

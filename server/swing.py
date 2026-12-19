@@ -118,6 +118,24 @@ def restatement_ratio(old: list, new: list):
     return mid
 
 
+def ex_date(old: list, new: list, ratio: float) -> str | None:
+    """The first day already in NEW terms when FYERS re-stated a history by `ratio` (new/old): from that day on the
+    stored (old) closes agree with the fresh ones; before it they differ by the ratio. When every shared day is
+    restated (the store held nothing after the ex-date), the first fresh day after the last stored one. None if
+    unclear."""
+    old_by = {r[0]: r[4] for r in (old or []) if (r[4] or 0) > 0}
+    shared = [(r[0], r[4] / old_by[r[0]]) for r in (new or []) if r[0] in old_by and (r[4] or 0) > 0]
+    if not shared or not ratio:
+        return None
+    for i, (d, x) in enumerate(shared):
+        if abs(x - 1) <= 0.01 and all(abs(y - 1) <= 0.01 for _, y in shared[i:]):
+            return d if i > 0 and abs(shared[i - 1][1] / ratio - 1) <= 0.02 else None
+    if all(abs(y / ratio - 1) <= 0.02 for _, y in shared[-3:]):
+        last = max(old_by)
+        return next((r[0] for r in (new or []) if r[0] > last), None)
+    return None
+
+
 def adjust_for_corporate_actions(pf: dict, ratios: dict, bars: dict | None = None) -> dict:
     """Restate holdings for the splits/bonuses in `ratios` ({symbol: new/old price ratio}). After a 1:1 bonus
     prices halve; a holding recorded before it still carries the old share count and entry, which would show
@@ -452,6 +470,11 @@ def refresh(db: Session, strict: bool = False) -> dict:
             return {'ok': False, 'message': msg}
         # holdings and orders waiting to fill are fetched even if the stock has since left the index list
         extra = [h['symbol'] for h in pf_now.get('holdings', [])] + list((pf_now.get('pending') or {}).get('buy') or [])
+        try:                                           # and whatever users still hold (a sell that did not fill...)
+            from . import swing_orders
+            extra += swing_orders.held_symbols(db)
+        except Exception:
+            db.rollback()
         todo = [BENCH] + uni + sorted(set(extra) - set(uni))
         restated = dict(_get(db, 'restated') or {})    # splits/bonuses seen but not yet applied to the portfolio
         have = {r.symbol: r for r in db.query(SwingBars).all()}
@@ -476,6 +499,11 @@ def refresh(db: Session, strict: bool = False) -> dict:
                     old = []
                 ratio = restatement_ratio(old, rows)
                 if ratio:                              # history re-stated: the stored days are in old terms
+                    ex = ex_date(old, rows, ratio)
+                    if ex:                             # users' ledgers restate only shares bought before it
+                        exd = dict(_get(db, 'restated_exdate') or {})
+                        exd[sym] = ex
+                        _put(db, 'restated_exdate', exd, commit=False)
                     old = [[r[0], r[1] * ratio, r[2] * ratio, r[3] * ratio, r[4] * ratio, r[5] / ratio] for r in old]
                     restated[sym] = restated.get(sym, 1.0) * ratio
                 row.bars, row.updated_at = json.dumps(merge_rows(old, rows)), datetime.utcnow()
@@ -542,13 +570,27 @@ def recompute(db: Session, cutoff: str | None = None) -> dict:
     _put(db, 'latest', latest)
     restated = _get(db, 'restated') or {}
     pf = adjust_for_corporate_actions(pf0, restated, bars)
+    owed = dict(_get(db, 'restated_users') or {})     # a users' restatement that failed earlier: retried here
+    for k, v in restated.items():
+        owed[k] = owed[k] * v if k in owed else v
+    if restated or owed:
+        _users_restate(db, owed, bars, day)
     if restated:
         _put(db, 'portfolio', pf, commit=False)       # holdings restated and the debt cleared in ONE commit,
         _put(db, 'restated', {})                      # so it is applied exactly once
     # Walk the portfolio forward one trading day at a time so a missed day is still filled at ITS open.
     done = pf['curve'][-1][0] if pf and pf.get('curve') else None
-    for d in [r[0] for r in bench if (done is None and r[0] == day) or (done is not None and r[0] > done)]:
+    walk = [r[0] for r in bench if (done is None and r[0] == day) or (done is not None and r[0] > done)]
+    decided_in_walk = None
+    for d in walk:
         pf = step_portfolio(pf, bars, d)
+        pend = pf.get('pending') or {}
+        if pend.get('decided') == d and not pend.get('tries'):
+            decided_in_walk = d
+    if decided_in_walk and decided_in_walk != walk[-1]:
+        # A late run (the decision day's own job never completed) decided AND filled a rebalance in one go: its fill
+        # day's open has passed, so users' orders can no longer be prepared for it. Recorded for the Swing page.
+        _put(db, 'missed', {'decided': decided_in_walk, 'at': datetime.utcnow().isoformat()}, commit=False)
     _put(db, 'portfolio', pf)
     try:                                              # users' own swing orders: never break the model's job
         from . import swing_orders
@@ -557,6 +599,22 @@ def recompute(db: Session, cutoff: str | None = None) -> dict:
         db.rollback()
         print(f'[swing] user swing orders failed: {type(e).__name__}: {e}')
     return latest
+
+
+def _users_restate(db: Session, ratios: dict, bars: dict, day: str) -> None:
+    """Apply a split / bonus to users' own swing ledgers (swing_orders.apply_corporate_actions). It must never stop
+    the model's daily job: on any failure the users' part is undone, the ratios are kept as owed
+    ('restated_users', retried by the next run) and the failure is logged and shown on the Swing page - the model
+    and every other user carry on."""
+    from . import swing_orders
+    try:
+        with db.begin_nested():
+            swing_orders.apply_corporate_actions(db, ratios, bars, day, _get(db, 'restated_exdate') or {})
+        _put(db, 'restated_users', {}, commit=False)
+    except Exception as e:
+        print(f'[swing] split/bonus restatement of users\' holdings FAILED ({type(e).__name__}); kept as owed, retried '
+              f'by the next run: {sorted(ratios)}')
+        _put(db, 'restated_users', ratios, commit=False)
 
 
 def reset_model_portfolio(db: Session) -> dict:

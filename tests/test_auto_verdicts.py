@@ -117,11 +117,16 @@ class AutoVerdictTest(unittest.TestCase):
         self.assertEqual(got['EEE']['code'], 'awaiting')
         self.assertEqual(got['FFF']['code'], 'not_placed'); self.assertIn('broker rejected', got['FFF']['reason'])
         self.assertEqual(got['GGG']['code'], 'placed')        # a live-mode ticket of a paper user / paper ticket of a live user: same real context
-        self.assertEqual([got[x]['code'] for x in ('HHH', 'III')], ['awaiting'] * 2)
+        self.assertEqual(got['III']['code'], 'awaiting')
+        # Audit F-B10 (2026-12-18): a note that claims an order ("waiting for you to confirm") with NO order in this
+        # book today was written about the other book (HHH has only a practice row) - it is not shown here. The
+        # HHH and practice-AAA assertions used to expect the other book's note to stay 'awaiting'.
+        self.assertNotIn('HHH', got)
         self.u.sim_enabled = 1                                  # in practice: only practice rows count
         with patch.object(scanners, 'now_ist', return_value=NOW):
             sim = scanners.auto_verdicts(self.db, self.u, 'orb')
-        self.assertEqual((sim['HHH']['code'], sim['AAA']['code']), ('placed', 'awaiting'))
+        self.assertEqual(sim['HHH']['code'], 'placed')
+        self.assertNotIn('AAA', sim)                            # the real ticket's note is not a practice note
         self.u.sim_enabled = 0
         self.assertEqual(got['AAA']['side'], 'SHORT')
         self.assertEqual(scanners.auto_verdicts(self.db, self.u, 'smc'), {})
@@ -168,9 +173,9 @@ class AutoVerdictTest(unittest.TestCase):
 
     def test_smc_setup_without_a_structure_break_says_so(self):
         plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
-        self.opps = [{'symbol': 'NSE:SSS-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500,
+        self.opps = [{'symbol': 'NSE:SSS-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
                       'structure_break': {'type': 'BOS', 'bias': 'BEARISH', 'level': 99.0, 'time': '2026-12-15T10:05:00+05:30', 'internal': True}},
-                     {'symbol': 'NSE:TTT-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500,
+                     {'symbol': 'NSE:TTT-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
                       'structure_break': {'type': 'CHOCH', 'bias': 'BULLISH', 'level': 99.0, 'time': '2026-12-15T10:05:00+05:30', 'internal': True}}]
         with patch.object(oe, '_exec_mode', return_value='auto'), patch.object(oe, '_before_smc_settle', return_value=False), \
              patch.object(oe, '_price_map', return_value={}):
@@ -196,7 +201,7 @@ class AutoVerdictTest(unittest.TestCase):
         self.db.commit()
         self.rows = [row(f'O{i}', 100 - i) for i in range(4)]
         plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
-        self.opps = [{'symbol': f'NSE:S{i}-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500,
+        self.opps = [{'symbol': f'NSE:S{i}-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
                       'structure_break': {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0,
                                           'time': '2026-12-15T10:05:00+05:30', 'internal': True}} for i in range(2)]
         with patch.object(oe, 'orb_auto_symbols', return_value=None, create=True), \
@@ -214,7 +219,7 @@ class AutoVerdictTest(unittest.TestCase):
         # config.json: no "let winners run", no moving target -> placed WITH the plan target, never moved.
         self.assertFalse(CFG['smc_runner_target']); self.assertFalse(CFG['smc_dynamic_target'])
         plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
-        self.opps = [{'symbol': 'NSE:KKK-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500,
+        self.opps = [{'symbol': 'NSE:KKK-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
                       'structure_break': {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0,
                                           'time': '2026-12-15T10:05:00+05:30', 'internal': True}}]
         with patch.object(oe, '_exec_mode', return_value='auto'), patch.object(oe, '_before_smc_settle', return_value=False), \

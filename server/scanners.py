@@ -523,9 +523,15 @@ def _enrich_with_position_context(db: Session, user: User, state: dict) -> dict:
     open_positions = {}
 
     try:
+        # This book only (practice rows in practice, real rows otherwise - as routers/trading._scope) and opened
+        # TODAY: a practice position, or a row left open from another day, is not "in position" on today's signal.
+        from datetime import timezone as _tz
+        day0 = now_ist().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(_tz.utc).replace(tzinfo=None)
         positions = db.query(Order).filter(
             Order.user_id == user.id,
-            Order.status == 'open'
+            Order.status == 'open',
+            Order.sim == (1 if user.sim_enabled else 0),
+            Order.created_at >= day0,
         ).all()
 
         for pos in positions:
@@ -578,7 +584,36 @@ def auto_verdicts(db: Session, user: User, strategy: str) -> dict:
         _settle_awaiting(db, user, strategy, out)
     except Exception:
         pass
+    try:
+        _drop_other_book_notes(db, user, out)
+    except Exception:
+        pass
     return out
+
+
+# Notes that say THIS note's order was placed / is waiting. The verdict table has no practice/real column (one row
+# per user, day, strategy and stock), so such a note written in the OTHER book would be shown here as if it were
+# about this one. Refusals (in_position, pending, stopped_today, max_trades ...) are the engine's actual reason for
+# not trading and are never hidden, even when the engine's own count included the other book.
+_ORDER_NOTES = frozenset({'placed', 'awaiting'})
+
+
+def _drop_other_book_notes(db: Session, user: User, notes: dict) -> None:
+    """Remove a note that claims an order ("placed", "waiting for you", "already in the stock" ...) when THIS book
+    (practice rows in practice, real rows otherwise) has no order in that stock today: it was written about the
+    other book. Notes that refuse a trade carry no such evidence and are left as they are."""
+    claimed = [sym for sym, v in notes.items() if v.get('code') in _ORDER_NOTES]
+    if not claimed:
+        return
+    from datetime import timezone
+    from .watchpins import bare
+    start = now_ist().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).replace(tzinfo=None)
+    have = {bare(o.symbol) for o in db.query(Order).filter(
+        Order.user_id == user.id, Order.sim == (1 if user.sim_enabled else 0),
+        (Order.created_at >= start) | Order.status.in_(('open', 'pending', 'awaiting'))).all()}
+    for sym in claimed:
+        if bare(sym) not in have:
+            notes.pop(sym, None)
 
 
 _AWAIT_SOURCE = {'orb': 'auto', 'smc': 'auto_smc'}       # Order.source of each strategy's auto tickets
@@ -958,6 +993,7 @@ def _chart_candles_local(db: Session, user: User, symbol: str, day: str = '', tf
                    key=lambda p: (f'_u{user.id}.csv' not in p, p))
     rows = []
     for path in files:
+        by_bar: dict = {}            # a bar FYERS revised is journalled again (SessionJournal.candle): the LATEST copy wins
         try:
             with open(path, newline='', encoding='utf-8') as f:
                 for r in csv.DictReader(f):
@@ -965,12 +1001,13 @@ def _chart_candles_local(db: Session, user: User, symbol: str, day: str = '', tf
                         continue
                     try:
                         at = datetime.fromisoformat(r['bar_start_ist'])
-                        rows.append((at, float(r['open']), float(r['high']),
-                                     float(r['low']), float(r['close']), int(r['volume'])))
+                        by_bar[at] = (at, float(r['open']), float(r['high']),
+                                      float(r['low']), float(r['close']), int(float(r['volume'])))
                     except (ValueError, KeyError):
                         continue
         except OSError:
             continue
+        rows = list(by_bar.values())
         if rows:
             break
     if not rows:

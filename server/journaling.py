@@ -48,8 +48,15 @@ def record_opportunities(db: Session, user_id: int, state: dict, strategy: str =
     highest-priority state reached and the latest levels). `strategy` tags the row's origin (ORB | SMC)
     for the journal's 'via' column, and keeps an ORB and an SMC row for the same stock separate.
     Best-effort; never raises to the caller."""
-    rows = [r for r in (state.get('all') or []) if r.get('state') in ACTIONABLE]
-    if not rows:
+    every = state.get('all') or []
+    rows = [r for r in every if r.get('state') in ACTIONABLE]
+    # A signal the engine has taken back says so on its feed row: state RETRACTED (the official candle did not
+    # confirm the breakout) or retest_withdrawn (a provisional retest was withdrawn; the breakout stands).
+    # `state['undone']`: feed rows the caller's filter dropped that may take a signal back - used ONLY to mark an
+    # existing journal row, never to start one.
+    undone = [r for r in every + list(state.get('undone') or [])
+              if r.get('state') == 'RETRACTED' or r.get('retest_withdrawn')]
+    if not rows and not undone:
         return
     day = now_ist().date().isoformat()
     # Keyed by (symbol, side, strategy) so an ORB and an SMC signal on the same stock never collide.
@@ -80,8 +87,44 @@ def record_opportunities(db: Session, user_id: int, state: dict, strategy: str =
             prev.entry, prev.stop, prev.target = _s(r.get('entry')), _s(r.get('stop')), _s(r.get('target'))
             prev.net_rr, prev.rvol = _s(r.get('net_rr')), _s(r.get('rvol'))
             prev.provisional = 1 if r.get('provisional') else 0
+            if prev.outcome in ('withdrawn', 'retracted'):
+                prev.outcome = 'open'
             prev.timeline = tl
             changed = True
+        elif state_name == prev.state and ((prev.provisional and not r.get('provisional'))
+                                           or prev.outcome == 'withdrawn'):
+            # Same state again, now on the OFFICIAL candle (or a real retest after a withdrawn one): the row was
+            # written from the provisional bar - its levels and its "provisional" mark must follow the validated
+            # signal, not stay as first seen.
+            tl = list(prev.timeline or [])
+            tl.append({'t': now_ist().strftime('%H:%M:%S'), 'event': state_name,
+                       'detail': ('Official candle confirmed the signal. ' if not r.get('provisional') else '')
+                                 + (r.get('reason') or '')})
+            prev.entry, prev.stop, prev.target = _s(r.get('entry')), _s(r.get('stop')), _s(r.get('target'))
+            prev.net_rr, prev.rvol = _s(r.get('net_rr')), _s(r.get('rvol'))
+            prev.score = max(prev.score or 0, r.get('score') or 0)
+            prev.provisional = 1 if r.get('provisional') else 0
+            if prev.outcome == 'withdrawn':
+                prev.outcome = 'open'
+            prev.timeline = tl
+            changed = True
+    for r in undone:
+        prev = existing.get((r.get('symbol'), r.get('side'), strategy))
+        if prev is None:
+            continue
+        retracted = r.get('state') == 'RETRACTED'
+        if retracted:
+            mark, event = 'retracted', 'RETRACTED'
+        elif prev.state == 'RETEST_READY' and r.get('state') != 'RETEST_READY':
+            mark, event = 'withdrawn', 'RETEST_WITHDRAWN'      # the journalled retest is the one withdrawn
+        else:
+            continue
+        if prev.outcome == mark:
+            continue
+        tl = list(prev.timeline or [])
+        tl.append({'t': now_ist().strftime('%H:%M:%S'), 'event': event, 'detail': r.get('reason')})
+        prev.outcome, prev.timeline = mark, tl
+        changed = True
     if changed:
         db.commit()
 
@@ -187,6 +230,11 @@ def sweep(db: Session) -> int:
     n = 0
     for user in db.query(User).all():
         try:
+            if getattr(user, 'sim_enabled', 0):
+                # Practice simulation: its feed is a replay, and signal_logs has no practice/real column (rows are
+                # keyed user + day + stock + side), so journalling it would overwrite the day's REAL signal rows
+                # with practice states and levels. The practice run keeps its own record (sim_signal_logs).
+                continue
             cc, state = scanners.effective_feed(db, user)
             if cc is None or not state or state.get('offline'):
                 continue
@@ -194,7 +242,11 @@ def sweep(db: Session) -> int:
             opps = state.get('all') or []
             if opps:
                 filtered, _ = apply_prerequisite_filters(opps, user, 'ORB')
-                record_opportunities(db, user.id, {'all': filtered}, strategy='ORB')
+                # A retraction / withdrawn retest is recorded whatever the prerequisites say (the filter decides
+                # what is journalled as an opportunity, not whether a journalled one was taken back).
+                kept = {id(r) for r in filtered}
+                undone = [r for r in opps if id(r) not in kept and (r.get('state') == 'RETRACTED' or r.get('retest_withdrawn'))]
+                record_opportunities(db, user.id, {'all': filtered, 'undone': undone}, strategy='ORB')
                 advanced = True
             # Also journal high-conviction SMC setups under a separate 'via' tag (read-only SMC state).
             try:

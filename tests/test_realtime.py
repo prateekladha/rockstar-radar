@@ -82,12 +82,12 @@ class RealtimeTests(unittest.TestCase):
         set_fresh_tick(e, CONFIRM_OBS)
         e.ingest_live_bar(SYM, CONFIRM_BAR, observed_at=CONFIRM_OBS)
         st = e.states[SYM]
-        self.assertEqual(st.entry, 101.3)                 # ticket present on the provisional confirm
+        self.assertEqual(st.entry, 101.0)                 # ticket present: a LIMIT at the OR edge (was the close 101.3)
         self.assertEqual(st.target, 105.0)
         set_fresh_tick(e, CONFIRM_OBS)
         e.ingest_closed_bar(SYM, CONFIRM_BAR, observed_at=CONFIRM_OBS, provisional=False)
         self.assertFalse(st.confirm_provisional)
-        self.assertEqual(st.entry, 101.3)                 # still priced after authoritative validation
+        self.assertEqual(st.entry, 101.0)                 # still priced after authoritative validation
         self.assertEqual(st.target, 105.0)
         self.assertGreater(st.net_rr, 2)
 
@@ -336,6 +336,10 @@ class LateReconcileTests(unittest.TestCase):
 
     def test_a_live_risk_fail_that_a_late_official_bar_would_make_tradeable_is_expired(self):
         e, obs = self._confirmed_on_live_bars()
+        # LEGACY entry rule (entry at the retest close): the scenario needs the two copies to price differently, which
+        # a limit at the OR edge never does; and the stop these figures were built on ('structure' = 'atr_floor' before
+        # audit O-A5). The 2026-12-19 rule's late first sighting: tests/test_orb_true_retest.py.
+        e.config = dict(e.config, orb_true_retest=False, orb_entry_limit_at_level=False, orb_stop_mode='atr_floor')
         self._late(e, [self.WEAK, self.BACK, self.BREAK], obs, 101.4)
         st = e.states[SYM]
         st.info.resistance = [103.2]
@@ -407,14 +411,11 @@ class LiveMatchesSequentialTest(unittest.TestCase):
             px = cl
         return out
 
-    def setUp(self):
-        # Once a retest is READY, the live path goes on to withdraw it if a later candle runs away from the
-        # entry or closes through the stop (`_check_retest_runaway` / `_check_retest_reversal`); an in-order
-        # run never revisits a READY signal. That later housekeeping is deliberate and separate - switch it
-        # off so this compares the entry rule itself.
-        from unittest.mock import patch
-        p = patch.dict(CFG, {'retest_runaway_pct': 0, 'retest_reversal_invalidate': False})
-        p.start(); self.addCleanup(p.stop)
+    # Once a retest is READY, a later candle that runs away from the entry or closes through the stop
+    # withdraws it (`_check_retest_runaway` / `_check_retest_reversal`). Since the O-A4 fix that happens on
+    # BOTH paths (it used to be reachable only from the live reconcile path, so this test had to switch it
+    # off): the property is checked with the invalidation ON (shipped settings) and OFF (entry rule alone).
+    INVALIDATION = ({}, {'retest_runaway_pct': 0, 'retest_reversal_invalidate': False})
 
     def _engine(self):
         e = base_engine()
@@ -429,6 +430,14 @@ class LiveMatchesSequentialTest(unittest.TestCase):
                 [(ev.state, ev.time) for ev in e.events])
 
     def test_random_paths(self):
+        from unittest.mock import patch
+        for over in self.INVALIDATION:
+            with patch.dict(CFG, over):
+                seen = self._random_paths()
+            if not over:
+                self.assertTrue({'EXPIRED', 'RETRACTED'} & seen, seen)     # the invalidation really fired
+
+    def _random_paths(self):
         import random
         seen, sides = set(), set()
         for seed in range(400):
@@ -466,6 +475,7 @@ class LiveMatchesSequentialTest(unittest.TestCase):
             sides.add(want[1])
         self.assertTrue({'RETEST_READY', 'FAILED', 'CONFIRMED'} <= seen, seen)   # the paths really exercise the rule
         self.assertTrue({'LONG', 'SHORT'} <= sides, sides)
+        return seen
 
 
 class OfficialCopiesDifferTest(unittest.TestCase):

@@ -46,18 +46,27 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
         if mode in ('paper', 'live'):
             q = q.filter(Order.mode == mode)
     closed = q.order_by(Order.closed_at).all()
-    rs = [o.result_r or 0 for o in closed]
-    wins = [o for o in closed if (o.pnl or 0) > 0]
+    from radar.utils import load_config as _load_config
+    from .. import charges as _charges
+    from .trading import net_pnl
+    _rates = _charges.rates_from_config(_load_config())
+    # R needs a stop: a row closed without one has result_r None. It is NOT a 0R trade - it is left out of every R
+    # statistic (expectancy, total, best / worst, the equity curve) and counted separately, so the page can say so.
+    # R is measured on the GROSS price move (before charges).
+    rated = [o for o in closed if o.result_r is not None]
+    rs = [o.result_r for o in rated]
+    # A win = money made AFTER charges (live rows: after the ESTIMATED charges; their `pnl` is gross).
+    wins = [o for o in closed if net_pnl(o, _rates) > 0]
 
     def by_side(side):
         c = [o for o in closed if o.side == side]
-        w = [o for o in c if (o.pnl or 0) > 0]
+        w = [o for o in c if net_pnl(o, _rates) > 0]
         return {'total': len(c), 'win_rate': round(100 * len(w) / len(c), 1) if c else 0,
-                'r': round(sum(o.result_r or 0 for o in c), 2)}
+                'r': round(sum(o.result_r for o in c if o.result_r is not None), 2)}
 
     equity, cum = [], 0.0
-    for o in closed:
-        cum += o.result_r or 0
+    for o in rated:
+        cum += o.result_r
         equity.append({'t': o.closed_at.isoformat() if o.closed_at else None,
                        'symbol': o.symbol, 'r': round(cum, 2)})
 
@@ -69,10 +78,6 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
     _today = _now.date()
     _ended = _now.strftime('%H:%M') >= '15:30'
     daily = defaultdict(float)
-    from radar.utils import load_config as _load_config
-    from .. import charges as _charges
-    from .trading import net_pnl
-    _rates = _charges.rates_from_config(_load_config())
     for o in closed:
         if o.closed_at is None or o.pnl is None:
             continue
@@ -106,8 +111,8 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
             print(f'[insights] FYERS day view unavailable: {type(e).__name__}')
             fyers = None
 
-    best = max(closed, key=lambda o: o.result_r or 0, default=None)
-    worst = min(closed, key=lambda o: o.result_r or 0, default=None)
+    best = max(rated, key=lambda o: o.result_r, default=None)
+    worst = min(rated, key=lambda o: o.result_r, default=None)
     return {
         'daily_pnl': daily_pnl,
         'fyers': fyers, 'live_view': bool(pnl.get('live_view')),
@@ -115,8 +120,12 @@ def insights(user: User = Depends(require_user), db: Session = Depends(get_db), 
         'wins': len(wins), 'losses': len(closed) - len(wins),
         'win_rate': round(100 * len(wins) / len(closed), 1) if closed else 0,
         'avg_r': round(sum(rs) / len(rs), 2) if rs else 0,
-        'expectancy_r': round(sum(rs) / len(closed), 2) if closed else 0,
+        'expectancy_r': round(sum(rs) / len(rs), 2) if rs else 0,
         'total_r': round(sum(rs), 2),
+        'r_trades': len(rs), 'no_stop_trades': len(closed) - len(rs),     # rows without a stop: not in any R figure
+        'r_basis': 'gross',                                               # R is before charges
+        'win_basis': pnl.get('win_basis'), 'win_scope': 'all_time',
+        'fyers_error': bool(pnl.get('fyers_error')),
         'realised': pnl['realised'], 'running_pnl': pnl['running_pnl'],
         'running_pnl_gross': pnl.get('running_pnl_gross'), 'running_pnl_net': pnl.get('running_pnl_net'),
         'broker_pnl': pnl.get('broker_pnl'),   # live truth from FYERS (realized/unrealized/net), cache-only
@@ -184,9 +193,14 @@ def fyers_day(day: str, user: User = Depends(require_user), db: Session = Depend
             'fetched_at': r.fetched_at.isoformat() if r.fetched_at else None}
 
 
-def _acted_symbols(db, user_id, day):
-    """Symbols the user placed an order on during `day` (IST) — to mark opportunities as acted."""
-    orders = db.query(Order).filter_by(user_id=user_id).all()
+def _acted_symbols(db, user_id, day, sim: int = 0, mode: str = ''):
+    """(symbol, side) pairs the user actually TRADED during `day` (IST) in ONE book - an order that filled (status
+    open or closed; a skipped / cancelled / rejected / still-waiting ticket is not a trade), practice rows only in
+    practice, otherwise real rows of `mode` (paper | live). A trade on the other side is another trade."""
+    q = db.query(Order).filter(Order.user_id == user_id, Order.status.in_(('open', 'closed')), Order.sim == (1 if sim else 0))
+    if not sim and mode in ('paper', 'live'):
+        q = q.filter(Order.mode == mode)
+    orders = q.all()
     acted = set()
     for o in orders:
         # Order.created_at is naive UTC; compare its IST calendar day.
@@ -198,14 +212,14 @@ def _acted_symbols(db, user_id, day):
         except Exception:
             d = None
         if d == day:
-            acted.add((o.symbol or '').split(':')[-1].replace('-EQ', ''))
+            acted.add(((o.symbol or '').split(':')[-1].replace('-EQ', ''), o.side))
     return acted
 
 
 @router.get('/api/journal')
 def journal(user: User = Depends(require_user), db: Session = Depends(get_db),
             day: str = '', q: str = '', side: str = '', view: str = 'all', sort: str = 'time',
-            page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
+            page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200), mode: str = ''):
     """The day's opportunities (what the radar flagged) + whether the user acted on each.
 
     Fully server-driven: the `view` (all | tradeable), `side`, `q` search and `sort` are all applied
@@ -221,7 +235,12 @@ def journal(user: User = Depends(require_user), db: Session = Depends(get_db),
         query = query.filter(SignalLog.state.in_(TRADEABLE_STATES))
     query = apply_sort(query, sort, _JOURNAL_SORT, 'time')
     total, items = paginate(query, page, page_size)
-    acted = _acted_symbols(db, user.id, day)
+    # The "traded" chip is about ONE book: practice in practice, else the page's Paper / Actual view (the
+    # account's own mode when the page sends none).
+    book_mode = mode if mode in ('paper', 'live') else ((getattr(user, 'trading_mode', None) or 'paper'))
+    in_sim = bool(getattr(user, 'sim_enabled', 0))
+    book = 'sim' if in_sim else book_mode
+    acted = _acted_symbols(db, user.id, day, sim=1 if in_sim else 0, mode=book_mode)
 
     def row(s):
         sym_short = (s.symbol or '').split(':')[-1].replace('-EQ', '')
@@ -230,26 +249,44 @@ def journal(user: User = Depends(require_user), db: Session = Depends(get_db),
                 'stop': s.stop, 'target': s.target, 'net_rr': s.net_rr, 'rvol': s.rvol,
                 'provisional': bool(s.provisional), 'note': s.note, 'outcome': s.outcome,
                 'via': getattr(s, 'strategy', None) or 'ORB',
-                'timeline': s.timeline or [], 'acted': sym_short in acted}
+                'timeline': s.timeline or [], 'acted': (sym_short, s.side) in acted}
 
     days = [d[0] for d in db.query(SignalLog.day).filter_by(user_id=user.id)
             .distinct().order_by(SignalLog.day.desc()).limit(30).all() if d[0]]
-    return envelope(total, page, page_size, items=[row(s) for s in items], day=day, days=days)
+    return envelope(total, page, page_size, items=[row(s) for s in items], day=day, days=days, book=book)
 
 
 @router.get('/api/audit.csv')
-def audit_csv(user: User = Depends(require_user), db: Session = Depends(get_db)):
+def audit_csv(user: User = Depends(require_user), db: Session = Depends(get_db), mode: str = ''):
+    """The Order-history table as a file, in the SAME scope as the page: practice rows in practice, otherwise the
+    real rows of the Paper / Actual view (`mode`; without it every real row, each tagged with its book). `book` (last
+    but one column) says which book a row belongs to. A live row has no booked charges (FYERS reports none per trade):
+    its `charges` and `pnl_net` are an ESTIMATE and `charges_basis` (last column) says 'estimated' - or 'unavailable',
+    with both empty, when the row has no exit price; a paper / practice row's are the modelled ones."""
     seed_demo_orders(db, user)
-    rows = db.query(Order).filter_by(user_id=user.id).order_by(Order.created_at.desc()).all()
+    from .trading import _scope, net_pnl
+    from .. import charges as _charges
+    rates = _charges.config_rates()
+    rows = _scope(db.query(Order).filter_by(user_id=user.id), user, mode).order_by(Order.created_at.desc()).all()
     buf = io.StringIO()
     w = csv.writer(buf)
+    # The original columns keep their places; `book` and `charges_basis` are appended at the end.
     w.writerow(['placed', 'closed', 'symbol', 'side', 'qty', 'entry', 'stop', 'target',
                 'exit', 'status', 'mode', 'source', 'exit_reason', 'gross_pnl', 'charges',
-                'pnl_net', 'result_r', 'margin_used'])
+                'pnl_net', 'result_r', 'margin_used', 'book', 'charges_basis'])
     for o in rows:
+        book = 'sim' if o.sim else (o.mode or 'paper')
+        ch, net, basis = o.charges, o.pnl, ('modelled' if o.status == 'closed' else '')
+        if o.status == 'closed' and o.mode == 'live' and not (o.charges or 0):
+            if o.exit_price is None:
+                ch, net, basis = '', '', 'unavailable'      # no exit price: no estimate can be made (never 0.00)
+            else:
+                g = o.gross_pnl if o.gross_pnl is not None else (o.pnl or 0)
+                net = round(net_pnl(o, rates), 2)
+                ch, basis = round(g - net, 2), 'estimated'
         w.writerow([o.created_at, o.closed_at, o.symbol, o.side, o.qty, o.entry, o.stop,
                     o.target, o.exit_price, o.status, o.mode, o.source, o.exit_reason,
-                    o.gross_pnl, o.charges, o.pnl, o.result_r, o.margin_used])
+                    o.gross_pnl, ch, net, o.result_r, o.margin_used, book, basis])
     return StreamingResponse(iter([buf.getvalue()]), media_type='text/csv',
                              headers={'Content-Disposition': 'attachment; filename=rockstar_trades.csv'})
 
@@ -280,16 +317,22 @@ def strategy_review(user: User = Depends(require_user), db: Session = Depends(ge
                 score = None
         samples.append({'score': score, 'result_r': o.result_r, 'pnl': o.pnl})
 
-    gross = round(sum(o.gross_pnl or 0.0 for o in closed), 2)
-    charges = round(sum(o.charges or 0.0 for o in closed), 2)
-    net = round(sum(o.pnl or 0.0 for o in closed), 2)
+    # Net = gross less charges. A LIVE row books no charges (FYERS reports none per trade) and its `pnl` is gross,
+    # so for those rows the charges are ESTIMATED and the net is gross less that estimate - flagged for the label.
+    from .trading import net_pnl
+    from .. import charges as _charges
+    _rates = _charges.config_rates()
+    gross = round(sum((o.gross_pnl if o.gross_pnl is not None else (o.pnl or 0.0)) for o in closed), 2)
+    net = round(sum(net_pnl(o, _rates) for o in closed), 2)
+    charges = round(gross - net, 2)
+    estimated = any(o.mode == 'live' and not (o.charges or 0) for o in closed)
     exits: dict[str, int] = {}
     for o in closed:
         exits[o.exit_reason or 'other'] = exits.get(o.exit_reason or 'other', 0) + 1
     return {
         'mode': 'sim' if user.sim_enabled else mode,
         'trades': len(closed),
-        'costs': {'gross_pnl': gross, 'charges': charges, 'net_pnl': net,
+        'costs': {'gross_pnl': gross, 'charges': charges, 'net_pnl': net, 'charges_estimated': estimated,
                   'charges_pct_of_gross': round(100 * charges / abs(gross), 1) if gross else None},
         'exit_reasons': exits,
         'smc_score_buckets': score_bucket_report(samples),

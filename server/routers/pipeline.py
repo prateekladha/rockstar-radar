@@ -12,7 +12,7 @@ from __future__ import annotations
 import collections
 from datetime import datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from ..auth import require_user
@@ -116,13 +116,27 @@ def _decisions_item(db: Session, user: User, day: str) -> dict:
     return _item('decisions', 'Auto-trade decisions', 'ok', text, counts=dict(by))
 
 
+def _calendar_item(now) -> dict | None:
+    """A warning while the official NSE holiday list for this year (or the year the next 7 days reach) is not
+    loaded: on an unlisted holiday the platform would treat the day as a normal session."""
+    from radar.utils import holiday_table_gap
+    year = holiday_table_gap(now.date())
+    if year is None:
+        return None
+    return _item('calendar', 'Holiday calendar', 'warn',
+                 f'The official NSE holiday list for {year} is not loaded yet. On a market holiday the platform '
+                 'would not know the market is shut. Load the list before trading on a doubtful day.', year=year)
+
+
 _CODE_TEXT = {'reward_risk': 'reward-to-risk too low', 'no_structure_break': 'no structure break',
               'too_old': 'signal too old', 'margin': 'not enough capital', 'account': 'position or loss limit',
               'not_in_list': 'outside the auto-trade list', 'manual': 'strategy set to manual',
               'no_broker': 'broker login missing', 'entry_hours': 'outside entry hours', 'size': 'risk too small',
               'in_position': 'already in the stock', 'stopped_today': 'stopped out earlier',
               'max_trades': 'trade limit for the stock', 'pending': 'order already waiting',
-              'not_placed': 'order refused', 'manual_position': 'manual position held'}
+              'not_placed': 'order refused', 'manual_position': 'manual position held',
+              'too_large': 'order too large for the stock', 'margin_unreadable': 'margin not readable',
+              'no_leverage': 'no intraday leverage', 'stale_price': 'price not current'}
 
 
 @router.get('/api/pipeline-health')
@@ -145,6 +159,12 @@ def pipeline_health(user: User = Depends(require_user), db: Session = Depends(ge
         items.append(_decisions_item(db, user, now.date().isoformat()))
     except Exception:
         items.append(_item('decisions', 'Auto-trade decisions', 'warn', 'Could not read today\'s decisions.'))
+    try:
+        cal = _calendar_item(now)
+        if cal:
+            items.append(cal)
+    except Exception:
+        items.append(_item('calendar', 'Holiday calendar', 'warn', 'Could not check the holiday calendar.'))
     worst = 'bad' if any(i['status'] == 'bad' for i in items) else 'warn' if any(i['status'] == 'warn' for i in items) else 'ok'
     return {'at': now.strftime('%H:%M:%S'), 'market_open': market_open, 'status': worst, 'items': items}
 
@@ -172,3 +192,261 @@ def stock_day(symbol: str, user: User = Depends(require_user), db: Session = Dep
     except Exception:
         row = None
     return {'symbol': sym, 'day': day, 'radar': row, 'verdicts': verdicts, 'orders': orders}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# P3 per-stock drill-down: everything about one stock on one day, both strategies, in time order, with a plain
+# answer to "why was there no trade?". Read-only; no broker calls. Today's engine view (radar row, ORB event trail,
+# SMC score) comes from the running scanner; the decision trail from the engine-state snapshots on the scanner's
+# volume (also for earlier days); verdicts and orders from the database.
+# ---------------------------------------------------------------------------------------------------------------
+_BLOCKED_TEXT = {
+    'reward_risk': 'it retested, but the reward-to-risk after costs was below the minimum',
+    'failed': 'the breakout failed (price closed back inside the opening range)',
+    'expired': 'the retest did not come in time (the setup expired)',
+    'retracted': 'the breakout was withdrawn when the official candle disagreed with the live one',
+    'or_width': 'its opening range was outside the allowed width band',
+    'rvol_below_watch': 'its relative volume never reached the watch level',
+    'no_opening_range': 'it has no opening range yet (the official 09:15 candle has not been taken in)',
+    'awaiting_breakout': 'no breakout of the opening range with enough volume yet',
+}
+
+
+def _valid_day(day: str) -> bool:
+    """A real YYYY-MM-DD date (it ends up in a file path on the scanner volume)."""
+    import re
+    if not isinstance(day, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+        return False
+    try:
+        datetime.strptime(day, '%Y-%m-%d')
+        return True
+    except ValueError:
+        return False
+
+
+def _hhmm(ts) -> str:
+    s = str(ts or '')
+    return s[11:16] if len(s) >= 16 else s[:5]
+
+
+def why_no_trade(orb: dict | None, smc_opp: dict | None, smc_dbg: dict | None, verdicts: list,
+                 orders: list, threshold: int = 35) -> list:
+    """Plain sentences: what each strategy concluded about the stock and, when nothing was traded, why. Pure."""
+    out = []
+    if orders:
+        out.append(f'{len(orders)} order(s) today - see below.')
+    by = {v['strategy']: v for v in verdicts}
+    # ORB
+    if orb is None:
+        out.append('ORB: the scanner has no row for this stock today (not in today\'s scan, or the scanner is off).')
+    else:
+        st = orb.get('state') or '?'
+        d = orb.get('decision') or {}
+        blocked = d.get('blocked_by')
+        if st == 'RETEST_READY' and not blocked:
+            line = 'ORB: a tradeable retest' + (f" at {orb.get('entry')}" if orb.get('entry') else '') + '.'
+        elif st == 'CONFIRMED' and blocked in (None, 'awaiting_breakout'):
+            # the engine's blocking gate reads "awaiting_breakout" until a retest; for a confirmed breakout
+            # that would be wrong - the breakout is done, the trade is the retest
+            line = 'ORB: breakout confirmed - waiting for its retest (the retest is the trade).'
+        else:
+            line = f'ORB: {st.replace("_", " ").lower()} - ' + _BLOCKED_TEXT.get(blocked, orb.get('reason') or 'no setup.')
+            nums = []
+            if d.get('rvol') is not None:
+                nums.append(f"RVOL {d['rvol']}x (watch {(d.get('rvol_thresholds') or {}).get('watch')})")
+            if d.get('or_width_pct') is not None:
+                band = d.get('or_width_band') or []
+                nums.append(f"range width {d['or_width_pct']}%" + (f' (allowed {band[0]}-{band[1]}%)' if len(band) == 2 else ''))
+            if d.get('net_rr') is not None:
+                nums.append(f"R:R {d['net_rr']} (min {d.get('min_rr')})")
+            if nums:
+                line += ' [' + '; '.join(nums) + ']'
+        out.append(line)
+    if 'ORB' in by:
+        out.append(f"ORB auto-trader: {by['ORB']['reason']}")
+    # SMC
+    if smc_opp is not None:
+        plan = smc_opp.get('trade')
+        line = f"SMC: on the radar, score {smc_opp.get('score')} in the {smc_opp.get('zone') or '?'} zone"
+        line += ('; trade plan ' + f"{plan.get('side')} {plan.get('entry')} / stop {plan.get('stop')}" if isinstance(plan, dict) and plan
+                 else '; no trade plan (no qualifying entry/stop/target)') + '.'
+        out.append(line)
+    elif smc_dbg is not None:
+        n = smc_dbg.get('candles') or 0
+        if n < 101:
+            out.append(f'SMC: still warming up ({n} of 101 candles), so no score yet.')
+        elif smc_dbg.get('score') is None:
+            out.append('SMC: no live price yet, so no score.')
+        else:
+            out.append(f"SMC: score {smc_dbg.get('score')} (needs {threshold}) in the {smc_dbg.get('zone') or '?'} zone - "
+                       'below the radar threshold.')
+    else:
+        out.append('SMC: no SMC data for this stock (scanner off, or not in today\'s scan).')
+    if 'SMC' in by:
+        out.append(f"SMC auto-trader: {by['SMC']['reason']}")
+    return out
+
+
+def build_timeline(events: list, trail: list, verdicts: list, orders: list) -> list:
+    """One time-ordered list of everything that happened to the stock. Pure."""
+    rows = []
+    for e in events or []:
+        rows.append({'at': e.get('time') or '', 'source': 'ORB',
+                     'text': f"{e.get('state')}{' (live, provisional)' if e.get('provisional') else ''}"
+                             + (f" - {e.get('note')}" if e.get('note') else ''),
+                     'state': e.get('state')})
+    for s in trail or []:
+        bits = [s.get('state') or '']
+        if s.get('side'):
+            bits.append(s['side'])
+        if s.get('entry') is not None:
+            bits.append(f"entry {s['entry']} / stop {s.get('stop')} / target {s.get('target')}")
+        rows.append({'at': (s.get('at') or '').replace('T', ' ')[:19], 'source': 'STATE', 'text': ' · '.join(bits)
+                     + (f" - {s['reason']}" if s.get('reason') else ''), 'state': s.get('state')})
+    for v in verdicts or []:
+        rows.append({'at': _ist_str(v.get('at')), 'source': f"AUTO {v.get('strategy')}",
+                     'text': f"{v.get('side') or ''} {v.get('reason') or ''}".strip(), 'state': v.get('code')})
+    for o in orders or []:
+        rows.append({'at': _ist_str(o.get('created_at')), 'source': 'ORDER',
+                     'text': f"{o.get('side')} {o.get('qty')} @ {o.get('fill_price') or o.get('entry')} - {o.get('status')}",
+                     'state': o.get('status')})
+    rows.sort(key=lambda r: r['at'] or '')
+    return rows
+
+
+def _ist_str(v) -> str:
+    """A naive-UTC DB time (or ISO string) as 'YYYY-MM-DD HH:MM:SS' IST."""
+    if not v:
+        return ''
+    try:
+        from datetime import timezone
+        from radar.utils import IST
+        dt = v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime('%Y-%m-%d %H:%M:%S')
+    except (ValueError, TypeError):
+        return str(v)[:19]
+
+
+def _scanner_id_for(db: Session, user: User) -> str:
+    from .. import scanners
+    try:
+        conn, _ = scanners.effective_broker(db, user)
+    except Exception:
+        conn = None
+    return f'u{conn.user_id}' if conn is not None else ''
+
+
+def _trail_local(db: Session, user: User, full_symbol: str, day: str) -> list:
+    if not _valid_day(day):
+        return []
+    import os
+    from pathlib import Path
+    from radar.snapshot import state_trail
+    from radar.utils import ROOT
+    sid = _scanner_id_for(db, user)
+    if not sid:
+        return []
+    root = os.environ.get('RADAR_TICKSTORE_DIR') or str(Path(ROOT) / 'data' / 'tickstore')
+    try:
+        return state_trail(root, day, full_symbol, sid)
+    except Exception:
+        return []
+
+
+def _trail(db: Session, user: User, full_symbol: str, day: str) -> list:
+    from .. import scanners
+    if scanners.SCANNER_HOST:
+        import urllib.parse
+        res = scanners._proxy_internal('state-trail', user.id, '&symbol=' + urllib.parse.quote(full_symbol, safe='')
+                                       + '&day=' + urllib.parse.quote(day, safe=''))
+        return res.get('trail') or [] if isinstance(res, dict) else []
+    return _trail_local(db, user, full_symbol, day)
+
+
+@router.get('/internal/state-trail')
+def internal_state_trail(user_id: int, symbol: str, day: str, request: Request, db: Session = Depends(get_db)):
+    """The scanner pod serves one stock's snapshot trail (the snapshots live on its volume). Not public."""
+    from fastapi.responses import JSONResponse
+    from .. import scanners
+    tok = scanners.INTERNAL_TOKEN
+    if tok and request.headers.get('X-Internal-Token') != tok:
+        return JSONResponse({'error': 'forbidden'}, status_code=403)
+    if not _valid_day(day):
+        return JSONResponse({'error': 'day must be YYYY-MM-DD'}, status_code=400)
+    u = db.query(User).filter(User.id == user_id).first()
+    if not u:
+        return {'trail': []}
+    return {'trail': _trail_local(db, u, symbol, day)}
+
+
+@router.get('/api/stock-drilldown/{symbol}')
+def stock_drilldown(symbol: str, day: str = '', user: User = Depends(require_user), db: Session = Depends(get_db)):
+    from .. import scanners
+    now = _ist_now()
+    today = now.date().isoformat()
+    if day and not _valid_day(day):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'error': 'day must be YYYY-MM-DD'}, status_code=400)
+    day = day or today
+    is_today = day == today
+    sym = _bare(symbol)
+    full = f'NSE:{sym}-EQ'
+    verdicts = [{'strategy': v.strategy.upper(), 'side': v.side, 'code': v.code, 'reason': v.reason,
+                 'at': v.updated_at.isoformat() if v.updated_at else None}
+                for v in db.query(AutoVerdict).filter_by(user_id=user.id, day=day, symbol=sym).all()]
+    from datetime import date as _date
+    d0 = datetime.combine(_date.fromisoformat(day), datetime.min.time()).replace(tzinfo=now.tzinfo)
+    lo, hi = _today_utc_bounds(d0)
+    orders = [o.public() for o in db.query(Order).filter(Order.user_id == user.id, Order.created_at >= lo,
+                                                          Order.created_at < hi).all()
+              if _bare(o.symbol) == sym]
+    orb = smc_opp = smc_dbg = None
+    events, opening, notes = [], None, []
+    if is_today:
+        try:
+            for r in (scanners.radar_state(db, user) or {}).get('all') or []:
+                if _bare(r.get('symbol') or '') == sym:
+                    orb, full = r, r.get('symbol') or full
+                    break
+        except Exception:
+            notes.append('The ORB radar could not be read.')
+        try:
+            rep = scanners.replay_state(db, user, full) or {}
+            if rep.get('offline'):
+                notes.append(rep.get('reason') or 'The ORB event trail is not available.')
+            events, opening = rep.get('events') or [], rep.get('opening')
+        except Exception:
+            notes.append('The ORB event trail could not be read.')
+        try:
+            for o in (scanners.smc_state(db, user) or {}).get('opportunities') or []:
+                if _bare(o.get('symbol') or '') == sym:
+                    smc_opp = o
+                    break
+        except Exception:
+            notes.append('The SMC radar could not be read.')
+        try:
+            for r in (scanners.smc_debug(db, user) or {}).get('rows') or []:
+                if _bare(r.get('symbol') or '') == sym:
+                    smc_dbg = r
+                    break
+        except Exception:
+            notes.append('The SMC scores could not be read.')
+    else:
+        notes.append('An earlier day: the live engine view is gone; the decision trail below comes from that day\'s '
+                     'engine-state snapshots.')
+    trail = _trail(db, user, full, day)
+    row = None
+    if orb is not None:
+        row = {k: orb.get(k) for k in ('state', 'side', 'price', 'orh', 'orl', 'entry', 'stop', 'target', 'net_rr',
+                                        'rvol', 'vwap_proxy', 'score', 'reason', 'decision', 'state_changed_at',
+                                        'signal_age_sec', 'last_tick_ist', 'stale', 'provisional', 'entry_status')}
+    return {
+        'symbol': sym, 'day': day, 'is_today': is_today, 'notes': notes,
+        'why': why_no_trade(row, smc_opp, smc_dbg, verdicts, orders) if (is_today or verdicts or orders) else [],
+        'orb': {'row': row, 'opening': opening, 'events': events},
+        'smc': {'opportunity': smc_opp, 'debug': smc_dbg, 'threshold': 35},
+        'verdicts': verdicts, 'orders': orders, 'trail': trail,
+        'timeline': build_timeline(events, trail, verdicts, orders),
+    }

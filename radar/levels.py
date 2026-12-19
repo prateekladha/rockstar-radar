@@ -7,8 +7,8 @@ zones: entry at the reaction zone, stop just beyond the nearest invalidating zon
 opposing zone.
 
 This module is PURE and DETERMINISTIC — no I/O, no FYERS, no engine/class state. It does not change any
-live behaviour on its own; a caller opts in via `enabled(config)` (flag `use_level_engine`, default
-OFF). Weights start EQUAL (pure confluence count) with multiplicative context modifiers; the real
+live behaviour on its own; a caller opts in via `enabled(config)` (flag `use_level_engine`: OFF when the
+key is absent, config.json ships it ON). Weights start EQUAL (pure confluence count) with multiplicative context modifiers; the real
 per-indicator weights are meant to be DERIVED from a backtest, overriding `config['level_weights']`.
 
 Reuses existing models (radar/models.py) and mirrors the engine's net-R:R cost formula
@@ -67,6 +67,14 @@ class TradePlan:
     score: Optional[float]
     zones_used: dict = field(default_factory=dict)   # {'entry':z,'stop':z,'target':z}
     avg_add: Optional[dict] = None                    # pre-planned averaging level, if any
+    # True when NO real level ahead cleared the minimum reward:risk and the target was therefore set AT
+    # the minimum reward:risk (entry ± min_rr × (risk + cost)). Only possible with the legacy switch
+    # `orb_no_level_no_trade` = false; by default no target is made up (see `price_trade`).
+    target_synthetic: bool = False
+    # The nearest real level ahead of the entry (whether or not it cleared the minimum) and its net R:R
+    # against the FINAL stop - used for an honest reason text when no level qualifies (targets == []).
+    nearest_target: Optional[float] = None
+    nearest_rr: Optional[float] = None
 
 
 # --------------------------------------------------------------------------- flag / config helpers
@@ -385,16 +393,45 @@ def net_rr(entry: float, stop: float, target: float, side: str, cost_pct: float)
     return reward / risk if risk > 0 else None
 
 
-def price_trade(direction: str, price: float, zones: list[ConfluenceZone], atr: float,
-                config: dict = None) -> Optional[TradePlan]:
-    """Price an intraday trade from confluence zones, ANCHORED TO THE CURRENT PRICE.
+def rr_meets(rr: Optional[float], min_rr: float) -> bool:
+    """THE reward:risk gate: tradeable iff net R:R >= the minimum - a STRICT comparison, no tolerance (the
+    engine's rule since the start; the owner has not approved any change to what is tradeable). Used by the
+    Level Engine's target choice and by the ORB state machine. A ratio a hair under the minimum (a target
+    built to meet it exactly, recomputed in floating point: IDFCFIRSTB 2026-11-27, 0.49999999999999406)
+    fails it; its reason text prints the value floored (`RadarEngine._rr_below`), so it never reads "0.50 < 0.5"."""
+    return rr is not None and rr >= float(min_rr)
 
-    Entry sits at CMP — snapped to a confluence level only when one is within `entry_snap_atr`×ATR (a
-    shallow, fillable refinement, never a far limit). Stop = just beyond the nearest confluence level on
-    the risk side (ATR-buffered, floored at `zone_min_stop_atr`×ATR), else an ATR stop — always on the
-    correct side of entry. Target = the nearest confluence level ahead that clears the net-R:R floor,
-    else an ATR/R:R-multiple target that meets it by construction. Returns None only when ATR is unknown
-    or the direction is invalid (so a tradeable setup almost always yields a fillable, sane ticket)."""
+
+def _no_level_no_trade(cfg: dict) -> bool:
+    """Owner decision (2026-12-19): with no real level ahead that clears the minimum net reward:risk there is NO
+    trade - the target is never made up. `orb_no_level_no_trade` = false restores the old synthetic target."""
+    return bool(cfg.get('orb_no_level_no_trade', True))
+
+
+def _stop_before_target(cfg: dict) -> bool:
+    """Owner decision (2026-12-19): the far-side (sweep-aware) stop is applied BEFORE the target is chosen, so the
+    target is picked against the stop actually used. `orb_stop_before_target` = false restores the old order
+    (target chosen against the zone stop, stop widened afterwards in `build_trade_plan`)."""
+    return bool(cfg.get('orb_stop_before_target', True))
+
+
+def price_trade(direction: str, price: float, zones: list[ConfluenceZone], atr: float,
+                config: dict = None, fixed_entry: bool = False,
+                far_stop: Optional[float] = None) -> Optional[TradePlan]:
+    """Price an intraday trade from confluence zones.
+
+    Entry: with `fixed_entry` the entry IS `price` (the ORB retest: a LIMIT at the opening-range edge - the
+    level the order rests at, never moved). Otherwise the entry sits at `price` snapped to a confluence level
+    only when one is within `entry_snap_atr`×ATR.
+    Stop: just beyond the nearest confluence level on the risk side (ATR-buffered, floored at
+    `zone_min_stop_atr`×ATR / `orb_min_stop_pct`), else an ATR stop - always on the correct side of entry. When
+    `far_stop` is given (the sweep-aware stop beyond the opposite OR boundary) the stop is widened to it HERE,
+    before the target is chosen, so reward:risk is judged against the stop really used.
+    Target: the nearest confluence level ahead that clears the net-R:R floor against that final stop; farther
+    levels are tried in order. With NO such level the plan comes back with `targets == []` (no trade) and the
+    nearest level's figures for the reason text - unless `orb_no_level_no_trade` is false, which restores the
+    old SYNTHETIC target placed at the minimum reward:risk (`target_synthetic`).
+    Returns None only when ATR is unknown or the direction is invalid."""
     cfg = config or {}
     if not atr or atr <= 0:
         return None
@@ -409,39 +446,68 @@ def price_trade(direction: str, price: float, zones: list[ConfluenceZone], atr: 
                    price * float(cfg.get('orb_min_stop_pct', 0.4) or 0) / 100.0)
     cost = price * cost_pct / 100.0
 
+    def _at(z):                                     # the zone the fixed entry sits in (for the score only)
+        return z.lo <= price <= z.hi
+
     if direction == 'LONG':
-        # Entry at CMP, snapped UP to the strongest support whose top is within `snap` just below price.
-        near = [z for z in zones if z.hi <= price and (price - z.hi) <= snap]
-        entry_z = max(near, key=lambda z: z.strength, default=None)
-        entry = entry_z.hi if entry_z else price
+        if fixed_entry:
+            entry = price
+            entry_z = max((z for z in zones if _at(z)), key=lambda z: z.strength, default=None)
+        else:
+            # Entry at CMP, snapped UP to the strongest support whose top is within `snap` just below price.
+            near = [z for z in zones if z.hi <= price and (price - z.hi) <= snap]
+            entry_z = max(near, key=lambda z: z.strength, default=None)
+            entry = entry_z.hi if entry_z else price
         # Stop: nearest confluence level below the risk floor, ATR-buffered; else an ATR stop.
         below = [z for z in zones if z.hi < entry - min_stop]
         stop_z = max(below, key=lambda z: z.hi, default=None)
         stop = (stop_z.lo - stop_buf) if stop_z else (entry - stop_atr)
         if stop > entry - min_stop:                          # guarantee a meaningful stop below entry
             stop = entry - max(stop_atr, min_stop)
+        if far_stop is not None and 0 < far_stop < stop:
+            stop = far_stop                                  # sweep-aware stop, BEFORE the target is chosen
         risk = entry - stop
-        # Target: nearest confluence above entry that clears the R:R floor; else an R:R-multiple target.
+        # Target: nearest confluence above entry that clears the R:R floor (farther ones tried in order).
         aboves = sorted((z for z in zones if z.lo > entry + min_stop), key=lambda z: z.lo)
-        target_z = next((z for z in aboves if (net_rr(entry, stop, z.lo, 'LONG', cost_pct) or 0) >= min_rr), None)
-        target = target_z.lo if target_z else (entry + min_rr * (risk + cost) + cost)
+        target_z = next((z for z in aboves if rr_meets(net_rr(entry, stop, z.lo, 'LONG', cost_pct) or 0, min_rr)), None)
+        nearest = aboves[0].lo if aboves else None
+        target = target_z.lo if target_z else None
+        if target is None and not _no_level_no_trade(cfg):
+            target = entry + min_rr * (risk + cost) + cost   # legacy: a made-up target at the minimum R:R
     elif direction == 'SHORT':
-        near = [z for z in zones if z.lo >= price and (z.lo - price) <= snap]
-        entry_z = max(near, key=lambda z: z.strength, default=None)
-        entry = entry_z.lo if entry_z else price
+        if fixed_entry:
+            entry = price
+            entry_z = max((z for z in zones if _at(z)), key=lambda z: z.strength, default=None)
+        else:
+            near = [z for z in zones if z.lo >= price and (z.lo - price) <= snap]
+            entry_z = max(near, key=lambda z: z.strength, default=None)
+            entry = entry_z.lo if entry_z else price
         above = [z for z in zones if z.lo > entry + min_stop]
         stop_z = min(above, key=lambda z: z.lo, default=None)
         stop = (stop_z.hi + stop_buf) if stop_z else (entry + stop_atr)
         if stop < entry + min_stop:
             stop = entry + max(stop_atr, min_stop)
+        if far_stop is not None and far_stop > stop:
+            stop = far_stop
         risk = stop - entry
         belows = sorted((z for z in zones if z.hi < entry - min_stop), key=lambda z: -z.hi)
-        target_z = next((z for z in belows if (net_rr(entry, stop, z.hi, 'SHORT', cost_pct) or 0) >= min_rr), None)
-        target = target_z.hi if target_z else (entry - min_rr * (risk + cost) - cost)
+        target_z = next((z for z in belows if rr_meets(net_rr(entry, stop, z.hi, 'SHORT', cost_pct) or 0, min_rr)), None)
+        nearest = belows[0].hi if belows else None
+        target = target_z.hi if target_z else None
+        if target is None and not _no_level_no_trade(cfg):
+            target = entry - min_rr * (risk + cost) - cost
     else:
         return None
 
+    nearest_rr = net_rr(entry, stop, nearest, direction, cost_pct) if nearest is not None else None
+    if target is None:
+        # No real level ahead clears the minimum: no target, no trade. The caller reports why.
+        return TradePlan(direction=direction, entry=entry, stop=stop, targets=[], qty=0, rr=None, score=None,
+                         zones_used={'entry': entry_z, 'target': None}, nearest_target=nearest,
+                         nearest_rr=nearest_rr)
     rr = net_rr(entry, stop, target, direction, cost_pct)
+    # Plan sanity check (unchanged): a plan a float hair under the floor still EXISTS here (its target was
+    # built to meet the floor); whether it is TRADEABLE is the caller's `rr_meets` gate.
     if rr is None or rr < min_rr - 1e-6 or target <= 0:
         return None
     # Averaging: the next confluence between entry and stop (a pre-planned add on a deeper pullback).
@@ -455,7 +521,8 @@ def price_trade(direction: str, price: float, zones: list[ConfluenceZone], atr: 
         if adds:
             z = min(adds, key=lambda z: z.lo); avg = {'price': z.lo, 'zone_strength': z.strength}
     return TradePlan(direction=direction, entry=entry, stop=stop, targets=[target], qty=0, rr=rr,
-                     score=None, zones_used={'entry': entry_z, 'target': target_z}, avg_add=avg)
+                     score=None, zones_used={'entry': entry_z, 'target': target_z}, avg_add=avg,
+                     target_synthetic=target_z is None, nearest_target=nearest, nearest_rr=nearest_rr)
 
 
 def score_trade(plan: TradePlan, volume_conviction: float = 0.0, trend_align: float = 0.0,
@@ -517,30 +584,42 @@ def collect_levels(*, candles: list[Candle], prev_day: dict = None, or_high: flo
 
 def build_trade_plan(*, direction: str, price: float, candles: list[Candle], capital: float = 0.0,
                      risk_pct: float = 0.0, config: dict = None, volume_conviction: float = 0.0,
-                     trend_align: float = 0.0, confidence: float = 1.0, **level_inputs) -> Optional[TradePlan]:
-    """End-to-end: collect levels -> cluster -> price the trade -> score -> size. Returns a fully
-    priced TradePlan, or None when no valid confluence trade exists. Pure; the caller gates on
-    `enabled(config)`."""
+                     trend_align: float = 0.0, confidence: float = 1.0, fixed_entry: bool = False,
+                     **level_inputs) -> Optional[TradePlan]:
+    """End-to-end: collect levels -> cluster -> price the trade -> score -> size. Returns a fully priced
+    TradePlan; a plan with `targets == []` when no real level ahead clears the minimum reward:risk (no trade);
+    None when no plan can be made at all (ATR unknown). Pure; the caller gates on `enabled(config)`."""
     cfg = config or {}
     atr = _atr(candles)
     levels = collect_levels(candles=candles, config=cfg, **level_inputs)
     zones = build_zones(levels, atr, cfg)
-    plan = price_trade(direction, price, zones, atr, cfg)
-    if plan is None:
-        return None
-    # Sweep-aware stop (orb_stop_beyond_liquidity): widen the stop BEYOND the opposite OR boundary — the
-    # liquidity shelf where the crowd's breakout stops sit — so a sweep of the range that reverses doesn't
-    # take us out. Wider risk => lower R:R (some setups then fail the gate). rr is recomputed. Default OFF.
+    # Sweep-aware stop (orb_stop_beyond_liquidity; code default OFF when the key is absent, config.json ships it
+    # ON): the stop goes BEYOND the opposite OR boundary - the liquidity shelf where the crowd's breakout stops
+    # sit - so a sweep of the range that reverses doesn't take us out. Wider risk => lower R:R.
+    far = None
     if bool(cfg.get('orb_stop_beyond_liquidity', False)):
         or_hi, or_lo = level_inputs.get('or_high'), level_inputs.get('or_low')
         buf = (cfg.get('orb_struct_buffer_pct', 0.10) or 0.10) / 200.0
-        if direction == 'LONG' and or_lo and or_lo * (1 - buf) < plan.stop:
-            plan.stop = or_lo * (1 - buf)
-        elif direction == 'SHORT' and or_hi and or_hi * (1 + buf) > plan.stop:
-            plan.stop = or_hi * (1 + buf)
+        far = (or_lo * (1 - buf) if or_lo else None) if direction == 'LONG' else \
+              (or_hi * (1 + buf) if or_hi else None)
+    before = _stop_before_target(cfg)
+    plan = price_trade(direction, price, zones, atr, cfg, fixed_entry=fixed_entry,
+                       far_stop=far if before else None)
+    if plan is None:
+        return None
+    if far is not None and not before:
+        # LEGACY order (`orb_stop_before_target` = false): the target was chosen against the zone stop and is NOT
+        # re-chosen against this wider stop; rr is recomputed.
+        if (direction == 'LONG' and far < plan.stop) or (direction == 'SHORT' and far > plan.stop):
+            plan.stop = far
         if plan.targets:
             plan.rr = net_rr(plan.entry, plan.stop, plan.targets[0], direction,
                              cfg.get('estimated_roundtrip_cost_pct', 0.15))
+        if plan.nearest_target is not None:
+            plan.nearest_rr = net_rr(plan.entry, plan.stop, plan.nearest_target, direction,
+                                     cfg.get('estimated_roundtrip_cost_pct', 0.15))
+    if not plan.targets:
+        return plan                                  # no real level: no trade (nothing to score or size)
     plan.score = score_trade(plan, volume_conviction, trend_align, cfg)
     plan.qty = size_position(plan.entry, plan.stop, capital, risk_pct, confidence)
     return plan

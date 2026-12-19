@@ -21,24 +21,46 @@ def _r(v, n: int = 2):
         return None
 
 
+def _iso(v):
+    try:
+        return v.isoformat() if v is not None else None
+    except AttributeError:
+        return None
+
+
 def serialize_state(st) -> dict:
-    """The fields that DEFINE the engine's decision for a symbol — what a faithful resume must land on."""
-    op = st.opening
+    """The fields that DEFINE the engine's decision for a symbol - what a faithful resume must land on.
+
+    Read with getattr and defaults so a SymbolState that gains, renames or drops a field (the engine is
+    changed by other work streams) can never make the snapshot writer raise - a raise here used to be
+    swallowed by the tap and silently left the day with no snapshots. The DIFF_FIELDS below are the
+    contract; everything else is context for the drill-down."""
+    g = lambda name, default=None: getattr(st, name, default)
+    op = g('opening')
     return {
-        'state': st.state,
-        'side': st.side or '',
-        'confirmed_side': st.confirmed_side or '',
-        'entry': _r(st.entry), 'stop': _r(st.stop), 'target': _r(st.target), 'net_rr': _r(st.net_rr),
-        'or_high': _r(op.high) if op else None, 'or_low': _r(op.low) if op else None,
-        'confirmed_at': st.confirmed_at.isoformat() if st.confirmed_at else None,
-        'score': st.score,
+        'state': g('state', ''),
+        'side': g('side') or '',
+        'confirmed_side': g('confirmed_side') or '',
+        'entry': _r(g('entry')), 'stop': _r(g('stop')), 'target': _r(g('target')), 'net_rr': _r(g('net_rr')),
+        'or_high': _r(getattr(op, 'high', None)) if op else None,
+        'or_low': _r(getattr(op, 'low', None)) if op else None,
+        'confirmed_at': _iso(g('confirmed_at')),
+        'score': g('score'),
+        # context only (not diffed): why the stock is where it is, and what the retest bookkeeping holds
+        'reason': (g('reason') or '')[:240],
+        'rvol': _r(g('rvol')),
+        'provisional': bool(g('confirm_provisional') or g('retest_provisional')),
+        'gap_bars': len(g('gap_ts') or ()),
+        'held_bars': len(g('held_ts') or ()),
+        'invalidation_bars': len(g('invalidation_ts') or ()),
     }
 
 
 def snapshot_engine(engine, at: datetime) -> dict:
     """Full per-symbol decision state of a RadarEngine at `at` (serializable)."""
-    return {'at': at.isoformat(), 'session': str(getattr(engine, 'session', '')),
-            'states': {sym: serialize_state(st) for sym, st in engine.states.items()}}
+    with engine.lock:                      # a consistent picture: the feed thread mutates states meanwhile
+        states = {sym: serialize_state(st) for sym, st in list(engine.states.items())}
+    return {'at': at.isoformat(), 'session': str(getattr(engine, 'session', '')), 'states': states}
 
 
 def snapshot_dir(root, day) -> Path:
@@ -97,3 +119,29 @@ def diff_snapshot(replayed_states: dict, snap_states: dict) -> dict:
     total = len(syms)
     return {'clean': not diffs, 'exact': exact, 'total': total,
             'match_ratio': (exact / total) if total else 1.0, 'diffs': diffs}
+
+
+def state_trail(root, day, symbol: str, scanner_id: str | None = None, limit: int = 400) -> list:
+    """One stock's decision state across the day's snapshots, collapsed to the moments it CHANGED (P3
+    drill-down). Each item: {'at', 'state', 'side', 'entry', 'stop', 'target', 'reason', ...}. Unreadable
+    snapshot files are skipped; snapshots taken outside the session (a scanner left up overnight) are
+    ignored. Read-only; never raises on bad files."""
+    out, last = [], None
+    keys = ('state', 'side', 'confirmed_side', 'entry', 'stop', 'target', 'or_high', 'or_low', 'provisional')
+    for p in list_snapshots(root, str(day), scanner_id):
+        hhmmss = p.stem.split('_')[0]
+        if not ('091500' <= hhmmss <= '160000'):
+            continue
+        try:
+            snap = read_snapshot(p)
+        except (OSError, ValueError):
+            continue
+        row = (snap.get('states') or {}).get(symbol)
+        if row is None:
+            continue
+        key = tuple(row.get(k) for k in keys)
+        if key != last:
+            out.append({'at': snap.get('at'), **{k: row.get(k) for k in keys},
+                        'reason': row.get('reason'), 'rvol': row.get('rvol'), 'score': row.get('score')})
+            last = key
+    return out[-limit:]

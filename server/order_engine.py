@@ -17,7 +17,7 @@ from math import floor
 
 from sqlalchemy.orm import Session
 
-from . import scanners, watchpins, exit_engine
+from . import scanners, watchpins, exit_engine, decision_log
 from radar.control import user_settings
 from .models import EngineLease, Order, User
 
@@ -71,9 +71,10 @@ def mark_closed(order: Order, exit_price: float, note: str | None = None,
         order.note = note
     _ABSORB_MISMATCH.pop(getattr(order, 'id', None), None)   # no exit of this row is pending any more
     _REDRIVE_AT.pop(getattr(order, 'id', None), None)
+    decision_log.on_exit(order)        # pure recording; never raises (server/decision_log.py)
 
 
-def _entry_triggered(order: Order, px: float) -> bool:
+def _entry_triggered(order: Order, px: float, through: bool = False) -> bool:
     """LIMIT entry (option B): fill ONLY when the market reaches the entry LEVEL from the correct side,
     at that level — never by chasing a price that has already run past it.
 
@@ -81,10 +82,35 @@ def _entry_triggered(order: Order, px: float) -> bool:
     This is what the real market does: you cannot buy below / sell above your limit, and once price has
     blown past the level you simply don't get the stale level — you cannot short at 1924 when the market
     is already 1919. If the level is never reached, the order rests unfilled (a missed entry — the honest
-    outcome of a limit you didn't get), rather than chasing CMP."""
+    outcome of a limit you didn't get), rather than chasing CMP.
+    `through`: the price must trade THROUGH the level (strictly below a buy limit / above a sell limit) - a print
+    exactly at the level does not prove a resting order there was filled (others queue ahead of it)."""
+    if through:
+        return px < order.entry if order.side == 'LONG' else px > order.entry
     if order.side == 'LONG':
         return px <= order.entry
     return px >= order.entry
+
+
+def _orb_limit(order: Order) -> bool:
+    """An ORB auto entry placed as a LIMIT at its ticket entry (the OR edge: owner decision 2026-12-19)."""
+    return getattr(order, 'source', None) == 'auto' and (getattr(order, 'order_type', None) or '') == 'limit'
+
+
+def _orb_limit_rules(cfg: dict) -> bool:
+    """The 2026-12-19 ORB order rules are on (key `orb_entry_limit_at_level`): tickets are limits at the OR edge."""
+    return bool((cfg or {}).get('orb_entry_limit_at_level', True))
+
+
+def _orb_entry_cutoff_on(cfg: dict) -> bool:
+    """Unfilled / unconfirmed ORB tickets end at the user's new-trade cutoff (key `orb_limit_expire_at_entry_cutoff`)."""
+    return bool((cfg or {}).get('orb_limit_expire_at_entry_cutoff', True))
+
+
+def _orb_order_type(cfg: dict) -> str:
+    """How an ORB auto ticket is sent: a LIMIT at the ticket entry (default; key `orb_entry_limit_at_level`), never
+    a market order that chases a price that has left. 'market' only with the key off (the old behaviour)."""
+    return 'limit' if bool((cfg or {}).get('orb_entry_limit_at_level', True)) else 'market'
 
 
 def _exit_hit(order: Order, px: float):
@@ -171,7 +197,8 @@ def _fy_symbol(sym: str) -> str:
 def _parity_ctx(db: Session, user: User, cfg: dict):
     """Per-user context shared by both auto strategies' pre-entry gates:
       - (app_id, token): the user's own-broker credentials for the real margin check;
-      - committed: ₹ margin already reserved by their open/pending paper auto positions this session;
+      - committed: ₹ margin already blocked on their open and working rows (see committed_margin: every row
+        that recorded one, live or paper, auto or placed from the app's form);
       - blocked_manual: bare symbols the user MANUALLY exited today (re-entry blocked so the bot
         doesn't fight the trader's override).
     Returns None when the margin gate is ON but we can't read the user's broker — the caller then
@@ -193,9 +220,12 @@ def _parity_ctx(db: Session, user: User, cfg: dict):
     blocked_manual: set[str] = set()
     if bool(cfg.get('block_reentry_after_manual_exit', True)):
         today = now_ist().date()
+        # only the book the entries will be written to (_place_auto_order's test): a manual exit in practice or in
+        # the other mode does not block a real re-entry
+        bmode, bsim = _book(user, 'live' if (_is_live(user) and app_id and token) else 'paper')
         for mo in db.query(Order).filter(
-                Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
-                Order.status == 'closed', Order.exit_reason == 'manual').all():
+                Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')), Order.sim == bsim,
+                Order.mode == bmode, Order.status == 'closed', Order.exit_reason == 'manual').all():
             if mo.closed_at and mo.closed_at.replace(tzinfo=_tz.utc).astimezone(IST).date() == today:
                 blocked_manual.add(watchpins.bare(mo.symbol))
     # Owner's rule (2026-12-16): never ENTER a stock where the account holds a manual (non-app) intraday
@@ -368,7 +398,7 @@ def _cap_qty(qty: int, entry: float, capital: float, cfg: dict) -> int:
 
 def _gate_entry(cfg: dict, *, app_id, token, side, fy_symbol, qty, entry, turnover_cr,
                 committed: float, paper_capital: float | None = None, margin_cap: float | None = None,
-                broker_avail: bool = False):
+                broker_avail: bool = False, why: dict | None = None):
     """All pre-placement parity gates for ONE candidate. Returns the ₹ margin to reserve for it
     (0.0 when the margin gate is off), or None to SKIP the entry.
     Gates: liquidity sanity (notional vs daily turnover), margin fundability, and the intraday-leverage
@@ -379,34 +409,81 @@ def _gate_entry(cfg: dict, *, app_id, token, side, fy_symbol, qty, entry, turnov
     balance is irrelevant to paper and is often ₹0 for a data/unfunded FYERS login, which would
     (wrongly) block every paper entry. The margin REQUIREMENT and the leverage still come from the real
     FYERS margin API, so sizing stays realistic — a position still can't exceed what the paper capital
-    can margin. Falls back to the broker's available balance only when no paper_capital is supplied."""
+    can margin. Falls back to the broker's available balance only when no paper_capital is supplied.
+
+    `why` (optional dict): on a skip, why['code'] names the gate that refused - 'too_large' (turnover),
+    'margin_unreadable' (FYERS's margin figure could not be read), 'no_leverage' (below the leverage floor) or
+    'margin' (not enough) - so the verdict shown to the user states the real reason. Recording only."""
+    def no(code):
+        if why is not None:
+            why['code'] = code
+        return None
     cap_pct = float(cfg.get('fill_max_pct_daily_turnover', 0) or 0)
     if cap_pct > 0 and turnover_cr and (qty * entry / 1e7) > cap_pct / 100.0 * float(turnover_cr):
-        return None
+        return no('too_large')
     if not bool(cfg.get('paper_margin_gate', True)):
         return 0.0
     from . import broker_orders
     try:
         mg = broker_orders.fetch_order_margin(app_id, token, symbol=fy_symbol, qty=qty, side=side)
     except Exception:
-        return None
+        return no('margin_unreadable')
     lev = _intraday_leverage(qty * entry, mg['margin_total'])
     if lev is not None and lev < float(cfg.get('intraday_leverage_floor', 1.0) or 1.0):
-        return None
+        return no('no_leverage')
     if broker_avail:
         # LIVE: the order must also fit what FYERS says is available RIGHT NOW (manual trades in the same account
         # use it too). The margin reply carries it, so this costs no extra call.
         try:
             if float(mg['margin_total']) > float(mg.get('margin_avail') or 0):
-                return None
+                return no('margin')
         except (TypeError, ValueError):
-            return None
+            return no('margin_unreadable')
     avail = float(paper_capital) if paper_capital is not None else mg['margin_avail']
     if margin_cap is not None:   # point 3: cap CUMULATIVE margin blocked at pct% of broker funds (live)
         avail = min(avail, float(margin_cap))
     if not _fundable(mg['margin_total'], avail, committed):
-        return None
+        return no('margin_unreadable' if mg.get('margin_total') is None or avail is None else 'margin')
     return mg['margin_total']
+
+
+def _gate_refusal(cfg: dict, why: dict) -> tuple:
+    """(verdict code, text) for an entry `_gate_entry` refused - the gate that actually refused it."""
+    code = (why or {}).get('code') or 'margin'
+    if code == 'too_large':
+        return code, ('The order is too large for this stock: it would be more than '
+                      f"{float(cfg.get('fill_max_pct_daily_turnover', 0) or 0):g}% of its daily turnover.")
+    if code == 'margin_unreadable':
+        return code, ('The margin FYERS needs for this trade could not be read just now, so it was not placed '
+                      '(it is checked again on the next pass).')
+    if code == 'no_leverage':
+        return code, ('FYERS gives this stock less than '
+                      f"{float(cfg.get('intraday_leverage_floor', 1.0) or 1.0):g}x intraday leverage, so it is not "
+                      'traded intraday.')
+    return 'margin', 'Not enough free capital for the margin this trade needs.'
+
+
+def _not_placed_why(u, sym: str, o) -> str:
+    """Text for an order that did not go out. Never points the user to a row that does not exist."""
+    import time as _time
+    if o is not None:                                   # a row exists: the broker refused it
+        return 'FYERS rejected the order (the rejected order and its reason are on the Trades page).'
+    if _time.time() - _ENTRY_COOLDOWN.get((u.id, sym), 0) < _ENTRY_COOLDOWN_SECONDS:
+        return (f'FYERS refused an order for this stock in the last {_ENTRY_COOLDOWN_SECONDS // 60} minutes, so it '
+                'is not sent again yet.')
+    return ('The order was not sent (the connection to FYERS was not available at that moment); no order was '
+            'created. The signal is looked at again on the next pass.')
+
+
+def _size_why(capital_eff, risk_pct, risked_qty: int) -> str:
+    """Text for a trade that sizes to less than one share: the real reason, not always "risk too small"."""
+    if not (capital_eff and capital_eff > 0):
+        return "Your trading capital for today is ₹0 (after today's booked losses), so no trade can be sized."
+    if not (risk_pct and risk_pct > 0):
+        return 'Your risk per trade is set to 0%, so no trade can be sized.'
+    if risked_qty >= 1:
+        return 'One share of this stock costs more than the largest position your capital allows.'
+    return 'Your risk per trade is too small to buy even one share at this stop distance.'
 
 
 def _manage_open_paper(order: Order, px: float, cfg: dict, now_ist_dt) -> bool:
@@ -479,7 +556,14 @@ def process_paper(order: Order, px: float, cfg: dict | None = None, now_ist_dt=N
         return False
     slip = (cfg or {}).get('paper_slippage_bps', 0)
     if order.status == 'pending':
-        if _entry_triggered(order, px):
+        # An ORB limit at the OR edge fills in paper only when the price trades THROUGH it (key
+        # `paper_orb_limit_fill_through`, default on): a touch is not proof a resting order there was filled.
+        through = _orb_limit(order) and bool((cfg or {}).get('paper_orb_limit_fill_through', True))
+        # PAPER vs LIVE (known, not modelled): paper fills the WHOLE quantity once the price trades through. Live, a
+        # limit can fill in part (the row then follows FYERS's filled quantity, and an unfilled rest is cancelled at
+        # the cutoff). Paper sees only the last traded price - no volume traded at the level - so there is no
+        # evidence to size a partial fill from; a full fill is the only honest choice here.
+        if _entry_triggered(order, px, through=through):
             order.status = 'open'
             # A resting LIMIT fills AT its price (or better) — you don't cross the spread to get in — so
             # the fill is the entry level, with no adverse entry slippage. (Exit/stop slippage still
@@ -488,6 +572,7 @@ def process_paper(order: Order, px: float, cfg: dict | None = None, now_ist_dt=N
             order.filled_at = datetime.utcnow()
             if order.init_stop is None:
                 order.init_stop = order.stop   # capture the ORIGINAL stop for 1R math
+            decision_log.on_fill(order)        # pure recording; never raises
             return True
         return False
     if order.status == 'open':
@@ -521,20 +606,58 @@ def _price_map(db: Session, user: User) -> dict:
     return out
 
 
-def _trades_today(db: Session, user_id: int, sym: str, today: str) -> int:
-    """Count of auto trades for this symbol ENTERED today (any direction, both auto sources).
+# Fallbacks used only when config.json carries no value. They must equal config.json's own values
+# (tests/test_entries_audit.py checks it), so a missing key can never change behaviour.
+_DEFAULT_SQUARE_OFF = '15:00'
+_DEFAULT_MAX_TRADES_PER_SYMBOL = 2
+# Rows the app itself opened: the two auto strategies and orders placed from the app's own form ('manual') or
+# from the radar's place-order button ('signal').
+_APP_SOURCES = ('auto', 'auto_smc', 'manual', 'signal')
+# FYERS squares intraday positions off by itself from 15:20, so the app's own square-off is never later than this.
+_LATEST_SQUARE_OFF = '15:19'
+_ENTERED_STATES = ('open', 'closed')          # an order that filled, at least partly (see _resolve_entry)
 
-    Replaces the old one-per-symbol/day guard. The re-entry model allows multiple, BOTH-DIRECTION
-    trades per symbol across the day up to `max_trades_per_symbol` (the trader scalps the swing —
-    see docs §2.8). Concurrency is capped separately to 1 by the live held-position set at each call
-    site, so this only limits total re-entries, not simultaneous stacking."""
+
+def _book(user, mode: str | None = None) -> tuple:
+    """(mode, sim) of the book the user is trading now: live rows for a live account, paper rows otherwise
+    (as _day_pnl), and the practice-simulation rows (sim=1) while the user is in practice, the real rows (sim=0)
+    otherwise. (_day_pnl itself always reads sim=0: the loss limit is real money only.) Limits count this book
+    alone: a practice loss or a paper position must never use up a real limit (or the reverse). `mode`, when
+    given, overrides the live/paper choice: the entry passes give the mode the order they write will carry."""
+    return (mode or ('live' if _is_live(user) else 'paper')), (1 if getattr(user, 'sim_enabled', 0) else 0)
+
+
+def _trades_today(db: Session, user_id: int, sym: str, today: str, mode: str | None = None) -> int:
+    """Count of auto trades for this symbol today in the book being traded (any direction, both auto sources):
+    orders that ENTERED (filled at least partly) plus orders the broker REJECTED - so a stock the broker keeps
+    rejecting stops being re-sent once the limit is reached, as before the 2026-12-18 audit. A ticket that was
+    skipped, withdrawn or expired, and an order cancelled unfilled, are not trades and use up nothing.
+
+    The re-entry model allows multiple, BOTH-DIRECTION trades per symbol across the day up to
+    `max_trades_per_symbol` (config.json: 2). Concurrency is capped separately to 1 by the held-position set
+    at each call site, so this only limits total re-entries, not simultaneous stacking."""
     from datetime import timezone as _tz
     from radar.utils import IST
+    u = db.get(User, user_id)
+    bmode, bsim = _book(u, mode) if u is not None else ((mode or 'paper'), 0)
     rows = (db.query(Order).filter(Order.user_id == user_id, Order.symbol == sym,
-                                   Order.source.in_(('auto', 'auto_smc')))
+                                   Order.source.in_(('auto', 'auto_smc')),
+                                   Order.status.in_(_ENTERED_STATES + ('rejected',)),
+                                   Order.sim == bsim, Order.mode == bmode)
             .order_by(Order.created_at.desc()).limit(25).all())
     return sum(1 for o in rows if o.created_at and
                o.created_at.replace(tzinfo=_tz.utc).astimezone(IST).date().isoformat() == today)
+
+
+def _trading_times(sdata: dict, cfg: dict) -> tuple:
+    """(new-trade cutoff, square-off time) in force for the user, as HH:MM, clamped where they are read: the
+    square-off is never after 15:19 (FYERS closes intraday positions itself from 15:20) and the cutoff never
+    after the square-off. Settings saved before those checks existed, or a user value mixed with a global one,
+    can then never open an entry that is squared off at once."""
+    square = str(sdata.get('square_off_time', cfg.get('square_off_time', _DEFAULT_SQUARE_OFF)) or _DEFAULT_SQUARE_OFF)
+    square = min(square, _LATEST_SQUARE_OFF)
+    cutoff = str(sdata.get('new_trade_cutoff', cfg.get('new_trade_cutoff', '14:30')) or '14:30')
+    return min(cutoff, square), square
 
 
 def _entries_cut_off(sdata: dict, cfg: dict, *, sim: bool) -> bool:
@@ -546,8 +669,7 @@ def _entries_cut_off(sdata: dict, cfg: dict, *, sim: bool) -> bool:
     if sim:
         return False
     from radar.utils import now_ist
-    cutoff = str(sdata.get('new_trade_cutoff', cfg.get('new_trade_cutoff', '14:30')) or '14:30')
-    return now_ist().strftime('%H:%M') >= cutoff
+    return now_ist().strftime('%H:%M') >= _trading_times(sdata, cfg)[0]
 
 
 def _in_no_entry_window(sdata: dict, cfg: dict, *, sim: bool) -> bool:
@@ -578,6 +700,28 @@ def _before_session_open(sdata: dict, cfg: dict, *, sim: bool) -> bool:
     from radar.utils import now_ist
     open_hhmm = str(cfg.get('open_range_start', '09:15') or '09:15')
     return now_ist().strftime('%H:%M') < open_hhmm
+
+
+def _entry_hours_why(sdata: dict, cfg: dict, *, sim: bool, smc: bool = False):
+    """None when new entries may be opened now, else the sentence naming the rule that stops them (with the
+    actual times): before the open, SMC's 10:00 start, ORB's midday no-entry window, or the new-trade cutoff."""
+    if sim:
+        return None
+    from radar.utils import now_ist
+    now = now_ist().strftime('%H:%M')
+    if _before_session_open(sdata, cfg, sim=sim):
+        return (f"The market's regular session has not opened yet: new trades are opened from "
+                f"{str(cfg.get('open_range_start', '09:15') or '09:15')} (it is {now}).")
+    if smc and _before_smc_settle(sdata, cfg, sim=sim):
+        return f'SMC opens no trade before {_SMC_OPEN_SETTLE} (it is {now}).'
+    if not smc and _in_no_entry_window(sdata, cfg, sim=sim):
+        return ('Inside the midday no-entry window for ORB ('
+                f"{sdata.get('orb_no_entry_start', cfg.get('orb_no_entry_start', ''))} to "
+                f"{sdata.get('orb_no_entry_end', cfg.get('orb_no_entry_end', ''))}): no new ORB trade is opened "
+                f'in it (it is {now}).')
+    if _entries_cut_off(sdata, cfg, sim=sim):
+        return f'After your new-trade cutoff: new entries stop at {_trading_times(sdata, cfg)[0]} (it is {now}).'
+    return None
 
 
 # SMC order guards (fixed, not settings): no SMC entry before the open has settled, and at most this many
@@ -622,6 +766,110 @@ def _smc_after_structure_break(opp: dict, side: str, today: str, *, sim: bool) -
         return True
     when = str(b.get('time') or '')
     return when[:10] == today and when[11:16] >= _SMC_BREAK_FROM
+
+
+_SMC_STOP_LABELS = {'order_block': 'OB stop', 'sweep': 'sweep-wick stop', 'structure': 'structure stop',
+                    'atr': 'ATR stop', 'atr_floor': 'daily-ATR floor stop', 'liquidity': 'beyond-liquidity stop'}
+
+
+def _smc_stop_label(plan: dict, cfg: dict) -> str:
+    """The order note's stop label: what ACTUALLY set the plan's stop (`stop_source`), e.g. 'daily-ATR floor
+    stop (OB at 99.5)' - not a guess from the trigger. Plans without `stop_source` keep the previous label."""
+    src = (plan or {}).get('stop_source')
+    if src in _SMC_STOP_LABELS:
+        label = _SMC_STOP_LABELS[src]
+        basis, level = plan.get('stop_basis'), plan.get('stop_level')
+        if basis and basis != src and level is not None:
+            label += f" ({ {'order_block': 'OB', 'sweep': 'sweep wick', 'structure': 'swing'}.get(basis, basis)} at {level})"
+        return label
+    return ('OB stop' if (plan or {}).get('in_fresh_ob')
+            else 'structure stop' if str(cfg.get('smc_stop_mode', 'ob_atr')) == 'structure' else 'ATR stop')
+
+
+def _smc_price_stale(opp: dict, cfg: dict):
+    """Per-stock freshness (audit S-B7, `smc_require_fresh_price`, default ON): the SMC plan is priced on the
+    stock's last tick; a market order must not be sent off a price older than `market_feed_stale_seconds`
+    (the stock stopped ticking, or the radar row is left over). Fails CLOSED: a row without a readable,
+    timezone-aware price time, or one more than 2 s in the future (beyond clock skew), is treated as stale.
+    Returns the reason, or None when fresh."""
+    if not bool(cfg.get('smc_require_fresh_price', True)):
+        return None
+    pt = (opp or {}).get('price_time')
+    if not pt:
+        return 'The setup carries no price time, so it cannot be shown to be current.'
+    try:
+        from datetime import datetime as _dt
+        from radar.utils import now_ist
+        t = _dt.fromisoformat(str(pt))
+        if t.tzinfo is None:
+            return 'The setup\'s price time has no time zone, so it cannot be shown to be current.'
+        age = (now_ist() - t).total_seconds()
+    except (TypeError, ValueError):
+        return 'The setup\'s price time is unreadable, so it cannot be shown to be current.'
+    if age < -2:
+        return f'The setup\'s price time is {int(-age)} s in the future (clock mismatch): not trusted.'
+    limit = float(cfg.get('market_feed_stale_seconds', 30) or 30)
+    if age > limit:
+        return f'The last price of this stock is {int(age)} s old (more than {limit:g} s): the setup is not current.'
+    return None
+
+
+def _smc_rr_now_why(side: str, price, stop, target, cfg: dict, check_rr: bool = True):
+    """The SMC ticket re-checked at the price it will actually be filled near (`price`: the live price at
+    placement / confirmation): the stop must be on the loss side and the target on the profit side of that
+    price, and the net reward:risk there (round-trip cost `estimated_roundtrip_cost_pct`, as the plan's) must
+    still be >= `smc_min_net_reward_risk` (2.0). A plan priced on a tick seconds earlier is not enough - a
+    market order is filled at the price of the moment. Returns the reason, or None when it still holds."""
+    try:
+        px, st_ = float(price), float(stop)
+        tg = None if target is None else float(target)      # a let-run ticket has no target: stop side only
+    except (TypeError, ValueError):
+        return 'The live price, stop or target is not available, so reward-to-risk cannot be checked now.'
+    if px <= 0:
+        return 'No live price, so reward-to-risk cannot be checked now.'
+    d = 1 if side == 'LONG' else -1
+    if (px - st_) * d <= 0:
+        return f'The price {px:g} is already at or beyond the stop {st_:g}.'
+    if tg is None:
+        return None
+    if (tg - px) * d <= 0:
+        return f'The price {px:g} is already at or beyond the target {tg:g}.'
+    if not check_rr:
+        return None
+    min_rr = float(cfg.get('smc_min_net_reward_risk', 2.0) or 2.0)
+    cost = px * float(cfg.get('estimated_roundtrip_cost_pct', 0.15) or 0.0) / 100.0
+    rr = (abs(tg - px) - cost) / abs(px - st_)
+    if rr < min_rr:
+        return (f'At the current price {px:g} the net reward-to-risk is {rr:.2f}, below the minimum of {min_rr:g} '
+                f'(stop {st_:g}, target {tg:g}).')
+    return None
+
+
+def _smc_confirm_why(db, user, o, cfg: dict):
+    """SEMI Confirm of an SMC ticket: the same checks the auto entry makes at placement, made NOW on the ticket as
+    it stands (the owner may have edited its stop / quantity): the stock's SMC price is current
+    (`_smc_price_stale`, not in a practice simulation) and the ticket's net reward:risk at the live price is still
+    >= smc_min_net_reward_risk with the stop / target on the right sides (`_smc_rr_now_why`). Returns the
+    reason to refuse (the ticket is kept: confirm again or edit it), or None."""
+    if o.source != 'auto_smc' or not bool(cfg.get('smc_recheck_rr_at_placement', True)):
+        return None
+    sym = watchpins.bare(o.symbol)
+    try:
+        rows = {watchpins.bare(x.get('symbol') or ''): x for x in ((scanners.smc_state(db, user) or {}).get('opportunities') or [])}
+    except Exception:
+        rows = {}
+    x = rows.get(sym)
+    if x is None:
+        return 'the SMC setup could not be read to re-check its price'
+    if not user.sim_enabled:
+        why = _smc_price_stale(x, cfg)
+        if why:
+            return why.rstrip('.')
+    px = _price_map(db, user).get(sym) or x.get('price')
+    enforce = bool((user_settings(user.settings.data if user.settings else None) or {}).get(
+        'smc_enforce_min_rr', cfg.get('smc_enforce_min_rr', True)))
+    why = _smc_rr_now_why(o.side, px, o.stop, o.target, cfg, check_rr=enforce)
+    return why.rstrip('.') if why else None
 
 
 def _smc_dyn_target(opp: dict, side: str, ref: float):
@@ -1075,7 +1323,8 @@ _UNCONFIRMED_GRACE_SECONDS = 90
 
 
 def _place_auto_order(db: Session, u: User, *, symbol, side, qty, entry, stop, target, order_type,
-                      source, margin_used, note, sdata, cfg, app_id=None, token=None, exec_mode='auto'):
+                      source, margin_used, note, sdata, cfg, app_id=None, token=None, exec_mode='auto',
+                      signal=None, account=None):
     """The ONE bridge from an auto signal to an order. By exec_mode:
       * 'auto' — fire now: a REAL FYERS order when the user opted into live auto AND has a live broker with
         a fresh token; else a PAPER (simulated) order. Paper behaviour is byte-for-byte unchanged.
@@ -1085,7 +1334,8 @@ def _place_auto_order(db: Session, u: User, *, symbol, side, qty, entry, stop, t
     no-stop live order is refused. The row is added+flushed before the broker call so the broker id is
     recorded on it (the reconciliation anchor). Returns the Order; a live rejection marks status='rejected'.
     LIVE vs paper is decided solely by the user's own `trading_mode` (the existing paper|live switch) —
-    there is no separate opt-in flag."""
+    there is no separate opt-in flag.
+    `signal` (the radar row / SMC opportunity) and `account` are used ONLY by the decision log."""
     live = (getattr(u, 'trading_mode', 'paper') == 'live'
             and bool(app_id) and bool(token) and not u.sim_enabled)
     if live and not stop:
@@ -1145,6 +1395,7 @@ def _place_auto_order(db: Session, u: User, *, symbol, side, qty, entry, stop, t
                 target=target, strategy=('SMC' if source == 'auto_smc' else 'ORB'))
         except Exception:
             pass
+    decision_log.ticket_shown(db, u, o, exec_mode, signal, account)   # pure recording; never raises
     return o
 
 
@@ -1170,6 +1421,14 @@ def _broker_intraday(db: Session, user: User) -> dict | None:
         return None
 
 
+def _snap_taken_at(snap: dict) -> datetime:
+    """When a broker snapshot was taken, on the SAME clock as the rows' datetime.utcnow() stamps. The snapshot carries
+    a time.time() stamp; only its AGE is taken from that clock, so the comparison never mixes the two clocks."""
+    import time as _t
+    from datetime import timedelta as _td
+    return datetime.utcnow() - _td(seconds=max(0.0, _t.time() - float(snap.get('ts'))))
+
+
 def _manual_positions(db: Session, user: User, snap: dict | None = None) -> dict:
     """{bare symbol: shares} of INTRADAY positions at FYERS that are not the app's own (+ long, - short): the
     broker's net quantity minus the app's open live quantity in that stock. A stock whose app entry is still in
@@ -1183,7 +1442,7 @@ def _manual_positions(db: Session, user: User, snap: dict | None = None) -> dict
     if eq_net is None:
         return {}                     # an older cached snapshot without the cash-equity view: unknown
     try:
-        taken = datetime.utcfromtimestamp(float(snap.get('ts'))) - _td(seconds=_BROKER_SNAP_LAG_SECONDS)
+        taken = _snap_taken_at(snap) - _td(seconds=_BROKER_SNAP_LAG_SECONDS)
     except (TypeError, ValueError):
         return {}
     from datetime import timezone as _tz
@@ -1199,6 +1458,14 @@ def _manual_positions(db: Session, user: User, snap: dict | None = None) -> dict
         if o.status == 'closed':
             if o.closed_at and o.closed_at > taken:
                 unsure.add(sym)
+            continue
+        if o.status == 'pending' and _orb_limit(o) and not o.filled_at and not o.exit_order_id \
+                and o.id in _ORB_UNFILLED_SEEN:
+            # A RESTING ORB limit the latest order-book read showed working with no fill: not "in flight" - a hand
+            # position beside it must be seen (counted, its limit cancelled, then adopted). A fill of the limit
+            # newer than that book read can only make this pass over-count the hand shares; the next book read
+            # shows the fill (the stamp goes), and nothing is adopted while the limit row is pending
+            # (_cancel_orb_limits_beside_hand), so such a fill is never taken for the owner's shares.
             continue
         if o.status == 'pending' or (o.filled_at and o.filled_at > taken) or o.exit_order_id:
             unsure.add(sym)           # entry or exit in flight, or newer than the read
@@ -1235,13 +1502,16 @@ def _broker_day_pnl(db: Session, user: User) -> float | None:
         return None
 
 
-def _slots_left(db: Session, user: User, sdata: dict, cfg: dict):
-    """How many more auto positions the user's 'max open positions' allows right now, counting every auto
-    order that is open, pending or awaiting confirmation. None when no limit is set."""
+def _slots_left(db: Session, user: User, sdata: dict, cfg: dict, mode: str | None = None):
+    """How many more positions the user's 'max open positions' allows right now, counting every order of the
+    app (auto, or placed from the app's form) that is open, pending or awaiting confirmation in the book being
+    traded, plus the positions held in FYERS outside the app. None when no limit is set."""
     n = int(sdata.get('max_concurrent_positions', cfg.get('max_concurrent_positions', 0)) or 0)
     if n <= 0:
         return None
-    held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
+    bmode, bsim = _book(user, mode)
+    held = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(_APP_SOURCES),
+                                  Order.sim == bsim, Order.mode == bmode,
                                   Order.status.in_(_HELD_STATES)).count()
     held += len(_manual_positions(db, user))          # owner: manual intraday positions count too (live)
     held += len(_fyers_held(db, user))                # ...also once adopted as platform rows (one book)
@@ -1254,29 +1524,47 @@ def _no_slot(bag, uid, strategy, sym, side, sdata, cfg) -> None:
              f'Your limit of {n} open positions is reached (counting orders still being filled).')
 
 
-def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: float, pm: dict):
-    """Gather account state from the DB and apply `_account_decision`. Returns (block, reason, flatten)."""
+def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: float, pm: dict, *,
+                  for_confirm: bool = False, mode: str | None = None):
+    """Gather account state from the DB and apply `_account_decision`. Returns (block, reason, flatten).
+
+    Only the book being traded counts (`_book`: never practice-simulation rows against a real account, never
+    the other mode's rows), as in `_day_pnl`.
+    `for_confirm`: the check made when the user taps Confirm on a semi ticket. A ticket still waiting for a
+    Confirm is not a position and not a trade yet, so there it uses no position slot and is not a trade of the
+    day: with N tickets waiting and a limit of N each can be confirmed in turn, and the next is refused once
+    the confirmed (pending/open) ones fill the limit. For the engine's own pass they DO count, so it never
+    prepares more tickets than the user could confirm."""
     from radar.utils import now_ist
 
     def g(k, d=0):
         return sdata.get(k, cfg.get(k, d))
     today = now_ist().date()
     auto_src = ('auto', 'auto_smc')
+    bmode, bsim = _book(user, mode)
+    mine = (Order.user_id == user.id, Order.sim == bsim, Order.mode == bmode)
     # Positions held or on their way (placed but not filled, or waiting for the user's Confirm) all count:
     # otherwise one pass could place several orders that are still 'pending' and blow through the limit.
-    open_orders = db.query(Order).filter(Order.user_id == user.id, Order.source.in_(auto_src),
-                                         Order.status.in_(_HELD_STATES)).all()
-    opened_today = sum(1 for o in db.query(Order).filter(Order.user_id == user.id,
-                       Order.source.in_(auto_src)).all() if _ist_date(o.created_at) == today)
-    closed_today = sorted((o for o in db.query(Order).filter(Order.user_id == user.id,
-                           Order.source.in_(auto_src), Order.status == 'closed').all()
+    # Orders placed from the app's own form count like the auto ones.
+    waiting = () if for_confirm else ('awaiting',)
+    open_orders = db.query(Order).filter(*mine, Order.source.in_(_APP_SOURCES),
+                                         Order.status.in_(('open', 'pending') + waiting)).all()
+    # Trades of the day: orders that ENTERED (filled), plus those still on their way. Never an order the
+    # broker rejected, a skipped / withdrawn / expired ticket, or an order cancelled unfilled.
+    opened_today = sum(1 for o in db.query(Order).filter(
+        *mine, Order.source.in_(auto_src), Order.status.in_(_ENTERED_STATES + ('pending',) + waiting)).all()
+        if _ist_date(o.created_at) == today)
+    closed_today = sorted((o for o in db.query(Order).filter(*mine, Order.source.in_(auto_src),
+                                                             Order.status == 'closed').all()
                            if _ist_date(o.closed_at) == today and o.pnl is not None),
                           key=lambda o: o.closed_at)
     loss_pct = float(g('daily_max_loss_pct', 0) or 0)
     if loss_pct <= 0:   # rows saved when 0 meant "off": the kill switch is not optional
         loss_pct = float(cfg.get('daily_max_loss_pct', 0) or 0) or 3.0
-    return _account_decision(
-        halted=bool(g('trading_halted', False)),
+    # A GLOBAL halt (config.json) stops everyone: a user's own switch being off must not override it.
+    own_halt, global_halt = bool(sdata.get('trading_halted', False)), bool(cfg.get('trading_halted', False))
+    block, reason, flatten = _account_decision(
+        halted=own_halt or global_halt,
         day_pnl=_day_pnl(db, user, pm, (-(loss_pct / 100.0) * capital) if (capital or 0) > 0 else None)
         if loss_pct > 0 else 0.0,
         capital=capital or 0.0, loss_pct=loss_pct,
@@ -1284,6 +1572,9 @@ def _account_gate(db: Session, user: User, sdata: dict, cfg: dict, capital: floa
         max_concurrent=int(g('max_concurrent_positions', 0) or 0),
         opened_today=opened_today, max_trades=int(g('max_trades_per_day', 0) or 0),
         recent_pnls=[o.pnl or 0.0 for o in closed_today], pause_after=int(g('consecutive_loss_pause', 0) or 0))
+    if block and global_halt and not own_halt and reason.startswith('trading halted'):
+        reason = 'trading halted for all accounts by the administrator'
+    return block, reason, flatten
 
 
 def _cancel_live_entry(app_id, token, o: Order) -> None:
@@ -1298,10 +1589,10 @@ def _cancel_live_entry(app_id, token, o: Order) -> None:
 
 
 def _flatten_user_live(db: Session, user: User, reason: str) -> int:
-    """Kill switch (daily loss): exit every open LIVE auto position and cancel every working LIVE auto
-    entry AT THE BROKER. Rows close only when the broker confirms the fill (with the real price, so the
-    day's loss stays on the books and the kill switch stays tripped). Called every pass while the breach
-    lasts, so anything that failed is retried."""
+    """Kill switch (daily loss): exit every open LIVE position of the user and cancel every working LIVE
+    entry AT THE BROKER (every source: auto, the app's form, taken over from FYERS). Rows close only when the
+    broker confirms the fill (with the real price, so the day's loss stays on the books and the kill switch
+    stays tripped). Called every pass while the breach lasts, so anything that failed is retried."""
     rows = (db.query(Order).filter(Order.user_id == user.id, Order.sim == 0,
                                    Order.status.in_(('open', 'pending')), Order.mode == 'live').all())
     if not rows:
@@ -1321,9 +1612,24 @@ def _flatten_user_live(db: Session, user: User, reason: str) -> int:
     return n
 
 
+_NO_PRICE_NOTE = ' [no price at exit: booked flat at the entry fill]'
+
+
+def _paper_exit_price(o: Order, px, slip):
+    """(exit price, stop-capped?, no price?) for a paper position closed at market NOW (square-off, loss-limit
+    flatten, end of a practice session). With a price: that price, slipped, never worse than the stop. With NO
+    price for the stock (feed gap): the entry fill, flat - never the target, which would book a full winner
+    nobody made."""
+    if not px:
+        return (o.fill_price if o.fill_price is not None else o.entry), False, True
+    px, capped = _exit_capped_at_stop(o, _apply_slippage(px, o.side, slip, 'exit'))
+    return px, capped, False
+
+
 def _flatten_user_auto(db: Session, user: User, pm: dict, cfg: dict, reason: str) -> int:
-    """Kill-switch flatten: market-close all open auto positions for a user + cancel their pending — PAPER
-    simulated here, LIVE closed at the broker via _flatten_user_live (B3)."""
+    """Kill-switch flatten: market-close every open position of the user in the book whose loss tripped the
+    limit + cancel their pending orders (every source, not only the auto ones) — PAPER simulated here, LIVE
+    closed at the broker via _flatten_user_live (B3)."""
     slip = cfg.get('paper_slippage_bps', 0)
     n = 0
     # Flatten ONLY the book whose loss tripped the limit (_day_pnl measures the active mode): a paper loss
@@ -1336,25 +1642,71 @@ def _flatten_user_auto(db: Session, user: User, pm: dict, cfg: dict, reason: str
             o.status, o.closed_at = 'cancelled', datetime.utcnow()
             o.note = f'Kill-switch: {reason}'
         else:
-            px = pm.get(watchpins.bare(o.symbol)) or o.target or o.fill_price or o.entry
-            px = _apply_slippage(px, o.side, slip, 'exit')
-            px, _ = _exit_capped_at_stop(o, px)
-            mark_closed(o, px, note=f'Kill-switch flatten: {reason}', reason='killswitch')
+            px, _, blind = _paper_exit_price(o, pm.get(watchpins.bare(o.symbol)), slip)
+            mark_closed(o, px, note=f'Kill-switch flatten: {reason}' + (_NO_PRICE_NOTE if blind else ''),
+                        reason='killswitch')
         n += 1
     return n
 
 
+def _orb_reversal_exits(db: Session, u: User, rows: list, open_auto: dict, price_map: dict, cfg: dict,
+                        trigger: str, fresh_sec: int) -> set:
+    """EXIT an open ORB position on an opposite (reversal) signal on the same stock. Returns the bare symbols
+    an exit was made (paper) or started (live) for.
+
+    This runs BEFORE anything that stops NEW entries for the user - a full book, the trades-per-day limit,
+    three losers in a row, Stop trading, an unreadable broker login, ORB set to manual: none of those is a
+    reason to keep a position the strategy says to leave. It opens nothing. The signal must be one the engine
+    would act on (the user's trigger; a CONFIRMED only when official and fresh), exactly as for an entry."""
+    done: set = set()
+    creds = None
+    for r in rows:
+        state = r.get('state')
+        if trigger == 'CONFIRMED':
+            if state not in ('CONFIRMED', 'RETEST_READY'):
+                continue
+            if state == 'CONFIRMED':
+                age = r.get('signal_age_sec')
+                if r.get('provisional') or age is None or age > fresh_sec:
+                    continue
+        elif state != 'RETEST_READY':
+            continue
+        side = r.get('side')
+        sym = watchpins.bare(r.get('symbol') or '')
+        entry, stop = r.get('entry'), r.get('stop')
+        if not sym or side not in ('LONG', 'SHORT') or not entry or not stop or sym in done:
+            continue
+        pos = open_auto.get(sym)
+        if pos is None or pos.side == side:
+            continue
+        if pos.mode == 'live':
+            # LIVE: the exit is a real order; the row closes when the broker confirms the fill. Practice
+            # simulation never sends one (its signals are not the market's): no credentials there.
+            if creds is None:
+                creds = (None, None) if u.sim_enabled else _live_creds(db, u)
+            if not pos.exit_order_id and _exit_live(db, u, creds[0], creds[1], pos, 'reversal'):
+                done.add(sym)
+        else:
+            px = price_map.get(sym) or entry
+            px = _apply_slippage(px, pos.side, cfg.get('paper_slippage_bps', 0), 'exit')
+            px, _ = _exit_capped_at_stop(pos, px)   # never realise worse than the protective stop
+            mark_closed(pos, px, note='Auto exit — opposite (reversal) signal on the stock.', reason='reversal')
+            done.add(sym)
+    return done
+
+
 def _auto_trade(db: Session) -> int:
-    """Per-user auto PAPER trading (admin-enabled). For each user with it on, drive trades off their
-    live feed with no delay:
-      - ENTER on a fresh opportunity (one entry per symbol/day), sized by their risk, at the signal
-        status the user chose: RETEST_READY (default, double-confirmed) or CONFIRMED (the earlier,
-        aggressive trigger — fires on the breakout itself, validated + fresh only).
-      - EXIT an open position the moment an opposite (reversal) signal appears on the same stock —
-        the 'exit opportunity'. (Stop/target exits are handled by process_paper the same tick; the
-        session-end square-off is the final safety net.)
-    Race-safe: a position closed here is marked 'closed' and skipped by the stop/target pass. Paper
-    only — no real money. Returns the number of entries + exits made."""
+    """Per-user ORB auto trading - real orders for a live account, paper otherwise (the user's trading_mode);
+    prepared as a ticket to confirm in semi mode, nothing in manual mode (orb_exec_mode). For each user,
+    off their live feed:
+      - EXIT an open ORB position the moment an opposite (reversal) signal appears on the same stock
+        (_orb_reversal_exits) - first, and whatever blocks new entries. (Stop exits are handled by
+        process_paper / the live sync the same tick; the session-end square-off is the final safety net.)
+      - ENTER on a fresh signal, sized by their risk, at the signal status the user's trigger names:
+        RETEST_READY (default, double-confirmed) or CONFIRMED (the earlier, aggressive trigger — fires on
+        the breakout itself, official + fresh only). One position per stock at a time, at most
+        `max_trades_per_symbol` entries per stock per day, never a stock that hit its stop today.
+    Returns the number of entries + exits made."""
     from radar.utils import load_config, now_ist
     users = db.query(User).all()   # auto is gated per-strategy by exec_mode (manual=skip) + trading_mode
     if not users:
@@ -1372,6 +1724,8 @@ def _auto_trade(db: Session) -> int:
     bag: dict = {}                 # P3: why each signal was / was not traded this pass
     _load_verdicts(db, today)
     for u in users:
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: no new entries from this process
         # Each user on their own: the users before this one are saved first, so an error in this user's
         # pass is undone without touching anyone else's entries, and the users after still get theirs.
         db.commit()
@@ -1389,27 +1743,15 @@ def _auto_trade(db: Session) -> int:
             rows = st.get('all') or []
             price_map = {watchpins.bare(r['symbol']): r.get('price') for r in rows if r.get('symbol')}
             auto_ok = _auto_universe(rows, cfg)   # the most heavily traded names of today's scan
+            # Open ORB positions of the book the user trades now (live for a live account, paper otherwise; the
+            # practice rows only in practice): a practice signal never closes a real row, and a live account's
+            # leftover paper row is not touched.
+            rbmode, rbsim = _book(u)
             open_auto = {watchpins.bare(o.symbol): o for o in db.query(Order)
-                         .filter_by(user_id=u.id, source='auto', status='open').all()}
-            pending_auto = {watchpins.bare(o.symbol) for o in db.query(Order)
-                            .filter(Order.user_id == u.id, Order.source == 'auto',
-                                    Order.status.in_(('pending', 'awaiting'))).all()}
+                         .filter_by(user_id=u.id, source='auto', status='open', sim=rbsim, mode=rbmode).all()}
             declined = _declined_today(db, u, 'auto')      # skipped / withdrawn tickets: not offered again
             sdata = user_settings(u.settings.data if u.settings else None)
             orb_mode = _exec_mode(u, sdata, cfg, 'orb')
-            if orb_mode == 'manual':
-                _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, 'CONFIRMED'), 'manual',
-                             'ORB is set to manual in your settings, so the engine places no ORB trades.')
-                continue   # user trades ORB manually — the engine doesn't generate ORB orders
-            entries_off = (_entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled))
-                           or _before_session_open(sdata, cfg, sim=bool(u.sim_enabled))
-                           or _in_no_entry_window(sdata, cfg, sim=bool(u.sim_enabled)))
-            capital = _trading_capital(db, u, sdata, cfg)        # today's intraday slice (server/capital.py)
-            no_figure = capital is None       # no NEW entries without it; reversal exits below still run
-            capital = capital or 0.0
-            risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
-            capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # + today's realised P&L
-            max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
             # Which signal status this user wants to auto-enter on. RETEST_READY (default) = the safer
             # double-confirmation; CONFIRMED = the aggressive, earlier trigger (fires on the breakout
             # itself, so stocks that never retest still trade).
@@ -1417,6 +1759,24 @@ def _auto_trade(db: Session) -> int:
                           cfg.get('auto_trade_trigger', 'RETEST_READY')) or 'RETEST_READY').upper()
             if trigger not in ('RETEST_READY', 'CONFIRMED'):
                 trigger = 'RETEST_READY'
+            # Reversal exits FIRST: nothing below that stops NEW entries (manual mode, an unreadable broker
+            # login, a full book, the day's trade limit, losers in a row, Stop trading) may skip them.
+            exited = _orb_reversal_exits(db, u, rows, open_auto, price_map, cfg, trigger, fresh_sec)
+            if exited:
+                changed += len(exited)
+                db.commit()            # saved now: an error further down this user's pass must not undo an exit
+            if orb_mode == 'manual':
+                _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, 'CONFIRMED'), 'manual',
+                             'ORB is set to manual in your settings, so the engine places no ORB trades.')
+                continue   # user trades ORB manually — the engine doesn't generate ORB orders
+            hours_why = _entry_hours_why(sdata, cfg, sim=bool(u.sim_enabled))   # which rule, in words (or None)
+            entries_off = hours_why is not None
+            capital = _trading_capital(db, u, sdata, cfg)        # today's intraday slice (server/capital.py)
+            no_figure = capital is None       # no NEW entries without it (reversal exits already ran above)
+            capital = capital or 0.0
+            risk_pct = float(sdata.get('risk_pct', cfg.get('risk_pct', 0)) or 0)
+            capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # + today's realised P&L
+            max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
             # Parity gates (real-money replica). Sim is accelerated practice — real buying power is
             # irrelevant there, so it bypasses the margin gate and keeps flowing.
             if u.sim_enabled:
@@ -1432,6 +1792,21 @@ def _auto_trade(db: Session) -> int:
                 app_id, token, committed, blocked_manual = ctx
                 gate_on = True
             margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
+            # The book this pass writes to (the same test _place_auto_order makes). Limits, the held set and
+            # the day's counts look at THIS book only: never practice rows, never the other mode's rows.
+            bmode, bsim = _book(u, 'live' if (_is_live(u) and app_id and token) else 'paper')
+            # One position per stock: every open / working / awaiting row of the user in this book holds
+            # its stock, whoever opened it (ORB, SMC, the app's order form, or taken over from FYERS).
+            held_rows = db.query(Order).filter(Order.user_id == u.id, Order.sim == bsim, Order.mode == bmode,
+                                               Order.status.in_(_HELD_STATES)).all()
+            # Unfilled ORB limit tickets by stock (replace-don't-stack: a newer ticket with another entry/stop replaces it)
+            orb_resting = {watchpins.bare(o.symbol): o for o in held_rows
+                           if o.source == 'auto' and o.status in ('pending', 'awaiting') and _orb_limit(o)
+                           and not o.filled_at}
+            pending_auto = {watchpins.bare(o.symbol) for o in held_rows
+                            if o.source == 'auto' and o.status in ('pending', 'awaiting')}
+            held_other = {watchpins.bare(o.symbol) for o in held_rows
+                          if o.source != 'auto' or (o.status == 'open' and watchpins.bare(o.symbol) not in open_auto)}
             # Don't re-enter a symbol that already took a STOP (~ -1R) today — the GROWW case: ORB entered,
             # stopped out, then re-entered the SAME setup (identical 225.6->226.17) and stopped again, two
             # -1.25R losers. Mirrors the SMC block (smc_block_reentry_after_stop). Config-gated (default on).
@@ -1440,20 +1815,24 @@ def _auto_trade(db: Session) -> int:
             if not u.sim_enabled and bool(cfg.get('orb_block_reentry_after_stop', True)):
                 for so in (db.query(Order)
                            .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
-                                   Order.status == 'closed').all()):
+                                   Order.sim == bsim, Order.mode == bmode, Order.status == 'closed').all()):
                     if (so.result_r is not None and so.result_r <= -0.9
                             and so.closed_at and so.closed_at.date() == now_ist().date()):
                         stopped_today.add(watchpins.bare(so.symbol))
-            # Account-level safety net (kill-switch + portfolio caps). On a daily-loss breach, flatten first;
-            # then block all NEW entries for this user. All knobs default off.
-            blocked, block_reason, flatten = _account_gate(db, u, sdata, cfg, capital, price_map)
+            # Account-level safety net (kill-switch + portfolio caps): blocks all NEW entries for this user.
+            # (config.json ships them ON: loss limit 3%, 5 positions, 30 trades/day, pause after 3 losers.)
+            blocked, block_reason, flatten = _account_gate(db, u, sdata, cfg, capital, price_map, mode=bmode)
             # (the flatten itself is done once per pass by _loss_guard; here the breach only blocks new entries)
             if blocked:
                 _verdict_all(bag, u.id, 'orb', _orb_signal_rows(rows, trigger), 'account',
                              f'New trades are blocked for your account: {block_reason or "account limit reached"}.')
                 continue
             cap_eff = capital_eff   # ORB sizes and funds against the user's full capital
-            slots = _slots_left(db, u, sdata, cfg)   # re-checked per order: the gate above runs once per pass
+            slots = _slots_left(db, u, sdata, cfg, mode=bmode)   # re-checked per order: the gate above runs once per pass
+            if slots is not None and exited:
+                # A position closed by a reversal exit in THIS pass still uses its slot for this pass: a book
+                # that was full when the pass began opens nothing in it (the slot is free from the next pass).
+                slots = max(0, slots - sum(1 for s_ in exited if open_auto[s_].status == 'closed'))
             for r in rows:
                 state = r.get('state')
                 if trigger == 'CONFIRMED':
@@ -1482,24 +1861,10 @@ def _auto_trade(db: Session) -> int:
                 pos = open_auto.get(sym)
                 if pos is not None:
                     _verdict(bag, u.id, 'orb', sym, side, 'in_position', 'Already in a position on this stock.')
-                    # Existing position + a new signal on the same stock. Opposite side = reversal/exit
-                    # opportunity -> exit now at the live price. Same side = already in, nothing to do.
-                    if pos.side != side and pos.mode == 'live':
-                        # LIVE: the exit is a real order; the row closes when the broker confirms the fill.
-                        if not pos.exit_order_id and _exit_live(db, u, app_id, token, pos, 'reversal'):
-                            changed += 1
-                    elif pos.side != side:
-                        px = price_map.get(sym) or entry
-                        px = _apply_slippage(px, pos.side, cfg.get('paper_slippage_bps', 0), 'exit')
-                        px, _ = _exit_capped_at_stop(pos, px)   # never realise worse than the protective stop
-                        mark_closed(pos, px, note='Auto exit — opposite (reversal) signal on the stock.',
-                                    reason='reversal')
-                        del open_auto[sym]
-                        changed += 1
+                    # Existing position + a new signal on the same stock. Opposite side = reversal: the exit
+                    # was made by _orb_reversal_exits above (the position stays in `open_auto` for this pass,
+                    # so the other side is not entered in the same pass). Same side = already in.
                     continue
-                # Session-end entry cutoff: stop opening NEW positions at/after `new_trade_cutoff`
-                # (default 14:30). Exits above (reversal) and the stop/target/square-off passes are
-                # unaffected — only fresh entries are blocked.
                 if no_figure:
                     _verdict(bag, u.id, 'orb', sym, side, 'no_broker', _NO_FIGURE_WHY(u))
                     continue
@@ -1512,9 +1877,9 @@ def _auto_trade(db: Session) -> int:
                              "Waiting for FYERS's official candle to confirm this signal (a few seconds).")
                     continue
                 if entries_off:
-                    _verdict(bag, u.id, 'orb', sym, side, 'entry_hours',
-                             'Outside the hours when new trades are opened (new entries stop at '
-                             f"{sdata.get('new_trade_cutoff') or cfg.get('new_trade_cutoff', '14:30')}).")
+                    # Entry hours: before the open, ORB's midday no-entry window, or at/after `new_trade_cutoff`
+                    # (default 14:30). Only fresh entries are blocked - exits and the square-off are unaffected.
+                    _verdict(bag, u.id, 'orb', sym, side, 'entry_hours', hours_why)
                     continue
                 # A signal is entered when it appears, not hours later at a price from the past: the same
                 # 5-minute window the radar shows ("entry window closed") and the same thing the backtest
@@ -1524,9 +1889,10 @@ def _auto_trade(db: Session) -> int:
                     # Only a signal that was otherwise still enterable AND never traded is worth a line: one we
                     # already tried, already traded today, or may not trade anyway was not "skipped for age".
                     if not (_skip_already_logged(u.id, r, today)       # cheap check first: no query once logged
-                            or sym in pending_auto or sym in blocked_manual or sym in stopped_today
+                            or sym in pending_auto or sym in held_other or sym in blocked_manual
+                            or sym in stopped_today
                             or (auto_ok is not None and sym not in auto_ok)
-                            or _trades_today(db, u.id, sym, today) > 0):
+                            or _trades_today(db, u.id, sym, today, bmode) > 0):
                         _log_skipped_old(u.id, r, fresh_sec, price_map.get(sym), today)
                     if (u.id, 'orb', sym) not in bag and _VERDICTS_SAVED.get((u.id, today, 'orb', sym)) is None:
                         # only when nothing more specific is on record for this signal (e.g. "not in the list")
@@ -1534,9 +1900,10 @@ def _auto_trade(db: Session) -> int:
                                  f"The signal is {int((r.get('signal_age_sec') or 0) // 60)} minutes old; a trade is "
                                  f'only opened within {fresh_sec // 60} minutes of the signal.')
                     continue
-                # No open position: don't double-enter. Real trading = one entry per symbol/day; the
-                # simulation may re-enter each cycle (after the prior position closed) so trades keep
-                # flowing while you watch — but NOT after the session has ended.
+                # No open ORB position: don't double-enter. Real trading = one position per stock at a time
+                # and at most `max_trades_per_symbol` entries per stock per day; the simulation may re-enter
+                # each cycle (after the prior position closed) so trades keep flowing while you watch — but
+                # NOT after the session has ended.
                 if sim_closed:
                     continue
                 if (sym, side) in declined and _same_signal(r, declined[(sym, side)]):
@@ -1544,14 +1911,24 @@ def _auto_trade(db: Session) -> int:
                              'You skipped this signal (or it was withdrawn before you confirmed), so it is not '
                              'offered again. A new signal on this stock later today will be.')
                     continue
-                if sym in pending_auto or sym in blocked_manual or sym in stopped_today:
+                # Replace, don't stack: a resting ORB limit on this stock and side is replaced only when the SIGNAL itself
+                # changed (the engine's entry/stop the row was placed from, kept in its note), never because the owner
+                # edited the row; and only once the new ticket has passed every gate below (it is placed first).
+                replacing = _orb_replaceable(orb_resting.get(sym), side, entry, stop) \
+                    if (_orb_limit_rules(cfg) and sym in pending_auto) else None
+                rep_status = replacing.status if replacing is not None else None   # as LOADED: the claim below is
+                if replacing is not None:                                          # conditional on it (Confirm race)
+                    pending_auto.discard(sym)        # judged below as if free; the old row is dropped only on placement
+                if sym in pending_auto or sym in blocked_manual or sym in held_other or sym in stopped_today:
                     _verdict(bag, u.id, 'orb', sym, side,
-                             'pending' if sym in pending_auto else 'manual_position' if sym in blocked_manual else 'stopped_today',
+                             'pending' if sym in pending_auto else 'manual_position' if sym in blocked_manual
+                             else 'in_position' if sym in held_other else 'stopped_today',
                              'An order for this stock is already waiting.' if sym in pending_auto
                              else 'You already hold this stock from a manual trade.' if sym in blocked_manual
+                             else 'Already in a position (or an order is waiting) on this stock.' if sym in held_other
                              else 'This stock already hit its stop today; it is not re-entered the same day.')
                     continue
-                if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
+                if not u.sim_enabled and _trades_today(db, u.id, sym, today, bmode) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', _DEFAULT_MAX_TRADES_PER_SYMBOL)) or _DEFAULT_MAX_TRADES_PER_SYMBOL):
                     _verdict(bag, u.id, 'orb', sym, side, 'max_trades',
                              'The limit of trades per stock per day has been reached for this stock.')
                     continue
@@ -1566,31 +1943,79 @@ def _auto_trade(db: Session) -> int:
                 # (tools/backtest_net.py --variant "...:orb_stop_beyond_liquidity=true,hold_to_close=true").
                 target = None
                 rps = abs(entry - stop)
-                qty = int(floor(max_risk / rps)) if (max_risk and rps) else 0
-                qty = _cap_qty(qty, entry, cap_eff, cfg)   # don't let one tight-stop trade eat the budget
+                risked_qty = int(floor(max_risk / rps)) if (max_risk and rps) else 0
+                qty = _cap_qty(risked_qty, entry, cap_eff, cfg)   # don't let one tight-stop trade eat the budget
                 if qty < 1:
-                    _verdict(bag, u.id, 'orb', sym, side, 'size',
-                             'Your risk per trade is too small to buy even one share at this stop distance.')
+                    _verdict(bag, u.id, 'orb', sym, side, 'size', _size_why(capital_eff, risk_pct, risked_qty))
                     continue
-                if slots is not None and slots <= 0:
+                if slots is not None and slots + (1 if replacing is not None else 0) <= 0:
                     _no_slot(bag, u.id, 'orb', sym, side, sdata, cfg)
                     continue
                 margin_used = None
                 if gate_on:
+                    gate_why: dict = {}
                     margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                               fy_symbol=_fy_symbol(r.get('symbol')), qty=qty, entry=entry,
-                                              turnover_cr=r.get('turnover_cr'), committed=committed,
-                                              paper_capital=cap_eff, margin_cap=margin_cap, broker_avail=_is_live(u))
+                                              turnover_cr=r.get('turnover_cr'),
+                                              committed=committed - float((replacing.margin_used or 0)
+                                                                          if replacing is not None else 0),
+                                              paper_capital=cap_eff, margin_cap=margin_cap, broker_avail=_is_live(u),
+                                              why=gate_why)
                     if margin_used is None:
-                        _verdict(bag, u.id, 'orb', sym, side, 'margin',
-                                 'Not enough free capital for the margin this trade needs (or the stock has no '
-                                 'intraday leverage, or the order is too large for its daily turnover).')
-                        continue   # not fundable / no intraday leverage / too illiquid -> skip
+                        _verdict(bag, u.id, 'orb', sym, side, *_gate_refusal(cfg, gate_why))
+                        continue   # not fundable / no intraday leverage / too illiquid / margin unreadable -> skip
+                if _pass_must_stop():
+                    break                      # lease lost mid-pass: nothing more is sent (or cancelled) from here
+                if replacing is not None and replacing.mode == 'live' and rep_status == 'pending':
+                    # Live working order (every gate passed above, margin included): cancelled at FYERS first; the new
+                    # ticket is placed on a later pass once the book shows the old one gone (a fill that raced the
+                    # cancel is booked with its own stop).
+                    _cancel_orb_limit_live(db, u, replacing, 'replaced by a newer ORB signal')
+                    _verdict(bag, u.id, 'orb', sym, side, 'pending',
+                             'Replacing the waiting order for this stock with the newer signal.')
+                    continue
+                if replacing is not None:
+                    # CLAIM the old (paper / unconfirmed) row first, conditional on the status it was loaded with. A
+                    # Confirm that claimed it meanwhile (awaiting -> pending) wins: nothing is replaced. Once claimed
+                    # here, a Confirm finds it cancelled and refuses - the two can never both win.
+                    if not _claim_orb_row(db, replacing, rep_status):
+                        _verdict(bag, u.id, 'orb', sym, side, 'pending',
+                                 'The waiting ticket for this stock was confirmed meanwhile; it is kept.')
+                        continue
+                if gate_on:
                     committed += margin_used
-                o = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
-                                      target=target, order_type='market', source='auto',
-                                      margin_used=margin_used, note=f'Auto trade — algo {state} ({today}).',
-                                      sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=orb_mode)
+                try:
+                    o = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
+                                          target=target, order_type=_orb_order_type(cfg), source='auto',
+                                          margin_used=margin_used,
+                                          note=f'Auto trade — algo {state} ({today}). ' + _orb_sig_tag(entry, stop),
+                                          sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=orb_mode,
+                                          signal=r, account={'slots_left': slots, 'committed_margin': committed})
+                except Exception:
+                    if replacing is not None:
+                        db.rollback()
+                        _unclaim_orb_row(db, replacing, rep_status)   # never leave the stock with neither ticket
+                    raise
+                if replacing is not None and o is not None and o.status != 'rejected':
+                    # Belt and braces: re-read the old row. A real Confirm can no longer claim it (it needs 'awaiting'),
+                    # but if ANYTHING took it out of the claimed state meanwhile, the old one stands and the NEW one is
+                    # withdrawn - never two orders for one stock.
+                    db.refresh(replacing)
+                    if not (replacing.status == 'cancelled' and replacing.exit_reason == 'replaced'):
+                        if o.mode == 'live' and o.status == 'pending':
+                            _cancel_orb_limit_live(db, u, o, 'duplicate of a confirmed ORB ticket')
+                        else:
+                            _cancel_orb_row(db, o, 'duplicate of a confirmed ORB ticket', 'replaced')
+                        _verdict(bag, u.id, 'orb', sym, side, 'pending',
+                                 'The waiting ticket for this stock was confirmed meanwhile; it is kept.')
+                        continue
+                if replacing is not None:
+                    if o is not None and o.status != 'rejected':
+                        committed -= float(replacing.margin_used or 0)
+                        if slots is not None:
+                            slots += 1                   # its slot (working or awaiting) is free again
+                    else:
+                        _unclaim_orb_row(db, replacing, rep_status)   # the new one did not go in: the old one stands
                 if o is not None and o.status != 'rejected':
                     pending_auto.add(sym)
                     if slots is not None:
@@ -1599,8 +2024,7 @@ def _auto_trade(db: Session) -> int:
                     _verdict(bag, u.id, 'orb', sym, side, 'placed' if o.status != 'awaiting' else 'awaiting',
                              'Trade placed.' if o.status != 'awaiting' else 'Waiting for you to confirm the trade.')
                 else:
-                    _verdict(bag, u.id, 'orb', sym, side, 'not_placed',
-                             'The order could not be placed (see the Trades page for the reason).')
+                    _verdict(bag, u.id, 'orb', sym, side, 'not_placed', _not_placed_why(u, sym, o))
         except Exception as e:
             db.rollback()
             print(f'[order-engine] ORB entries skipped for user {u.id}: {type(e).__name__}: {e}')
@@ -1610,13 +2034,52 @@ def _auto_trade(db: Session) -> int:
     return changed
 
 
+_SMC_ACCOUNT_VERDICTS: dict = {}   # (user id, IST day, code, reason) -> True once recorded without setups at hand
+
+
+def _smc_verdict_all(bag, db: Session, u: User, code: str, reason: str, opps: list | None = None) -> None:
+    """Record one account-level verdict ("outside entry hours", "trading halted", "broker login missing", ...)
+    for every SMC setup that carries a tradeable plan (side, entry, stop), as the ORB pass does for its
+    signals - so the card never keeps showing an earlier verdict that is no longer the reason. A stock the
+    user is in (or has an order / ticket waiting in) keeps what was said about that trade. Recording only:
+    never raises.
+
+    Cost: when the caller has no setups at hand (`opps` None) the SMC radar is read to find them - at most ONCE
+    per user, day and reason (_SMC_ACCOUNT_VERDICTS), and only during market hours - so this never adds a radar
+    read to every pass (the pass also runs the square-off; it must not be slowed by notes)."""
+    try:
+        if opps is None:
+            import re as _re
+            from radar.utils import now_ist
+            now = now_ist()
+            if not ('09:00' <= now.strftime('%H:%M') < '15:31'):
+                return                     # nobody is looking at setups overnight: no radar read for a note
+            key = (u.id, now.date().isoformat(), code, _re.sub(r' \(it is \d\d:\d\d\)', '', reason))
+            if key in _SMC_ACCOUNT_VERDICTS:
+                return                     # already said today: the card keeps it
+            if _SMC_ACCOUNT_VERDICTS and next(iter(_SMC_ACCOUNT_VERDICTS))[1] != key[1]:
+                _SMC_ACCOUNT_VERDICTS.clear()          # a new day
+            _SMC_ACCOUNT_VERDICTS[key] = True
+            opps = scanners.smc_state(db, u).get('opportunities') or []
+        setups = [o for o in opps if (o.get('trade') or {}).get('side') in ('LONG', 'SHORT')
+                  and (o.get('trade') or {}).get('entry') and (o.get('trade') or {}).get('stop')]
+        if not setups:
+            return
+        busy = {watchpins.bare(x.symbol) for x in db.query(Order).filter(
+            Order.user_id == u.id, Order.status.in_(_HELD_STATES)).all()}
+        _verdict_all(bag, u.id, 'smc', [o for o in setups if watchpins.bare(o.get('symbol') or '') not in busy],
+                     code, reason)
+    except Exception:
+        pass
+
+
 def _auto_trade_smc(db: Session) -> int:
-    """Per-user auto PAPER trading on SMC opportunities — opt-in, separate from the ORB auto-trade.
-    For each user who has auto-trade ON (admin master switch) AND opted into SMC
-    (settings.auto_trade_smc), enter a fresh high-conviction setup: LONG in a discount zone / SHORT
-    in a premium zone, ONLY when price is inside a fresh order block and the net R:R clears the 2:1
-    gate. Sized by the user's risk; one entry per symbol/day shared with the ORB strategy. Execution per
-    smc_exec_mode (manual/semi/auto); real vs paper per the user's trading_mode. Stop/target exits and the
+    """Per-user auto trading on SMC opportunities — separate from the ORB auto-trade, and entry-only.
+    For each user whose smc_exec_mode is semi or auto (missing = manual: nothing), enter a setup the scanner
+    marks as a trigger (a fresh order-block tap; or, with use_level_engine off, score >= the minimum) whose
+    net R:R clears `smc_min_net_reward_risk` and that follows today's break of structure in its direction.
+    Sized by the user's SMC risk; one position per stock at a time and `max_trades_per_symbol` entries per
+    stock per day, both shared with ORB. Real vs paper per the user's trading_mode. Stop/target exits and the
     session square-off run through the same machinery (paper via process_paper, live via _sync_live /
     _square_off_live). Returns the number of entries made."""
     from radar.utils import load_config, now_ist
@@ -1630,6 +2093,8 @@ def _auto_trade_smc(db: Session) -> int:
     changed = 0
     bag: dict = {}                 # P3: why each SMC setup was / was not traded this pass
     for u in users:
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: no new entries from this process
         # Each user on their own: the users before this one are saved first, so an error in this user's
         # pass is undone without touching anyone else's entries, and the users after still get theirs.
         db.commit()
@@ -1638,17 +2103,15 @@ def _auto_trade_smc(db: Session) -> int:
             smc_mode = _exec_mode(u, sdata, cfg, 'smc')
             if smc_mode == 'manual':
                 continue   # user trades SMC manually — the engine doesn't generate SMC orders
-            # Session-end entry cutoff (default 14:30): SMC is entry-only here (stop/target/square-off
-            # handle exits), so past the cutoff there is nothing to do for this user.
-            if _entries_cut_off(sdata, cfg, sim=bool(u.sim_enabled)):
-                continue
-            # Pre-open auction (09:00-09:15): no continuous trading, so no tradeable price yet. Don't open
-            # SMC on indicative auction prints (its current-price trigger has no opening-range floor).
-            if _before_session_open(sdata, cfg, sim=bool(u.sim_enabled)):
-                continue
-            # Opening-settle: hold SMC entries until the range settles (default 09:30) — the first minutes
-            # whipsaw and fired 7 correlated shorts on the opening candles.
-            if _before_smc_settle(sdata, cfg, sim=bool(u.sim_enabled)):
+            # Entry hours. SMC is entry-only here (stop/target/square-off handle exits), so outside them there
+            # is nothing to do for this user but say why:
+            #  - pre-open auction (09:00-09:15): no continuous trading, so no tradeable price yet;
+            #  - opening-settle: SMC opens no trade before 10:00 (_SMC_OPEN_SETTLE) — the first minutes whipsaw
+            #    and fired 7 correlated shorts on the opening candles;
+            #  - the session-end entry cutoff (`new_trade_cutoff`, default 14:30).
+            hours_why = _entry_hours_why(sdata, cfg, sim=bool(u.sim_enabled), smc=True)
+            if hours_why is not None:
+                _smc_verdict_all(bag, db, u, 'entry_hours', hours_why)
                 continue
             try:
                 st = scanners.radar_state(db, u)
@@ -1665,19 +2128,13 @@ def _auto_trade_smc(db: Session) -> int:
                 min_score = 80
             capital = _trading_capital(db, u, sdata, cfg)        # today's intraday slice (server/capital.py)
             if capital is None:
-                try:
-                    for _o in (scanners.smc_state(db, u).get('opportunities') or []):
-                        _pl = _o.get('trade') or {}
-                        if _pl.get('side') in ('LONG', 'SHORT') and _pl.get('entry') and _pl.get('stop'):
-                            _verdict(bag, u.id, 'smc', watchpins.bare(_o.get('symbol') or ''), _pl['side'], 'no_broker',
-                                     _NO_FIGURE_WHY(u))
-                except Exception:
-                    pass
+                _smc_verdict_all(bag, db, u, 'no_broker', _NO_FIGURE_WHY(u))
                 continue
             risk_pct = _smc_risk_pct(sdata, cfg)
             capital_eff = _effective_capital(db, u, capital, sdata, cfg)   # + today's realised P&L
             max_risk = capital_eff * risk_pct / 100 if (capital_eff and risk_pct) else 0
             if not max_risk:
+                _smc_verdict_all(bag, db, u, 'size', _size_why(capital_eff, risk_pct, 0))
                 continue
             try:
                 opps = (scanners.smc_state(db, u).get('opportunities')) or []
@@ -1719,22 +2176,7 @@ def _auto_trade_smc(db: Session) -> int:
                 # broker — so the dynamic target would do nothing for real money. Move the real leg too (#6).
                 if live_mods:
                     _modify_live_targets(db, u, live_mods, prev_tgt)
-            # Symbols already held by EITHER auto strategy — never stack the same stock.
-            held = {watchpins.bare(o.symbol) for o in db.query(Order)
-                    .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
-                            Order.status.in_(('pending', 'open', 'awaiting'))).all()}
             declined_smc = _declined_today(db, u, 'auto_smc')   # skipped / withdrawn SMC tickets: not again today
-            # Don't re-enter a symbol that already took a STOP (~ -1R) today: the 2026-11-23 run showed
-            # repeated same-symbol stop-outs (KALYANKJIL ×4 ≈ -₹7.8k, SOLARINDS ×3, …) were the bulk of the
-            # losing bucket. Blocking re-entry after a stop cuts that churn. Config-gated (default on).
-            stopped_today: set[str] = set()
-            if bool(sdata.get('smc_block_reentry_after_stop', cfg.get('smc_block_reentry_after_stop', True))):
-                for so in (db.query(Order)
-                           .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
-                                   Order.status == 'closed').all()):
-                    if (so.result_r is not None and so.result_r <= -0.9
-                            and so.closed_at and so.closed_at.date() == now_ist().date()):
-                        stopped_today.add(watchpins.bare(so.symbol))
             # Parity gates (shared with ORB). Sim bypasses the real-margin gate.
             if u.sim_enabled:
                 app_id = token = None
@@ -1742,25 +2184,51 @@ def _auto_trade_smc(db: Session) -> int:
             else:
                 ctx = _parity_ctx(db, u, cfg)
                 if ctx is None:
+                    _smc_verdict_all(bag, db, u, 'no_broker', 'Your broker login is not available, so margin '
+                                     'cannot be checked and no new trade is placed.', opps)
                     continue
                 app_id, token, committed, blocked_manual = ctx
                 gate_on = True
             margin_cap = _live_margin_cap(u, sdata, cfg, app_id, token)   # point 3: cap cumulative margin blocked (live)
+            # The book this pass writes to (as in the ORB pass): limits, the held set and the day's counts look
+            # at THIS book only - never practice rows, never the other mode's rows.
+            bmode, bsim = _book(u, 'live' if (_is_live(u) and app_id and token) else 'paper')
+            # One position per stock: every open / working / awaiting row of the user in this book holds its
+            # stock, whoever opened it (either auto strategy, the app's order form, or taken over from FYERS).
+            held = {watchpins.bare(o.symbol) for o in db.query(Order)
+                    .filter(Order.user_id == u.id, Order.sim == bsim, Order.mode == bmode,
+                            Order.status.in_(_HELD_STATES)).all()}
+            # Don't re-enter a symbol that already took a STOP (~ -1R) today: the 2026-11-23 run showed
+            # repeated same-symbol stop-outs (KALYANKJIL ×4 ≈ -₹7.8k, SOLARINDS ×3, …) were the bulk of the
+            # losing bucket. Blocking re-entry after a stop cuts that churn. Config-gated (default on).
+            stopped_today: set[str] = set()
+            if bool(sdata.get('smc_block_reentry_after_stop', cfg.get('smc_block_reentry_after_stop', True))):
+                for so in (db.query(Order)
+                           .filter(Order.user_id == u.id, Order.source.in_(('auto', 'auto_smc')),
+                                   Order.sim == bsim, Order.mode == bmode, Order.status == 'closed').all()):
+                    if (so.result_r is not None and so.result_r <= -0.9
+                            and so.closed_at and so.closed_at.date() == now_ist().date()):
+                        stopped_today.add(watchpins.bare(so.symbol))
             smc_capital = capital_eff
-            # Account-level safety net (same gate as ORB). Flatten on a daily-loss breach, then block new SMC
-            # entries for this user. Idempotent with the ORB pass (flatten covers both sources).
+            # Account-level safety net (same gate as ORB): blocks new SMC entries for this user. The flatten on
+            # a daily-loss breach is owned by _loss_guard.
             _pm = _price_map(db, u)
-            _blk, _reason, _flat = _account_gate(db, u, sdata, cfg, capital, _pm)
-            if _flat and not u.sim_enabled:
-                pass   # flatten is owned by _loss_guard
+            _blk, _reason, _flat = _account_gate(db, u, sdata, cfg, capital, _pm, mode=bmode)
             if _blk:
+                _smc_verdict_all(bag, db, u, 'account',
+                                 f'New trades are blocked for your account: {_reason or "account limit reached"}.', opps)
                 continue
+            # Median daily turnover per stock, from the same scan the ORB radar shows (the SMC opportunity does
+            # not carry it): the liquidity cap in _gate_entry needs it. No figure for a stock = no cap, as before.
+            turnover_by = {watchpins.bare(r['symbol']): r.get('turnover_cr') for r in (st.get('all') or [])
+                           if r.get('symbol') and r.get('turnover_cr')}
             le_on = bool(cfg.get('use_level_engine', False))
             # Cap NEW SMC entries per pass so a noisy open can't fire a burst of correlated trades at once
             # (the 7-shorts-at-09:21 case). Default 2; 0 = unlimited. Existing positions aren't affected.
             new_per_pass = _SMC_MAX_NEW_PER_PASS
             new_this_pass = 0
-            slots = _slots_left(db, u, sdata, cfg)   # after ORB's orders this pass, which now count
+            live_px = None          # the live price map, read once per user pass when an entry is near
+            slots = _slots_left(db, u, sdata, cfg, mode=bmode)   # after ORB's orders this pass, which now count
             for o in opps:
                 if new_per_pass and new_this_pass >= new_per_pass and not u.sim_enabled:
                     break   # per-pass entry budget spent; the rest get another look next tick
@@ -1782,7 +2250,7 @@ def _auto_trade_smc(db: Session) -> int:
                 entry, stop, target, rr = (plan.get('entry'), plan.get('stop'),
                                            plan.get('target'), plan.get('rr'))
                 # Let-winners-run: when on, don't cap the position at a fixed target — it rides until the
-                # stop or the session square-off (15:15), the way the trader actually exits. The target is
+                # stop or the session square-off (`square_off_time`, 15:00), the way the trader actually exits. The target is
                 # still computed above for the R:R shown in the note. Default off (fixed target).
                 runner = bool(sdata.get('smc_runner_target', cfg.get('smc_runner_target', False)))
                 if side not in ('LONG', 'SHORT') or not entry or not stop or (not target and not runner):
@@ -1794,6 +2262,21 @@ def _auto_trade_smc(db: Session) -> int:
                     _verdict(bag, u.id, 'smc', vsym, side, 'reward_risk',
                              f'Reward-to-risk is below the minimum of {min_rr:g}.')
                     continue   # fails the 2:1 net reward:risk gate
+                stale_why = None if u.sim_enabled else _smc_price_stale(o, cfg)
+                if stale_why:
+                    _verdict(bag, u.id, 'smc', vsym, side, 'stale_price', stale_why)
+                    continue   # the plan was priced on a tick that is no longer the market
+                # The order goes at MARKET: re-check the ticket at the live price of this moment, not only at the
+                # tick the plan was priced on (smc_recheck_rr_at_placement, default ON).
+                px_now = None
+                if bool(cfg.get('smc_recheck_rr_at_placement', True)):
+                    if live_px is None:
+                        live_px = _price_map(db, u) if not u.sim_enabled else {}
+                    px_now = live_px.get(vsym) or o.get('price') or entry   # entry = the plan's tick price
+                    rr_why = _smc_rr_now_why(side, px_now, stop, target, cfg, check_rr=enforce_rr)
+                    if rr_why:
+                        _verdict(bag, u.id, 'smc', vsym, side, 'reward_risk', rr_why)
+                        continue
                 if not _smc_after_structure_break(o, side, today, sim=bool(u.sim_enabled)):
                     b = o.get('structure_break') or {}
                     _verdict(bag, u.id, 'smc', vsym, side, 'no_structure_break',
@@ -1810,50 +2293,53 @@ def _auto_trade_smc(db: Session) -> int:
                     continue
                 if not sym or sym in held or sym in stopped_today or sym in blocked_manual:
                     _verdict(bag, u.id, 'smc', sym, side,
-                             'in_position' if sym in held else 'stopped_today' if sym in stopped_today else 'manual_position',
-                             'Already in a position (or an order is waiting) on this stock.' if sym in held
-                             else 'This stock already hit its stop today; it is not re-entered the same day.' if sym in stopped_today
-                             else 'You already hold this stock from a manual trade.')
+                             'manual_position' if sym in blocked_manual else 'in_position' if sym in held else 'stopped_today',
+                             'You already hold this stock from a manual trade.' if sym in blocked_manual
+                             else 'Already in a position (or an order is waiting) on this stock.' if sym in held
+                             else 'This stock already hit its stop today; it is not re-entered the same day.')
                     continue
-                if not u.sim_enabled and _trades_today(db, u.id, sym, today) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', 4)) or 4):
+                if not u.sim_enabled and _trades_today(db, u.id, sym, today, bmode) >= int(sdata.get('max_trades_per_symbol', cfg.get('max_trades_per_symbol', _DEFAULT_MAX_TRADES_PER_SYMBOL)) or _DEFAULT_MAX_TRADES_PER_SYMBOL):
                     _verdict(bag, u.id, 'smc', sym, side, 'max_trades',
                              'The limit of trades per stock per day has been reached for this stock.')
                     continue
-                rps = abs(entry - stop)
-                qty = int(floor(max_risk / rps)) if rps else 0
-                qty = _cap_qty(qty, entry, smc_capital, cfg)   # don't let one tight-stop trade eat the budget
+                # Sized from the price the MARKET order really goes at (the live price the R:R was just re-checked
+                # at) as well as the plan's entry - the wider of the two risks - so the per-trade risk never exceeds
+                # the limit when the price has moved away from the stop since the plan was priced.
+                rps = max(abs(entry - stop), abs(float(px_now) - stop) if px_now else 0.0)
+                risked_qty = int(floor(max_risk / rps)) if rps else 0
+                qty = _cap_qty(risked_qty, max(entry, float(px_now or 0)), smc_capital, cfg)   # notional at the dearer price
                 if qty < 1:
-                    _verdict(bag, u.id, 'smc', sym, side, 'size',
-                             'Your risk per trade is too small to buy even one share at this stop distance.')
+                    _verdict(bag, u.id, 'smc', sym, side, 'size', _size_why(capital_eff, risk_pct, risked_qty))
                     continue
                 if slots is not None and slots <= 0:
                     _no_slot(bag, u.id, 'smc', sym, side, sdata, cfg)
                     continue
                 margin_used = None
                 if gate_on:
+                    gate_why: dict = {}
                     margin_used = _gate_entry(cfg, app_id=app_id, token=token, side=side,
                                               fy_symbol=_fy_symbol(o.get('symbol')), qty=qty, entry=entry,
-                                              turnover_cr=o.get('turnover_cr'), committed=committed,
-                                              paper_capital=smc_capital, margin_cap=margin_cap, broker_avail=_is_live(u))
+                                              turnover_cr=o.get('turnover_cr') or turnover_by.get(sym),
+                                              committed=committed,
+                                              paper_capital=smc_capital, margin_cap=margin_cap, broker_avail=_is_live(u),
+                                              why=gate_why)
                     if margin_used is None:
-                        _verdict(bag, u.id, 'smc', sym, side, 'margin',
-                                 'Not enough free capital for the margin this trade needs (or the stock has no '
-                                 'intraday leverage, or the order is too large for its daily turnover).')
+                        _verdict(bag, u.id, 'smc', sym, side, *_gate_refusal(cfg, gate_why))
                         continue
                     committed += margin_used
-                stop_src = ('OB stop' if plan.get('in_fresh_ob')
-                            else 'structure stop' if str(cfg.get('smc_stop_mode', 'ob_atr')) == 'structure'
-                            else 'ATR stop')
+                if _pass_must_stop():
+                    break                      # lease lost mid-pass: nothing more is sent from here
+                stop_src = _smc_stop_label(plan, cfg)
                 order_target = None if runner else target
                 exit_note = 'let-run (stop/square-off)' if runner else f'target {target}'
                 smc_order = _place_auto_order(db, u, symbol=sym, side=side, qty=qty, entry=entry, stop=stop,
                                               target=order_target, order_type='market', source='auto_smc',
                                               margin_used=margin_used,
                                               note=f'Auto SMC trade — {side} score {score}, R:R {rr}, {stop_src}, {exit_note} ({today}).',
-                                              sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=smc_mode)
+                                              sdata=sdata, cfg=cfg, app_id=app_id, token=token, exec_mode=smc_mode,
+                                              signal=o, account={'slots_left': slots, 'committed_margin': committed})
                 if smc_order is None or smc_order.status == 'rejected':
-                    _verdict(bag, u.id, 'smc', sym, side, 'not_placed',
-                             'The order could not be placed (see the Trades page for the reason).')
+                    _verdict(bag, u.id, 'smc', sym, side, 'not_placed', _not_placed_why(u, sym, smc_order))
                     continue   # live refused (no stop) or broker-rejected — don't mark held
                 _verdict(bag, u.id, 'smc', sym, side, 'placed' if smc_order.status != 'awaiting' else 'awaiting',
                          'Trade placed.' if smc_order.status != 'awaiting' else 'Waiting for you to confirm the trade.')
@@ -1897,12 +2383,14 @@ def _square_off_paper(db: Session) -> int:
         by_user.setdefault(o.user_id, []).append(o)
     changed = 0
     for uid, uorders in by_user.items():
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: the lease holder squares off
         user = db.get(User, uid)
         if user is None:
             continue
         # Per-user intraday force-flat time (settings override the global default); default 15:00.
         sdata = user_settings(user.settings.data if user.settings else None)
-        cutoff = str(sdata.get('square_off_time', cfg.get('square_off_time', '15:15')) or '15:15')
+        cutoff = _trading_times(sdata, cfg)[1]   # clamped: never after 15:19
         live_cutoff = now_hhmm >= cutoff
         try:
             st = scanners.radar_state(db, user)
@@ -1918,11 +2406,9 @@ def _square_off_paper(db: Session) -> int:
                 o.closed_at = datetime.utcnow()
                 o.note = 'Auto-cancelled: working order unfilled at session end (intraday rule).'
             else:
-                exit_px = pm.get(watchpins.bare(o.symbol)) or o.target or o.fill_price or o.entry
-                exit_px = _apply_slippage(exit_px, o.side, slip, 'exit')   # market square-off slips
-                exit_px, capped = _exit_capped_at_stop(o, exit_px)
+                exit_px, capped, blind = _paper_exit_price(o, pm.get(watchpins.bare(o.symbol)), slip)   # market square-off slips
                 note = ('Auto square-off — stop enforced (feed gap; SL would have filled at the stop).'
-                        if capped else 'Auto square-off at session end (intraday rule).')
+                        if capped else 'Auto square-off at session end (intraday rule).' + (_NO_PRICE_NOTE if blind else ''))
                 mark_closed(o, exit_px, note=note, reason='square_off')
             changed += 1
     if changed:
@@ -1931,7 +2417,7 @@ def _square_off_paper(db: Session) -> int:
 
 
 def _square_off_live(db: Session) -> int:
-    """B2: actively force-flat every open LIVE auto position + cancel every working LIVE auto order at the
+    """B2: actively force-flat every open LIVE position + cancel every working LIVE order (every source) at the
     per-user square-off cutoff (or on feed close) — the app exits AT THE BROKER (square_off_live /
     cancel_live_order), never relying on FYERS MIS auto-square alone (which can't honour our cutoff).
     Mirrors _square_off_paper. Idempotent: re-runs each tick, a closed row is skipped, and a broker
@@ -1950,6 +2436,8 @@ def _square_off_live(db: Session) -> int:
             by_user[u.id] = []
     changed = 0
     for uid, uorders in by_user.items():
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: the lease holder squares off
         # Each user on their own: one user's failure never stops another's square-off (nor the simulation's).
         try:
             changed += _square_off_user(db, uid, uorders, cfg, now_hhmm)
@@ -1966,7 +2454,7 @@ def _square_off_user(db: Session, uid: int, uorders: list, cfg: dict, now_hhmm: 
     if user is None:
         return 0
     sdata = user_settings(user.settings.data if user.settings else None)
-    cutoff = str(sdata.get('square_off_time', cfg.get('square_off_time', '15:15')) or '15:15')
+    cutoff = _trading_times(sdata, cfg)[1]   # clamped: never after 15:19
     try:
         st = scanners.radar_state(db, user)
     except Exception:
@@ -2006,7 +2494,7 @@ _SQ_ENTRIES: dict = {}          # (user id, IST day) -> the user's pending intra
 _SQ_ENTRY_RUN: dict = {}        # user id -> (IST day, monotonic time of the last run, finished?)
 
 
-def _cancel_square_off_entries(db: Session, user: User, app_id, token, reads, cutoff: str = '15:15') -> None:
+def _cancel_square_off_entries(db: Session, user: User, app_id, token, reads, cutoff: str = _DEFAULT_SQUARE_OFF) -> None:
     """SQUARE-OFF, one book: everything intraday is closed by the owner's rule, so the user's own pending INTRADAY
     orders in stocks the platform does not hold (and FYERS shows no position in) that were working when square-off
     began are cancelled - a fill after the cutoff would only leave a position for FYERS's 15:20 auto square-off. Never
@@ -2101,10 +2589,9 @@ def _square_off_sim(db: Session) -> int:
                 o.closed_at = datetime.utcnow()
                 o.note = 'Sim — unfilled at session end, cancelled.'
             else:
-                exit_px = pm.get(watchpins.bare(o.symbol)) or o.target or o.fill_price or o.entry
-                exit_px = _apply_slippage(exit_px, o.side, slip, 'exit')
-                exit_px, _ = _exit_capped_at_stop(o, exit_px)
-                mark_closed(o, exit_px, note='Sim square-off at session end.', reason='square_off')
+                exit_px, _, blind = _paper_exit_price(o, pm.get(watchpins.bare(o.symbol)), slip)
+                mark_closed(o, exit_px, note='Sim square-off at session end.' + (_NO_PRICE_NOTE if blind else ''),
+                            reason='square_off')
             changed += 1
     if changed:
         db.commit()
@@ -2146,6 +2633,8 @@ def _loss_guard(db: Session, cfg: dict) -> int:
     uids += [u.id for u in db.query(User).filter(User.trading_mode == 'live').all()
              if not u.sim_enabled and u.id not in uids]
     for uid in uids:
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: the lease holder flattens, not us
         try:
             u = db.get(User, uid)
             if u is None or u.sim_enabled:
@@ -2177,6 +2666,8 @@ def _book_only_passes(db: Session, busy: set) -> None:
     if not is_market_day(now.date()) or not ('09:15' <= now.strftime('%H:%M') < '15:31'):
         return
     for u in db.query(User).filter(User.trading_mode == 'live').all():
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: no adoption, legs or square-off from us
         if u.sim_enabled or u.id in busy or time.monotonic() - _BOOK_ONLY_AT.get(u.id, -1e9) < _BOOK_ONLY_SECONDS:
             continue
         if not _one_book(u):
@@ -2190,8 +2681,37 @@ def _book_only_passes(db: Session, busy: set) -> None:
             print(f'[order-engine] book pass skipped (user {u.id}): {type(e).__name__}: {e}')
 
 
+_SQ_STEP_ALERT_AT: dict = {}          # square-off step name -> monotonic time its failure was last alerted
+
+
+def _square_off_all(db: Session) -> int:
+    """The end-of-pass square-off steps, EACH on its own: an exception in one (paper, the practice simulation) never
+    skips another - above all the LIVE square-off. A failure is rolled back, logged and alerted (at most every 10
+    minutes per step); the step runs again on the next pass."""
+    n = 0
+    for name, step in (('paper', _square_off_paper), ('live', _square_off_live), ('simulation', _square_off_sim)):
+        try:
+            n += step(db) or 0
+        except Exception as e:
+            db.rollback()
+            print(f'[order-engine] {name} square-off failed: {type(e).__name__}: {e}')
+            if _mono() - _SQ_STEP_ALERT_AT.get(name, -1e9) >= 600:
+                _SQ_STEP_ALERT_AT[name] = _mono()
+                try:
+                    _send_owner_alert(f'The {name} square-off step failed ({type(e).__name__}); it is retried every '
+                                      'pass and the other square-off steps still ran. Check the order-engine log.')
+                except Exception:
+                    pass
+    return n
+
+
 def tick(db: Session, live_sync: bool = True) -> int:
-    """One processing pass: auto-trade, fills/exits, live sync, end-of-day square-off."""
+    """One processing pass: auto-trade, fills/exits, live sync, end-of-day square-off.
+
+    Fenced: every step that can reach the broker or change a row is skipped once `_pass_must_stop()` (the
+    lease is lost or past its deadline, or the process is shutting down) - the engine holding the lease does it."""
+    if _pass_must_stop():
+        return 0
     # Entries are isolated: an exception while looking for NEW trades must never stop the passes below
     # that manage money already in the market (fill sync, stops, square-off).
     created = 0
@@ -2202,7 +2722,17 @@ def tick(db: Session, live_sync: bool = True) -> int:
     except Exception as e:
         db.rollback()
         print(f'[order-engine] capital refresh failed: {type(e).__name__}')
+    if _pass_must_stop():
+        return created
+    try:                                 # unfilled ORB limits whose setup was withdrawn: BEFORE new entries, so the
+        from radar.utils import load_config as _lc0   # position slot it held is free for them this pass
+        created += _withdraw_orb_limits(db, _lc0())
+    except Exception as e:
+        db.rollback()
+        print(f'[order-engine] ORB limit withdrawal check failed: {type(e).__name__}: {e}')
     for _entries in (_auto_trade, _auto_trade_smc):
+        if _pass_must_stop():
+            break                        # lease lost / shutting down: no NEW trades from this process
         try:
             created += _entries(db)
         except Exception as e:
@@ -2211,11 +2741,22 @@ def tick(db: Session, live_sync: bool = True) -> int:
     from radar.utils import load_config, now_ist
     _cfg = load_config()             # exit-engine knobs (breakeven/partial/velocity)
     _now_i = now_ist()               # IST clock for the velocity-governor cutoff
+    if _pass_must_stop():
+        return created
     try:                                 # semi tickets: expired / withdrawn (radar calls; never blocks exits)
         created += _expire_awaiting(db)
     except Exception as e:
         db.rollback()
         print(f'[order-engine] ticket expiry check failed: {type(e).__name__}: {e}')
+    if _pass_must_stop():
+        return created
+    try:                                 # unfilled ORB limits end at the new-trade cutoff (never blocks exits)
+        created += _expire_orb_limits(db, _cfg)
+    except Exception as e:
+        db.rollback()
+        print(f'[order-engine] ORB limit expiry failed: {type(e).__name__}: {e}')
+    if _pass_must_stop():
+        return created
     try:                                 # the daily loss limit, for every user who holds something
         created += _loss_guard(db, _cfg)
     except Exception as e:
@@ -2226,21 +2767,22 @@ def tick(db: Session, live_sync: bool = True) -> int:
               .all())
     # Plus live positions closed in the last hours whose protective orders are not yet confirmed dead at the
     # broker: a failed cancel must be retried even though the row itself is finished.
-    from datetime import timedelta as _td
-    active += [o for o in db.query(Order).filter(
-        Order.mode == 'live', Order.status == 'closed', Order.closed_at >= datetime.utcnow() - _td(hours=8),
-        Order.broker_order_id.isnot(None)).all()]
+    active += _closed_rows_to_sweep(db)
     by_user: dict[int, list[Order]] = {}
     for o in active:
         by_user.setdefault(o.user_id, []).append(o)
+    if _pass_must_stop():
+        return created
     _book_only_passes(db, {uid for uid, rows in by_user.items() if any(o.mode == 'live' for o in rows)})
-    if not active:
-        return created + _square_off_paper(db) + _square_off_live(db) + _square_off_sim(db)
+    if not active or _pass_must_stop():
+        if _pass_must_stop():
+            return created
+        return created + _square_off_all(db)
 
     changed = 0
     for user_id, orders in by_user.items():
-        if _STOPPING is not None and _STOPPING.is_set():
-            break                      # shutting down: finish cleanly, the next engine carries on
+        if _pass_must_stop():
+            break                      # shutting down / lease lost: finish cleanly, the next engine carries on
         user = db.get(User, user_id)
         if user is None:
             continue
@@ -2259,41 +2801,155 @@ def tick(db: Session, live_sync: bool = True) -> int:
                                                    or (o.stop and not o.stop_order_id and o.id not in _COVERED_BY_USER)))
                      for o in live) or user_id in _BOOK_URGENT
         if live and (live_sync or urgent):
+            db.commit()                # everything so far is saved before a live pass that may roll back
             try:
                 changed += _sync_live(db, user, live)
             except Exception as e:
-                print(f'live order sync skipped (user {user_id}): {e}')
+                db.rollback()          # a half-applied change of the failed pass must not ride on a later commit
+                print(f'live order sync skipped (user {user_id}): {type(e).__name__}: {e}')
     if changed:
         db.commit()
-    return created + changed + _square_off_paper(db) + _square_off_live(db) + _square_off_sim(db)
+    if _pass_must_stop():
+        return created + changed         # the engine that holds the lease now does the square-off
+    return created + changed + _square_off_all(db)
 
 
-# Short, so a CRASHED engine is replaced within ~45s. A heartbeat task renews it every 10s independently of
+def _closed_rows_to_sweep(db: Session) -> list:
+    """Live positions closed in the last hours: the sweep in _sync_live makes sure none of their orders is left working.
+    A position ADOPTED from FYERS can have no entry order id (it was built by a part-filled order) - it is swept too."""
+    from datetime import timedelta as _td
+    return db.query(Order).filter(
+        Order.mode == 'live', Order.status == 'closed', Order.closed_at >= datetime.utcnow() - _td(hours=8),
+        (Order.broker_order_id.isnot(None)) | (Order.source == 'fyers')).all()
+
+
+# Short, so a CRASHED engine is replaced within ~65s (TTL + takeover grace). A heartbeat task renews it every 10s independently of
 # the pass, so a slow pass (broker timeouts) never loses the lease while the process is alive.
-_LEASE_TTL_SECONDS = 45
+# Balanced for a SLOW-but-working database (review 2026-12-19): a lease attempt may take up to 20 s (15 s per round
+# trip) and the deadline is 45 s after the last good renewal - one slow attempt plus a heartbeat interval fits, so
+# the only engine does not fence itself (skipping stops and the 15:00 square-off) just because ADB is slow. Another
+# engine can take over only at TTL + grace = 65 s, 20 s after the holder has stopped acting.
+_LEASE_TTL_SECONDS = 60
 _LEASE_HEARTBEAT_SECONDS = 10
+_LEASE_ATTEMPT_SECONDS = 20         # hard cap on one lease attempt (asyncio.wait_for); a hung DB call counts as error
+# A lease that has expired is taken over only once it is this much PAST its expiry. Every pod stamps and reads
+# the expiry with its own clock; this margin absorbs clock skew between nodes so a holder whose clock runs
+# behind is never displaced while it still thinks it holds the lease (split brain).
+_LEASE_TAKEOVER_GRACE_SECONDS = 5
+# How long shutdown waits for a running pass to finish (inside the pod's 60s termination grace).
+_SHUTDOWN_WAIT_SECONDS = 45
+# Lease DEADLINE: a pass may act only while the last SUCCESSFUL renewal is younger than TTL - this margin. If the
+# heartbeat hangs (a DB round trip that never returns) nothing ever reports "lost"; the deadline still stops this
+# process 15 s before the lease it last wrote expires - and another engine needs that expiry + the grace to take it.
+_LEASE_SAFETY_SECONDS = 15
+_LEASE_RENEWED_AT = [None]          # time.monotonic() of the last successful renewal (set only by the engine loop)
+# Per round trip limit (ms) for the lease statements on Oracle (python-oracledb Connection.call_timeout; 0 = none).
+_LEASE_CALL_TIMEOUT_MS = 15000
+# One loud owner alert when the ACTIVE engine stops acting (lease lost / deadline passed), at most this often.
+_STANDBY_ALERT_EVERY_SECONDS = 600
+_STANDBY_ALERT_AT = [None]
+# Set by the heartbeat when the lease could not be renewed while a pass is running: the pass stops at the next
+# user boundary (as on shutdown). Fencing: the holder stops acting within one heartbeat (10s) of losing the lease,
+# long before another engine may take it (TTL 45s + grace).
+_LEASE_LOST = _threading.Event()
+
+
+def _lease_past_deadline(now_mono: float | None = None) -> bool:
+    import time
+    at = _LEASE_RENEWED_AT[0]
+    if at is None:
+        return False                    # no engine loop in this process (tests, tools): no deadline
+    return (now_mono if now_mono is not None else time.monotonic()) - at > _LEASE_TTL_SECONDS - _LEASE_SAFETY_SECONDS
+
+
+def _pass_must_stop() -> bool:
+    """A running pass must stop early: the process is shutting down, it no longer holds the engine lease, or its
+    last successful renewal is too old to be sure it still does (deadline)."""
+    return (_STOPPING is not None and _STOPPING.is_set()) or _LEASE_LOST.is_set() or _lease_past_deadline()
+
+
+def _lease_decision(was_leader, status: str, since_renewal: float) -> tuple:
+    """(leader, close_sockets, reopen_sockets) after one lease attempt. Pure.
+    status: 'held' (renewed/taken), 'lost' (another engine holds it), 'error' (DB unreachable / timed out).
+    One transient error while our lease is still valid by the deadline changes nothing (no socket flapping)."""
+    if status == 'held':
+        return True, False, not was_leader
+    if status == 'lost':
+        return False, bool(was_leader), False
+    if was_leader and since_renewal <= _LEASE_TTL_SECONDS - _LEASE_SAFETY_SECONDS:
+        return True, False, False
+    return False, bool(was_leader), False
+
+
+class _call_timeout:
+    """Context manager: a per-round-trip limit on ONE driver connection (python-oracledb `Connection.call_timeout`,
+    milliseconds), restored on exit. Use it only while the connection is HELD (a Core connection inside its own
+    `with`), so it is restored before the connection goes back to the pool - set on a Session's connection it
+    leaked: the commit returned the connection to the pool before the restore. A no-op where the driver has no
+    such attribute (SQLite). Never raises by itself."""
+    def __init__(self, raw, ms: int):
+        self.target, self.ms, self.raw, self.old = raw, ms, None, None
+
+    def __enter__(self):
+        try:
+            raw = self.target
+            if hasattr(raw, 'call_timeout'):
+                self.raw, self.old = raw, raw.call_timeout
+                raw.call_timeout = self.ms
+        except Exception:
+            self.raw = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.raw is not None:
+            try:
+                self.raw.call_timeout = self.old
+            except Exception:
+                pass
+        return False
 
 
 def _hold_lease(db: Session, holder: str, name: str = 'order-engine', ttl: int = _LEASE_TTL_SECONDS) -> bool:
-    """True when THIS process is the one order engine allowed to act. A single database row is the lock:
-    it is taken (or renewed) only by its current holder, or by anyone once it has expired. Two engines
-    (e.g. the scanner pod and a separate order-engine pod both switched on by a deploy) would each place
-    entries, legs and exits; with the lease the second one idles until the first stops renewing."""
+    """True when the lease is held (see _lease_status)."""
+    return _lease_status(db, holder, name, ttl) == 'held'
+
+
+def _lease_status(db: Session, holder: str, name: str = 'order-engine', ttl: int = _LEASE_TTL_SECONDS) -> str:
+    """'held' when THIS process is the one order engine allowed to act. A single database row is the lock:
+    it is taken (or renewed) only by its current holder, or by anyone once it has expired (by more than
+    _LEASE_TAKEOVER_GRACE_SECONDS). Two engines (e.g. the scanner pod and a separate order-engine pod both
+    switched on by a deploy) would each place entries, legs and exits; with the lease the second one idles
+    until the first stops renewing."""
     from datetime import timedelta
     from sqlalchemy import or_
+    from sqlalchemy.exc import IntegrityError
     now = datetime.utcnow()
+    stale = now - timedelta(seconds=_LEASE_TAKEOVER_GRACE_SECONDS)
+    from sqlalchemy import insert, select, update
+    t = EngineLease.__table__
     try:
-        n = (db.query(EngineLease)
-             .filter(EngineLease.name == name, or_(EngineLease.holder == holder, EngineLease.expires_at < now))
-             .update({'holder': holder, 'expires_at': now + timedelta(seconds=ttl)}, synchronize_session=False))
-        if n == 0 and db.query(EngineLease).filter_by(name=name).first() is None:
-            db.add(EngineLease(name=name, holder=holder, expires_at=now + timedelta(seconds=ttl)))
-            n = 1
-        db.commit()
-        return n == 1
+        # Its OWN connection, held for the whole attempt: the short round-trip limit is set and restored while
+        # it is checked out, so it can never reach another thread through the pool (`db` only gives the bind).
+        with db.get_bind().connect() as conn:
+            with _call_timeout(getattr(conn.connection, 'driver_connection', None), _LEASE_CALL_TIMEOUT_MS):
+                with conn.begin():
+                    n = conn.execute(update(t).where(t.c.name == name, or_(t.c.holder == holder, t.c.expires_at < stale))
+                                     .values(holder=holder, expires_at=now + timedelta(seconds=ttl))).rowcount
+                    if n == 0 and conn.execute(select(t.c.name).where(t.c.name == name)).first() is None:
+                        conn.execute(insert(t).values(name=name, holder=holder, expires_at=now + timedelta(seconds=ttl)))
+                        n = 1
+        return 'held' if n == 1 else 'lost'
+    except IntegrityError:
+        return 'lost'       # lost the race to insert the row: the other engine holds it
     except Exception:
-        db.rollback()      # includes losing the race to insert the row: the other engine holds it
-        return False
+        return 'error'
+
+
+def _safe_rollback(db) -> None:
+    try:
+        db.rollback()
+    except Exception:
+        pass
 
 
 def _release_lease(holder: str, name: str = 'order-engine') -> None:
@@ -2313,14 +2969,20 @@ def _release_lease(holder: str, name: str = 'order-engine') -> None:
         db.close()
 
 
-def _renew_lease(holder: str) -> bool:
-    """Heartbeat: renew (or take) the lease on its own DB session, independent of the engine pass."""
+def _renew_lease(holder: str) -> str:
+    """Heartbeat: renew (or take) the lease on its own DB session, independent of the engine pass. Returns the
+    _lease_status ('held' / 'lost' / 'error')."""
     from .db import SessionLocal
     db = SessionLocal()
     try:
-        return _hold_lease(db, holder)
+        return _lease_status(db, holder)
+    except Exception:
+        return 'error'
     finally:
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            pass
 
 
 async def run_order_engine() -> None:
@@ -2338,24 +3000,54 @@ async def run_order_engine() -> None:
     holder = f'{socket.gethostname()}:{os.getpid()}'
     print(f'[order-engine] on ({holder}) — paper auto fill/close + live broker sync (market hours)')
     passes = 0
-    state = {'leader': None, 'active': False}
+    state = {'leader': None, 'active': False, 'sockets_due': False}
     ticks_day = None
     running = None                      # the pass currently executing in a worker thread, if any
 
-    def set_leader(v: bool) -> None:
-        if v != state['leader']:
-            state['leader'] = v
-            print(f'[order-engine] {holder} is now ' + ('ACTIVE (holds the engine lease)' if v
-                  else 'STANDBY (another order engine holds the lease)'))
+    import time as _time
+
+    def on_status(status: str) -> None:
+        """Apply one lease attempt (from the pass loop or the heartbeat) - see _lease_decision."""
+        if status == 'held':
+            _LEASE_RENEWED_AT[0] = _time.monotonic()
+        since = _time.monotonic() - (_LEASE_RENEWED_AT[0] if _LEASE_RENEWED_AT[0] is not None else -1e9)
+        was = state['leader']
+        leader, close, reopen = _lease_decision(was, status, since)
+        if status == 'error':
+            print(f'[order-engine] lease renewal failed ({holder}); '
+                  + ('still within the lease deadline' if leader else 'treating the lease as lost'))
+        state['leader'] = leader
+        if leader:
+            _LEASE_LOST.clear()
+        else:
+            _LEASE_LOST.set()          # a running pass stops at its next step / user (see _pass_must_stop)
+        if close:
+            _stop_order_sockets()      # they can cancel an OCO sibling; the new holder opens its own
+        if reopen:
+            state['sockets_due'] = True   # regained: reopen the order sockets on the very next pass, not in ~60 s
+        if leader != was:
+            print(f'[order-engine] {holder} is now ' + ('ACTIVE (holds the engine lease)' if leader
+                  else 'STANDBY (does not hold the engine lease)'))
+        if was and not leader:          # the ACTIVE engine stopped acting: tell the owner, once
+            _alert_standby('another order engine holds the lease' if status == 'lost'
+                           else 'the database did not confirm the lease within its deadline')
+
+    async def attempt(fn, *args) -> str:
+        """One lease round trip with a hard limit: a hung DB call counts as an error (its thread may linger)."""
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=_LEASE_ATTEMPT_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return 'error'
 
     async def heartbeat() -> None:
         while True:
             await asyncio.sleep(_LEASE_HEARTBEAT_SECONDS)
             if state['active']:
-                try:
-                    set_leader(await asyncio.to_thread(_renew_lease, holder))
-                except Exception as e:
-                    print(f'[order-engine] lease heartbeat error: {e}')
+                on_status(await attempt(_renew_lease, holder))
+                if state['leader'] and _lease_past_deadline():
+                    on_status('error')
 
     hb = asyncio.create_task(heartbeat())
     try:
@@ -2369,8 +3061,8 @@ async def run_order_engine() -> None:
                     # Run during market hours OR whenever a user has an accelerated sim session on.
                     state['active'] = bool(market or scanners.any_sim_active(db))
                     if state['active']:
-                        set_leader(await asyncio.to_thread(_hold_lease, db, holder))
-                        if state['leader']:
+                        on_status(await attempt(_renew_lease, holder))
+                        if state['leader'] and not _pass_must_stop():
                             if market and ticks_day != now.date():    # once a day: per-symbol tick sizes
                                 ticks_day = now.date()
                                 from . import broker_orders
@@ -2382,33 +3074,92 @@ async def run_order_engine() -> None:
                             running = asyncio.ensure_future(asyncio.to_thread(tick, db, passes % 4 == 0))
                             await asyncio.shield(running)
                             running = None
-                            if market and passes % 12 == 1:   # ~every 60s: keep live Order WebSockets connected
+                            if market and (passes % 12 == 1 or state.pop('sockets_due', False)):
+                                # ~every 60s, and at once after (re)gaining the lease: keep live Order WebSockets up
                                 try:
                                     from .order_ws import sync_order_sockets
                                     await asyncio.to_thread(sync_order_sockets, db)
                                 except Exception as e:
                                     print(f'[order-engine] order-ws sync error: {e}')
                 finally:
+                    state['pass_running'] = running is not None and not running.done()
                     if running is not None and not running.done():
                         # Cancelled mid-pass (shutdown): the worker thread cannot be interrupted. Tell it to
                         # stop early and WAIT for it, so the session is not closed under it and the lease is
                         # not handed to the next engine while this one is still placing orders.
                         _STOPPING.set()
                         import time as _t
-                        deadline = _t.monotonic() + 45      # inside the pod's 60s termination grace
+                        deadline = _t.monotonic() + _SHUTDOWN_WAIT_SECONDS   # inside the pod's 60s grace
                         while not running.done() and _t.monotonic() < deadline:
                             try:                       # shutdown cancels this task more than once; each
                                 await asyncio.wait({running}, timeout=1)   # cancel must not end the wait
                             except asyncio.CancelledError:
                                 continue
-                    db.close()
+                        state['pass_running'] = not running.done()
+                    if state.get('pass_running'):
+                        print('[order-engine] the running pass did not finish within the shutdown wait; the lease is '
+                              'NOT released (it expires on its own) so no other engine acts while it may still run')
+                    else:
+                        db.close()
             except Exception as e:
                 print(f'[order-engine] tick error: {e}')
             await asyncio.sleep(5)
     finally:
         hb.cancel()
-        if state['leader']:
+        _LEASE_RENEWED_AT[0] = None
+        # Release only when nothing of this process can still act: a pass thread that outlived the shutdown wait
+        # keeps the lease until it expires (TTL), so the next engine cannot overlap with it.
+        if state['leader'] and not state.get('pass_running'):
             _release_lease(holder)
+
+
+def _alert_standby(why: str, now_mono: float | None = None) -> None:
+    """ONE loud owner alert (and a log line) when the active order engine stops acting - at most one per
+    _STANDBY_ALERT_EVERY_SECONDS. If no other engine takes over, nobody is managing stops, targets or the
+    square-off. Never raises; never blocks (the send runs on its own thread)."""
+    import time
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    last = _STANDBY_ALERT_AT[0]
+    if last is not None and now_mono - last < _STANDBY_ALERT_EVERY_SECONDS:
+        return
+    _STANDBY_ALERT_AT[0] = now_mono
+    text = (f'The order engine stopped acting ({why}). Unless another order engine takes over within about a '
+            'minute, nobody is managing stops, targets or the square-off. Check the order-engine pod and the database.')
+    print('[order-engine] ALERT: ' + text)
+    try:
+        _send_owner_alert(text)
+    except Exception as e:
+        print(f'[order-engine] standby alert not sent: {type(e).__name__}: {e}')
+
+
+def _send_owner_alert(text: str) -> None:
+    """To the owner's support bot (when configured) and to every LIVE user's own alert bot, on a thread."""
+    import threading
+
+    def go():
+        from .db import SessionLocal
+        db = SessionLocal()
+        try:
+            from .pipeline_alerts import _deliver
+            _deliver(db, 'support', '🚨 ' + text)
+            for u in db.query(User).filter(User.trading_mode == 'live').all():
+                if not u.sim_enabled:
+                    _deliver(db, f'u{u.id}', '🚨 ' + text)
+        except Exception as e:
+            print(f'[order-engine] standby alert delivery failed: {type(e).__name__}: {e}')
+        finally:
+            db.close()
+    threading.Thread(target=go, name='engine-standby-alert', daemon=True).start()
+
+
+def _stop_order_sockets() -> None:
+    """Close every order WebSocket this process holds (best-effort; never raises)."""
+    try:
+        from .order_ws import _MANAGER
+        for uid in _MANAGER.active_users():
+            _MANAGER.stop(uid)
+    except Exception as e:
+        print(f'[order-engine] could not close order sockets: {e}')
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -2418,7 +3169,17 @@ async def run_order_engine() -> None:
 _POSITION_LAG_SECONDS = 30        # ignore a "flat" positions read this soon after the entry fill
 _PARTIAL_ENTRY_WAIT_SECONDS = 0   # a part-filled entry: cancel the rest at once, so the filled part gets its stop
 _MAX_STOP_LEG_REJECTS = 3         # stop order refused this many times -> exit the position at market
-_STOP_LEG_REJECTS: dict[int, int] = {}      # stop accepted, then rejected/cancelled by the broker
+_STOP_LEG_REJECTS: dict[int, int] = {}      # stop accepted, then REJECTED by the broker: count in the current window
+# A stop accepted and then rejected (review 2026-12-18): the count resets only once a stop has been seen WORKING for
+# _STOP_WORKING_RESET_SECONDS without a break; every _STOP_REJECT_ALERT_EVERY rejections the user is told again; after
+# _STOP_REJECTS_TO_EXIT within _STOP_REJECT_WINDOW_SECONDS an APP position is exited at market (a FYERS-placed or merged
+# one never is - it is re-placed and the user told loudly).
+_STOP_REJECTS_TO_EXIT = 5
+_STOP_REJECT_WINDOW_SECONDS = 30 * 60
+_STOP_WORKING_RESET_SECONDS = 5 * 60
+_STOP_REJECT_ALERT_EVERY = 3
+_STOP_REJECT_AT: dict = {}                  # order id -> [_mono() of each rejection in the window]
+_STOP_WORKING_SINCE: dict = {}              # order id -> (stop order id, _mono() first seen working)
 _STOP_PLACE_REFUSALS: dict[int, int] = {}   # stop refused outright at placement (reset when one is accepted)
 _LEG_UNCERTAIN_GRACE = 30                 # seconds to wait for that leg to show in the book before re-placing
 _OWN_CANCELS: set = set()                 # leg order ids WE cancelled (so they are not counted as broker refusals)
@@ -2503,7 +3264,167 @@ def _drop_leg(o: Order, attr: str, book: dict | None) -> None:
         if not _app_tagged((info or {}).get('tag')):
             _absorb_more(o, fq)                        # a user order adopted as this leg: once it is detached its fills
                                                        # count as "the user's own", and they are already on the row
+        _remember_booked(o, bid)                       # its fills are on the row now: never attached (booked) again
     setattr(o, attr, None)
+
+
+def _booked_ids(o: Order) -> set:
+    """Broker order ids whose fills are already booked on this row (orders.booked_order_ids)."""
+    return {x for x in str(getattr(o, 'booked_order_ids', None) or '').split(',') if x}
+
+
+def _remember_booked(o: Order, bid) -> None:
+    bid = str(bid or '')
+    if bid and bid not in (_EXIT_WANTED, _EXIT_UNCONFIRMED) and ',' not in bid and bid not in _booked_ids(o):
+        o.booked_order_ids = ','.join([x for x in str(o.booked_order_ids or '').split(',') if x] + [bid])
+
+
+def _has_flag(o: Order, ch: str) -> bool:
+    return ch in str(getattr(o, 'price_flags', None) or '')
+
+
+def _set_flag(o: Order, ch: str) -> None:
+    if not _has_flag(o, ch):
+        o.price_flags = (str(o.price_flags or '') + ch)[:16]
+
+
+def _entry_proven(o: Order) -> bool:
+    """The FYERS-placed shares in this row are priced from the user's own fills (never true for a row written before
+    orders.price_flags existed: those were priced from FYERS's day average)."""
+    return _has_flag(o, 'F') and not _has_flag(o, 'A')
+
+
+_INTRADAY_BOOK = ('INTRADAY', 'CO', 'BO')
+
+
+def _hand_fills_left(db: Session, user_id, sym: str, book_side: int, book: dict, true: dict | None = None):
+    """EXCLUSION ATTRIBUTION. The user's own (untagged) intraday fills on one side of a stock today (`book_side` 1 buy /
+    -1 sell) that no row of theirs accounts for yet: (shares, cost, lowest price, highest price) - what the order
+    book shows in total, less what each of today's rows in the stock has already taken from it at the price it took it:
+      * a row whose ENTRY is on that side took its quantity less its own app-tagged entry fill (an adopted position:
+        all of it; an app position: only shares merged into it) - at its fill price, which must itself be proven;
+      * a row whose EXIT is on that side took the shares it has closed (all, when closed; else the booked part) less
+        its own app-tagged exit fills - at the price they were booked at, which must not be an approximate one.
+    None when any of that cannot be said exactly (an earlier row priced approximately or written before the fix, a
+    fill with no price, a row that sold more than it held). `true` = the trade book's averages {order id: (qty, price)}
+    where it has exactly an order's fills; else the order book's traded price."""
+    from radar.utils import now_ist
+    true = true or {}
+
+    def priced(bid, v):
+        f = int(v.get('filled_qty') or 0)
+        px = true[bid][1] if (bid in true and int(true[bid][0]) == f) else v.get('traded_price')
+        px = float(px or 0)
+        return f, (px if px > 0 else None)
+
+    qty, cost, lo, hi = 0, 0.0, None, None
+    tagged: dict = {}                                  # app tag -> [(order id, filled, price)]
+    for bid, v in (book or {}).items():
+        if watchpins.bare(str(v.get('symbol') or '')) != sym or not int(v.get('filled_qty') or 0):
+            continue
+        if str(v.get('product') or 'INTRADAY').upper() != 'INTRADAY':
+            continue                                   # (a CO / BO position is never on a row: audit L-A8)
+        side = int(v.get('side') or 0)
+        if side not in (1, -1):
+            return None
+        f, px = priced(bid, v)
+        if px is None:
+            return None                                # FYERS gave no price for a fill: nothing is proven
+        tag = str(v.get('tag') or '')
+        if _app_tagged(tag):
+            tagged.setdefault(tag, []).append((bid, f, px, side))
+            continue
+        if side != book_side:
+            continue
+        qty += f; cost += f * px
+        lo = px if lo is None else min(lo, px)
+        hi = px if hi is None else max(hi, px)
+    today = now_ist().date()
+    for r in db.query(Order).filter(Order.user_id == user_id, Order.mode == 'live', Order.sim == 0,
+                                    Order.status.in_(('open', 'closed'))).all():
+        if watchpins.bare(r.symbol) != sym or _ist_date(r.created_at) != today:
+            continue
+        d = 1 if r.side == 'LONG' else -1
+        rq = int(r.qty or 0)
+        if d == book_side:                             # its ENTRY is on this side
+            own = [x for x in tagged.get(f'rr{r.id}', []) if x[3] == book_side]
+            own_q, own_cost = sum(x[1] for x in own), sum(x[1] * x[2] for x in own)
+            take = rq - own_q
+            if take < 0:
+                return None
+            if take:
+                if r.fill_price is None or not _entry_proven(r):
+                    return None
+                qty -= take; cost -= rq * float(r.fill_price) - own_cost
+        else:                                          # its EXIT is on this side
+            done = rq if r.status == 'closed' else int(r.booked_qty or 0)
+            mine = [x for t, xs in tagged.items() for x in xs if x[3] == book_side
+                    and (t in (f'rr{r.id}s', f'rr{r.id}t') or t.startswith(f'rr{r.id}x'))]
+            if r.status != 'closed':                   # an open row: only what is booked on it (a leg still working
+                booked = _booked_ids(r)                # with fills is not)
+                mine = [x for x in mine if x[0] in booked]
+            own_q, own_cost = sum(x[1] for x in mine), sum(x[1] * x[2] for x in mine)
+            take = done - own_q
+            if take < 0:
+                return None
+            if take:
+                if r.fill_price is None or _has_flag(r, 'X'):
+                    return None
+                # the user's own orders adopted as this row's legs are priced from the book; anything else it closed
+                # was closed OUTSIDE the app and must have been priced from the user's fills ('P')
+                ids = {r.stop_order_id, r.target_order_id, r.exit_order_id} | _booked_ids(r)
+                legs = sum(int(v.get('filled_qty') or 0) for bid, v in (book or {}).items()
+                           if bid in ids and not _app_tagged(v.get('tag')) and int(v.get('side') or 0) == book_side
+                           and watchpins.bare(str(v.get('symbol') or '')) == sym)
+                if take > legs and not _has_flag(r, 'P'):
+                    return None
+                got = (r.gross_pnl if r.gross_pnl is not None else r.pnl) if r.status == 'closed' else r.booked_pnl
+                value = done * float(r.fill_price) + d * float(got or 0.0)
+                qty -= take; cost -= value - own_cost
+    return qty, cost, lo, hi
+
+
+def _lot_from_fills(left, n: int):
+    """The price of `n` shares when the unattributed fills are exactly those shares and the price lies inside the range
+    that traded - else None."""
+    if left is None or int(n) <= 0:
+        return None
+    qty, cost, lo, hi = left
+    if qty != int(n) or lo is None:
+        return None
+    px = cost / int(n)
+    if not (lo - 0.005 <= px <= hi + 0.005):
+        return None                                    # outside what traded: the attribution is wrong somewhere
+    return min(max(px, lo), hi)
+
+
+def _lot_cost(db: Session, user: User, sym: str, side: str, n: int, book: dict, app_id=None, token=None):
+    """What the `n` shares the user bought (sold short) in FYERS - the lot being adopted or merged now - really cost:
+    the stock's untagged entry-side fills today less what earlier rows already account for (`_hand_fills_left`). FYERS's
+    own average for the position is a DAY average: it blends in every earlier trade in the stock today (owner's
+    BHARTIARTL / POLICYBZR, 2026-12-18), so it is never used when this proves the price. None = not proven; the caller
+    still adopts/merges at once (protection first) and marks the entry approximate.
+    The trade book (true, untruncated averages) is read ONCE and only when the order book already proves the lot; when
+    it cannot be read the order book's prices are used (accurate to a paisa a share)."""
+    try:
+        sym = watchpins.bare(sym)
+        book_side = 1 if side == 'LONG' else -1
+        left = _hand_fills_left(db, user.id, sym, book_side, book)
+        # (the order book's prices can be a paisa off: only the QUANTITY must match before the one trade-book read;
+        # the price-range check is made on the true prices below)
+        if left is None or left[0] != int(n) or left[2] is None:
+            return None
+        true = {}
+        if app_id and token:
+            from .broker_orders import fetch_trade_averages, OrderError
+            try:
+                true = fetch_trade_averages(app_id, token)
+            except OrderError:
+                true = {}
+        return _lot_from_fills(_hand_fills_left(db, user.id, sym, book_side, book, true), n)
+    except Exception as e:                             # pricing is never a reason not to adopt
+        print(f'[order-engine] lot cost not worked out for {sym}: {type(e).__name__}: {e}')
+        return None
 
 
 def _resolve_entry(o: Order, info: dict) -> bool:
@@ -2527,6 +3448,7 @@ def _resolve_entry(o: Order, info: dict) -> bool:
         o.fill_price = info.get('traded_price') or o.entry
         o.filled_at = datetime.utcnow()
         o.exit_sent_at = None      # while pending this held the entry send time
+        decision_log.on_fill(o)    # pure recording; never raises
         return True
     if st in ('cancelled', 'rejected'):
         o.status = st
@@ -2547,31 +3469,117 @@ _EXIT_REFUSED: dict[int, float] = {}   # order id -> when the broker refused its
 _EXIT_RETRY_SECONDS = 60               # wait this long before trying that exit again
 
 
-def _flat_exit_price(db: Session, o: Order, net: dict | None):
-    """Exit price for a position the BROKER closed (its own square-off, or the user in the FYERS app).
-    Returns (price, quality):
-      'exact'   FYERS' average sell (long) / buy (short) price for the symbol today. Only trusted when this is
-                the user's ONLY live trade in that symbol today and we booked no part of it ourselves -
-                otherwise that average blends in other trades;
-      'approx'  the last traded price;
-      'unknown' the broker told us nothing (e.g. a row carried over from an earlier day): the fill price is
-                used so the row can close, and the P&L is explicitly not real."""
-    net = net or {}
+def _own_unbooked_fills(o: Order, book: dict):
+    """The row's OWN exit-side fills not booked on it yet: its attached stop/target/exit orders and every order carrying
+    its tags (rr<id>s / rr<id>t / rr<id>x...), less those already booked (orders.booked_order_ids). Returns
+    (qty, cost, untagged qty, untagged cost) - the untagged part = the user's own orders adopted as its legs, which
+    `_hand_fills_left` also counts as the user's - or None when a fill has no price."""
+    exit_side = -1 if o.side == 'LONG' else 1
+    done = _booked_ids(o)
+    ids = {x for x in (o.stop_order_id, o.target_order_id, o.exit_order_id)
+           if x and x not in (_EXIT_WANTED, _EXIT_UNCONFIRMED)}
+    sym = watchpins.bare(o.symbol)
+    q = uq = 0
+    c = uc = 0.0
+    for bid, v in (book or {}).items():
+        f = int(v.get('filled_qty') or 0)
+        if not f or bid in done or int(v.get('side') or 0) != exit_side \
+                or watchpins.bare(str(v.get('symbol') or '')) != sym:
+            continue
+        tag = str(v.get('tag') or '')
+        if not (bid in ids or tag in (f'rr{o.id}s', f'rr{o.id}t') or tag.startswith(f'rr{o.id}x')):
+            continue
+        px = float(v.get('traded_price') or 0)
+        if px <= 0:
+            return None
+        q += f; c += f * px
+        if not _app_tagged(tag):
+            uq += f; uc += f * px
+    return q, c, uq, uc
+
+
+def _exit_px_from_fills(db: Session, o: Order, bk: dict, want: int):
+    """Exact exit price for `want` shares from fills: the row's own unbooked fills, topped up by the user's own hand
+    fills that no row accounts for (`_hand_fills_left`) - when together they are exactly `want` shares. Else None."""
+    own = _own_unbooked_fills(o, bk)
+    if own is None:
+        return None
+    oq, oc, uq, uc = own
+    if oq == want:
+        return oc / want
+    if oq > want:
+        return None
+    left = _hand_fills_left(db, o.user_id, watchpins.bare(o.symbol), -1 if o.side == 'LONG' else 1, bk)
+    if left is None:
+        return None
+    lq, lc, lo, hi = left
+    hand = _lot_from_fills((lq - uq, lc - uc, lo, hi), want - oq)   # (the user's orders adopted as legs are in `own`)
+    if hand is None:
+        return None
+    return (oc + hand * (want - oq)) / want
+
+
+def _only_own_legs_explain(db: Session, o: Order, bk: dict) -> bool:
+    """A flat position whose shares no fill in the book explains: one of the row's own legs is still WORKING in it, and
+    there is no exit-side fill of the user's (or the broker's square-off) that no row accounts for. Then it is almost
+    certainly our own leg that filled and the book lags; any other explanation (a hand sale) is not waited for - the
+    legs are cancelled at once."""
     try:
-        avg = float((net.get('sell_avg') if o.side == 'LONG' else net.get('buy_avg')) or 0) or None
-    except (TypeError, ValueError):
-        avg = None
-    if avg and not (o.booked_qty or 0):
-        from radar.utils import now_ist
-        today = now_ist().date()
-        # Compare bare tickers: engine rows store "SBIN", by-hand rows may store "NSE:SBIN-EQ".
-        me = watchpins.bare(o.symbol)
-        same = [x for x in db.query(Order).filter(Order.user_id == o.user_id, Order.mode == 'live',
-                                                  Order.broker_order_id.isnot(None)).all()
-                if watchpins.bare(x.symbol) == me and _ist_date(x.created_at) == today
-                and x.status in ('open', 'closed')]
-        if len(same) <= 1:
-            return avg, 'exact'
+        if not any((bk.get(x) or {}).get('status') == 'pending'
+                   for x in (o.stop_order_id, o.target_order_id, o.exit_order_id)
+                   if x and x not in (_EXIT_WANTED, _EXIT_UNCONFIRMED)):
+            return False
+        own = _own_unbooked_fills(o, bk)
+        left = _hand_fills_left(db, o.user_id, watchpins.bare(o.symbol), -1 if o.side == 'LONG' else 1, bk)
+        return own is not None and left is not None and left[0] - own[2] == 0
+    except Exception:
+        return False
+
+
+_FLAT_WAITS: dict = {}          # order id -> _mono() when FYERS first showed it flat with no fill in the book to price it
+_FLAT_WAIT_SECONDS = 15         # ...its legs are cancelled at once; only the CLOSE waits this long for the fills
+
+
+def _flat_exit_price(db: Session, o: Order, net: dict | None, book: dict | None = None, n: int | None = None,
+                     fresh=None, may_wait: bool = False):
+    """Exit price for `n` shares (default: all that is left) of a position FYERS shows closed (by our own legs whose
+    fills the order book does not show yet, by the user in the FYERS app, or by the broker's own square-off).
+    Returns (price, quality):
+      'exact'   from fills (`_exit_px_from_fills`): the row's own unbooked leg/exit fills, plus the user's own untagged
+                exit-side fills that no row accounts for yet, are EXACTLY those shares. `fresh` (a callable returning
+                a newer order book) is tried once when the pass's book does not show them yet;
+      'wait'    (only with may_wait) not proven, and one of the row's own legs is still WORKING in the book - most
+                likely it filled and the book lags the positions reply (review test_15): the caller cancels the legs
+                at once and waits up to _FLAT_WAIT_SECONDS for the fills (`_flat_wait_pass`);
+      'approx'  the last traded price - said so on the row. Never FYERS's day sell/buy average: it blends in every
+                other trade in the stock today (audit L-A7: a +10 close booked as -20);
+      'unknown' the broker told us nothing (e.g. a row carried over from an earlier day): the fill price is
+                used so the row can close, and the P&L is explicitly not real.
+    The row remembers which it was (price_flags P / X), so a later lot in the stock is never proven from an
+    approximate price."""
+    net = net or {}
+    want = _remaining(o) if n is None else int(n)
+    px = None
+    last_book = book
+    try:
+        if book is not None and want > 0:
+            px = _exit_px_from_fills(db, o, book, want)
+            if px is None and fresh is not None:
+                newer = fresh()
+                if newer is not None:
+                    last_book = newer
+                    px = _exit_px_from_fills(db, o, newer, want)
+    except Exception as e:                             # pricing is never a reason not to close the row
+        print(f'[order-engine] exit fills not read for order {o.id}: {type(e).__name__}: {e}')
+        px = None
+    if px:
+        _FLAT_WAITS.pop(o.id, None)
+        _set_flag(o, 'P')
+        return px, 'exact'
+    if may_wait and last_book is not None and _only_own_legs_explain(db, o, last_book):
+        return None, 'wait'
+    _FLAT_WAITS.pop(o.id, None)
+    _set_flag(o, 'X')
     if net.get('last_price'):
         return float(net['last_price']), 'approx'
     return (o.fill_price or o.entry), 'unknown'
@@ -2938,10 +3946,11 @@ def _drive_exit(db: Session, user: User, app_id, token, o: Order, book: dict | N
         if _leg_reply_pending(o, kind) and not getattr(o, attr) and \
                 not any(v.get('tag') == tag for v in book.values()):
             return True                # that leg was sent moments ago and is not listed yet: wait for it
+    _done = _booked_ids(o)               # (never one whose fills are already booked on the row: audit L-A1)
     for tag, attr in leg_tags.items():   # a leg known only by its tag joins the row so its fills are counted
         if not getattr(o, attr):
-            found = next((bid for bid, v in book.items() if v.get('tag') == tag and int(v.get('filled_qty') or 0)),
-                         None)
+            found = next((bid for bid, v in book.items() if v.get('tag') == tag and int(v.get('filled_qty') or 0)
+                          and bid not in _done), None)
             if found:
                 setattr(o, attr, found)
     prior = next((bid for bid, v in book.items() if v.get('tag') == _exit_tag(o)
@@ -2969,7 +3978,7 @@ def _drive_exit(db: Session, user: User, app_id, token, o: Order, book: dict | N
             positions = None           # can't verify: exiting is still the safer side
     if positions is not None and _age(o.filled_at) > _POSITION_LAG_SECONDS:
         net = positions.get(watchpins.bare(o.symbol))
-        entry_today = bool(o.broker_order_id and o.broker_order_id in book)
+        entry_today = _traded_today(o, book)
         # The symbol missing from the list means "flat" ONLY for a position not opened today (FYERS lists every
         # symbol traded today, even at zero). Missing although we bought it today = an incomplete reply: treat
         # as unknown and exit what we hold rather than assume we are flat.
@@ -2977,7 +3986,7 @@ def _drive_exit(db: Session, user: User, app_id, token, o: Order, book: dict | N
             nq = int((net or {}).get('net_qty') or 0)
             if nq == 0:
                 o.exit_order_id = None; o.exit_sent_at = None
-                px, quality = _flat_exit_price(db, o, net)
+                px, quality = _flat_exit_price(db, o, net, book)
                 mark_closed(o, px, note='Closed at broker (position already flat).' + _flat_note(quality),
                             reason=reason)
                 if quality == 'unknown':
@@ -3118,6 +4127,10 @@ _COVER_ALERTS: set = set()      # (order id, what) the user's own orders over-co
 _CAP_ZERO: dict = {}            # order id -> consecutive passes FYERS listed nothing left to cover (a single read never cancels)
 _COVERED_BY_USER: set = set()   # order ids whose whole stop is the user's own orders: normal sync cadence
 _BOOK_URGENT: set = set()       # user ids to sync on the very next pass (a user exit order just filled)
+# Legs the ORDER SOCKET cancelled because their partner leg reported FILLED (order_ws.apply_order_event):
+# sibling order id -> (partner order id, _mono() when cancelled). See _socket_oco_hold.
+_SOCKET_OCO: dict = {}
+_SOCKET_OCO_HOLD_SECONDS = 60
 _USER_FILL_SEEN: dict = {}      # broker id -> filled qty seen on a user's exit order
 _ABSORB_MISMATCH: dict = {}     # order id -> (first, last) monotonic time FYERS held more than the count let an exit send
 _ABSORB_CONFIRM_SECONDS = 15.0  # ...confirmed only on back-to-back reads spanning at least this long
@@ -3131,6 +4144,13 @@ _REDRIVE_SECONDS = 10.0         # ...such a row is re-claimed at most this often
 def _mono() -> float:
     import time
     return time.monotonic()
+
+
+def _traded_today(o: Order, book: dict) -> bool:
+    """This row's stock was traded on the account today: its own entry order is in today's order book, or the book has
+    any intraday fill in the stock (an ADOPTED position can have no entry order id). FYERS lists every stock traded
+    today in the positions reply, so such a stock MISSING from a reply means the reply is incomplete - never "flat"."""
+    return bool(o.broker_order_id and o.broker_order_id in (book or {})) or _book_held(book, o) is not None
 
 
 def _book_held(book: dict, o: Order):
@@ -3293,8 +4313,8 @@ def _user_protective_orders(book: dict, sym: str, side: str, exclude: set) -> tu
             continue
         if watchpins.bare(str(v.get('symbol') or '')) != sym or int(v.get('side') or 0) != exit_side:
             continue
-        if str(v.get('product') or 'INTRADAY').upper() not in ('INTRADAY', 'CO', 'BO'):
-            continue
+        if str(v.get('product') or 'INTRADAY').upper() != 'INTRADAY':
+            continue                                 # a CO / BO order's legs belong to that position (audit L-A8)
         if v.get('type') in (3, 4):
             stops.append((bid, v))
         elif v.get('type') == 1:
@@ -3361,6 +4381,35 @@ def _another_users_trade(db, user, sym, book) -> bool:
     return False
 
 
+def _cover_order_net(book: dict, sym: str) -> int:
+    """The signed net of today's cover / bracket order (productType CO / BO) fills in this stock (+ long, - short):
+    a position FYERS holds with its own stop, which the platform never adopts or merges (audit L-A8)."""
+    return sum(int(v.get('filled_qty') or 0) * int(v.get('side') or 0) for v in (book or {}).values()
+               if watchpins.bare(str(v.get('symbol') or '')) == sym
+               and str(v.get('product') or '').upper() in ('CO', 'BO'))
+
+
+def _cancel_orb_limits_beside_hand(db, user, sym: str) -> bool:
+    """A hand position in FYERS in a stock where an ORB limit of ours is still resting: the owner holds it by hand, so
+    the platform never enters it - the limit is cancelled (live: FYERS is asked, throttled; the row follows the order
+    book). The hand position is adopted only after that, on a later pass, so a fill of the limit that raced the cancel
+    is booked on its own row first and never counted as the owner's shares. True while such a limit exists."""
+    rest = [o for o in db.query(Order).filter(Order.user_id == user.id, Order.mode == 'live', Order.sim == 0,
+                                              Order.status == 'pending').all()
+            if _orb_limit(o) and watchpins.bare(o.symbol) == sym]
+    if not rest:
+        return False
+    for o in rest:
+        if _pass_must_stop():
+            break
+        if o.broker_order_id:
+            _cancel_orb_limit_live(db, user, o, 'you hold this stock by hand in FYERS')
+        _alert(db, user, o, 'orb_limit_hand_position',
+               f'{sym}: you opened a position in FYERS by hand, so the platform\'s resting ORB limit order '
+               f'({o.side} @ {o.entry}) is being cancelled. Your position will be protected with a stop.')
+    return True
+
+
 def _sync_book_positions(db, user, app_id, token, book, snap, get_net, open_rows, legs) -> int:
     if not snap or snap.get('eq_net') is None:
         return 0
@@ -3394,6 +4443,20 @@ def _sync_book_positions(db, user, app_id, token, book, snap, get_net, open_rows
             continue
         m = add
         _BOOK_SEEN.pop(key, None)
+        cov = _cover_order_net(book, sym)
+        if cov:
+            # An OPEN cover / bracket order position (CO, BO): FYERS itself holds its stop, and the platform's exits are
+            # INTRADAY orders that would open a second position instead of closing it (audit L-A8). Only its part of
+            # the stock's net is left alone; an INTRADAY part beside it is adopted / merged as usual.
+            from types import SimpleNamespace
+            from radar.utils import now_ist
+            _alert(db, user, SimpleNamespace(id=f'cobo-{user.id}-{sym}-{now_ist().date().isoformat()}'), 'book_cover_order',
+                   f'{sym}: a position placed in FYERS as a cover/bracket order ({cov:+d}) is open. The platform does NOT '
+                   f'manage it: no stop from the platform, not closed at square-off or by the daily loss limit. FYERS '
+                   f'holds its own stop; manage it in the FYERS app.')
+            m -= cov
+            if not m:
+                continue
         side = 'LONG' if m > 0 else 'SHORT'
         try:
             avg = float(row.get('net_avg') or (row.get('buy_avg') if m > 0 else row.get('sell_avg')) or 0) or None
@@ -3401,8 +4464,11 @@ def _sync_book_positions(db, user, app_id, token, book, snap, get_net, open_rows
             avg = None
         if not rows and _another_users_trade(db, user, sym, book):
             continue                                 # the platform's own trade for ANOTHER login on this account
+        if _cancel_orb_limits_beside_hand(db, user, sym):
+            continue                                 # adopted on a later pass, once the limit row followed the book
         if not rows:
-            changed += _adopt_position(db, user, sym, side, abs(m), avg, book, legs, ltp=row.get('last_price'))
+            changed += _adopt_position(db, user, sym, side, abs(m), avg, book, legs, ltp=row.get('last_price'),
+                                       app_id=app_id, token=token)
         elif any(o.side != side or o.exit_order_id for o in rows):
             continue                                 # a sale against the row / an exit: _sync_open settles it first
         elif len(rows) == 1:
@@ -3426,19 +4492,42 @@ def _merge_into_row(db: Session, user: User, app_id, token, o: Order, add: int, 
     sized each pass to what is held MINUS what the user's own working exit orders for this stock already cover
     (`_user_cover`), so the total never exceeds the holding and the user's orders are never cancelled under them."""
     before = _remaining(o)
-    o.qty = int(o.qty or 0) + int(add)
+    # What the added shares really cost (their own fills), worked out BEFORE the row changes. FYERS's average for the
+    # position is a DAY average - it blends in earlier, closed trades in the stock - so it is only the fallback.
+    cost = None
+    if o.fill_price is not None and not _has_flag(o, 'A') and (o.source != 'fyers' or _entry_proven(o)):
+        try:                                           # (else nothing exact to average with: no trade-book read)
+            cost = _lot_cost(db, user, watchpins.bare(o.symbol), o.side, int(add), book, app_id, token)
+        except Exception:
+            cost = None
+    q0 = int(o.qty or 0)
+    o.qty = q0 + int(add)
     o.user_fills_absorbed = _user_exit_fills(book, o, _open_legs(db, o.user_id))   # all in FYERS's net now
     o.fyers_merged = 1                                 # FYERS-placed shares in it: one-book handling until it closes
-    if avg:
-        if int(o.booked_qty or 0):
-            _note_once(o, 'P&L BASIS', ': FYERS average after part closes - approximate')
-        o.fill_price = float(avg)
+    if cost is not None:
+        # Same maths as _absorb_added_at_close: the quantity-weighted average of the row's own price and the added
+        # shares'; a part booked earlier is re-based to it, so the row's total equals FYERS's realised P&L.
+        p0, booked = float(o.fill_price), int(o.booked_qty or 0)
+        avg = (p0 * q0 + float(cost) * int(add)) / (q0 + int(add))
+        if booked:
+            o.booked_pnl = round(float(o.booked_pnl or 0.0) + (p0 - avg) * booked * (1 if o.side == 'LONG' else -1), 2)
+        o.fill_price = avg
+        if not _has_flag(o, 'A'):
+            _set_flag(o, 'F')
+    else:
+        _set_flag(o, 'A')
+        if avg:
+            if int(o.booked_qty or 0):
+                _note_once(o, 'P&L BASIS', ': FYERS average after part closes - approximate')
+            o.fill_price = float(avg)
+        _note_once(o, 'ENTRY APPROXIMATE', ': FYERS day average')
     _note_once(o, 'FYERS-PLACED QTY', f': +{add} added in FYERS')
     from types import SimpleNamespace
     _alert(db, user, SimpleNamespace(id=f'{o.id}-q{o.qty}'), 'book_merge',
            f'{watchpins.bare(o.symbol)}: the {add} shares you added in FYERS are now part of this position '
            f'({before} -> {_remaining(o)}). Its stop and target cover everything your own FYERS exit orders for '
            f'this stock (if any) do not; those orders are left as they are.')
+    decision_log.fyers_merge(db, o, add, avg, before, book)   # pure recording; never raises
     return 1
 
 
@@ -3485,7 +4574,7 @@ def _clamp_stop(sym: str, side: str, stop: float, ltp):
 
 
 def _adopt_position(db: Session, user: User, sym: str, side: str, qty: int, avg, book: dict, legs: set,
-                    ltp=None) -> int:
+                    ltp=None, app_id=None, token=None) -> int:
     """A position opened in FYERS becomes a platform row (source 'fyers'). The user's own exit orders become its legs
     only when unambiguous: the ONLY stop-type exit order (rule 'stop') / the ONLY limit exit order, each unfilled,
     no bigger than the holding and (target) not priced through the market. Every other exit order of theirs is left
@@ -3495,12 +4584,27 @@ def _adopt_position(db: Session, user: User, sym: str, side: str, qty: int, avg,
     fills = sorted((bid for bid, v in book.items() if watchpins.bare(str(v.get('symbol') or '')) == sym
                     and v.get('status') == 'filled' and not _app_tagged(v.get('tag'))
                     and int(v.get('side') or 0) == buy), key=lambda b: str(b))
+    # The entry price is what THESE shares cost (the user's own fills, by exclusion - `_lot_cost`). FYERS's average is
+    # a day average that blends in earlier trades in the stock: used only when the fills do not prove the price, and
+    # the row then says so. Either way the position is adopted NOW - its protection never waits for a price.
+    try:
+        cost = _lot_cost(db, user, sym, side, int(qty), book, app_id, token)
+    except Exception:
+        cost = None
+    try:
+        last = float(ltp or 0) or None
+    except (TypeError, ValueError):
+        last = None
+    approx = None if cost is not None else ('FYERS day average' if avg else 'last price')
+    avg = cost if cost is not None else (avg or last)
     if not avg:
-        return 0                                     # no price from FYERS: wait for a reply that has one
+        return 0                                     # no price at all from FYERS: wait for a reply that has one
     o = Order(user_id=user.id, symbol=sym, side=side, qty=int(qty), entry=float(avg), fill_price=float(avg),
               status='open', order_type='market', mode='live', sim=0, source='fyers',
               broker_order_id=fills[-1] if fills else None, filled_at=datetime.utcnow(),
-              note='Placed in FYERS; managed by the platform (one book).')
+              price_flags='A' if approx else 'F',
+              note='Placed in FYERS; managed by the platform (one book).'
+                   + (f' [ENTRY APPROXIMATE: {approx}]' if approx else ''))
     stops, targets = _user_protective_orders(book, sym, side, legs)
 
     def clean(v):
@@ -3520,7 +4624,9 @@ def _adopt_position(db: Session, user: User, sym: str, side: str, qty: int, avg,
     how = clamped = None
     if not o.stop:
         o.stop_order_id = None
-        o.stop, how = _default_stop(db, sym, side, float(avg))
+        # From the true entry; with only an approximate entry, from the LAST PRICE (a day average can sit far from
+        # the market: the stop would land on the wrong side or be clamped to 0.1% from the price).
+        o.stop, how = _default_stop(db, sym, side, float(last) if (approx and last) else float(avg))
         o.stop, clamped = _clamp_stop(sym, side, o.stop, ltp)
     o.init_stop = o.stop
     db.add(o)
@@ -3537,8 +4643,12 @@ def _adopt_position(db: Session, user: User, sym: str, side: str, qty: int, avg,
         desc = ', '.join(f"{v.get('qty')}@{v.get('stop_price') or v.get('limit_price')}" for _, v in left)
         extra += (f' Your other FYERS order(s) for this stock ({desc}) are left untouched; the platform\'s stop and '
                   f'target cover only what they do not (an order bigger than the holding is treated as yours).')
+    if approx:
+        extra += (f' Its entry price is APPROXIMATE ({approx}): your earlier trades in this stock today could not be '
+                  f'told apart from this one, so this trade\'s P&L in the app is approximate - FYERS has the real figure.')
     _alert(db, user, o, 'book_adopt', f'{sym}: your {side} {qty} placed in FYERS is now managed by the platform '
            f'(entry {float(avg):g}; closed at square-off with everything else).' + extra)
+    decision_log.fyers_adopt(db, o, book, fills, ltp)   # pure recording; never raises
     return 1
 
 
@@ -3937,6 +5047,8 @@ def _absorb_added_at_close(db: Session, o: Order, fills: list, book: dict) -> in
     o.fill_price = avg
     o.user_fills_absorbed = absorbed
     o.fyers_merged = 1
+    _set_flag(o, 'F')                                  # priced from the user's own fills
+    decision_log.fyers_merge(db, o, n, avg, q0, book, at_close=True, fills=fills)   # pure recording; never raises
     return n
 
 
@@ -3945,6 +5057,114 @@ def _own_shares_closed(o: Order) -> int:
     import re
     m = re.search(r'\[also closed (\d+) of your own shares\]', o.note or '')
     return int(m.group(1)) if m else 0
+
+
+_HAND_STOP_ROWS: set = set()    # app rows (two-way sync off) whose stop the user cancelled by hand in FYERS
+
+
+def _hand_stop_room(o: Order, book: dict, get_net, legs: set):
+    """For an app row whose stop the user cancelled by hand: the most our re-placed stop may cover - what FYERS holds in
+    the row's direction less the user's own working stop orders in the stock (untagged, exit side, stop types, not any
+    row's leg) - so the working sell (buy) stops never exceed what is held. None = not known (no positions read)."""
+    positions = get_net()
+    sym = watchpins.bare(o.symbol)
+    net = (positions or {}).get(sym) if positions is not None else None
+    if net is None:
+        return None
+    held = int(net.get('net_qty') or 0) * (1 if o.side == 'LONG' else -1)
+    exit_side = -1 if o.side == 'LONG' else 1
+    mine = set(legs) | {o.stop_order_id, o.target_order_id}
+    theirs = sum(max(0, int(v.get('qty') or 0) - int(v.get('filled_qty') or 0)) for bid, v in (book or {}).items()
+                 if bid not in mine and v.get('status') == 'pending' and not _app_tagged(v.get('tag'))
+                 and int(v.get('side') or 0) == exit_side and int(v.get('type') or 0) in (3, 4)
+                 and str(v.get('product') or 'INTRADAY').upper() == 'INTRADAY'
+                 and watchpins.bare(str(v.get('symbol') or '')) == sym)
+    return max(0, held - theirs)
+
+
+def _socket_oco_hold(o: Order, book: dict, get_net=None) -> bool:
+    """True while one of this row's legs was cancelled by the ORDER SOCKET because its partner leg reported FILLED, and
+    the order book does not show that fill yet (it lags the push). The row is then left exactly as it is: re-placing the
+    cancelled leg would put a new exit order on an account that is already flat (review R1b). Held at most
+    _SOCKET_OCO_HOLD_SECONDS; after that, a partner the book still shows working means the push was wrong and the
+    normal pass re-places the cancelled leg."""
+    legs = (o.stop_order_id, o.target_order_id)
+    for sib in legs:
+        rec = _SOCKET_OCO.get(sib) if sib else None
+        if not rec:
+            continue
+        partner, at = rec
+        if partner not in legs or (book.get(partner) or {}).get('status') == 'filled' \
+                or _mono() - at > _SOCKET_OCO_HOLD_SECONDS:
+            _SOCKET_OCO.pop(sib, None)                 # shown filled (the pass books it) / expired: normal handling
+            continue
+        if sib == o.stop_order_id and get_net is not None:
+            # The STOP was the one cancelled (the socket said the target filled): the row must not sit without a stop.
+            # FYERS still holding the whole position = the push was wrong - the stop is put back at once.
+            positions = get_net()
+            net = (positions or {}).get(watchpins.bare(o.symbol)) if positions is not None else None
+            held = int((net or {}).get('net_qty') or 0) * (1 if o.side == 'LONG' else -1)
+            if net is not None and held >= _remaining(o):
+                _SOCKET_OCO.pop(sib, None)
+                continue
+        return True
+    return False
+
+
+def _flat_for_row(o: Order, book: dict, get_net) -> bool:
+    """A successful positions read shows this row's stock FLAT (listed at 0, or not listed although not traded today)."""
+    positions = get_net()
+    if positions is None:
+        return False
+    net = positions.get(watchpins.bare(o.symbol))
+    return (net is not None or not _traded_today(o, book)) and int((net or {}).get('net_qty') or 0) == 0
+
+
+def _flat_wait_pass(db: Session, user: User, app_id, token, o: Order, book: dict, get_net, cancel):
+    """A row FYERS showed flat whose close is waiting for the fills that explain it (its legs were cancelled then).
+    Returns the pass's result, or None to continue the normal pass:
+      * one of its legs is shown FILLED: None - the normal pass books it (a fill is unaffected by our cancel);
+      * still flat: closed at the price the fills prove, else - once _FLAT_WAIT_SECONDS have passed - at the best
+        price available, said approximate; meanwhile nothing is placed and the user is synced every pass;
+      * holding again (the flat reply was wrong): None - the normal pass puts its legs back.
+    A positions read that fails decides nothing (0)."""
+    from .broker_orders import OrderError
+    if any((book.get(x) or {}).get('status') == 'filled' for x in (o.stop_order_id, o.target_order_id) if x):
+        _FLAT_WAITS.pop(o.id, None)
+        return None
+    positions = get_net()
+    if positions is None:
+        _BOOK_URGENT.add(user.id)
+        return 0
+    net = positions.get(watchpins.bare(o.symbol))
+    if not ((net is not None or not _traded_today(o, book)) and int((net or {}).get('net_qty') or 0) == 0):
+        _FLAT_WAITS.pop(o.id, None)
+        return None
+    for x in (o.stop_order_id, o.target_order_id):
+        cancel(x)                                      # (again, if one is still shown working)
+
+    def newer():
+        try:
+            return fetch_orderbook_after(app_id, token)
+        except OrderError:
+            return None
+    want = _remaining(o)
+    px = _exit_px_from_fills(db, o, book, want)
+    fresh = None
+    if px is None:
+        fresh = newer()
+        if fresh is not None:
+            px = _exit_px_from_fills(db, o, fresh, want)
+    if px is None and _mono() - _FLAT_WAITS.get(o.id, _mono()) < _FLAT_WAIT_SECONDS:
+        _BOOK_URGENT.add(user.id)
+        return 0
+    _FLAT_WAITS.pop(o.id, None)
+    px, quality = _flat_exit_price(db, o, net, fresh if fresh is not None else book)
+    mark_closed(o, px, note='Closed at broker (position flat).' + _flat_note(quality))
+    if quality == 'unknown':
+        _alert(db, user, o, 'price_unknown', f'{watchpins.bare(o.symbol)}: this position was closed '
+               f'outside the app and its exit price could not be read. Its P&L in the app is not real.')
+    return 1
 
 
 def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get_net) -> int:
@@ -3961,6 +5181,16 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
             except OrderError:
                 pass
 
+    if not o.exit_order_id and _socket_oco_hold(o, book, get_net):
+        return 0                                       # a leg filled per the socket; the book has not caught up yet
+    if o.id not in _FLAT_WAITS and not o.exit_order_id and 'FLAT AT BROKER' in (o.note or '') \
+            and not any((book.get(x) or {}).get('status') == 'pending' for x in (o.stop_order_id, o.target_order_id) if x) \
+            and _flat_for_row(o, book, get_net):
+        _FLAT_WAITS[o.id] = _mono()                    # a wait lost in an engine restart: rebuilt, legs never re-placed
+    if o.id in _FLAT_WAITS and not o.exit_order_id:
+        done = _flat_wait_pass(db, user, app_id, token, o, book, get_net, cancel)
+        if done is not None:
+            return done
     if o.exit_order_id == _EXIT_WANTED:               # exit decided, legs being cancelled: push it on
         _drive_exit(db, user, app_id, token, o, book)
         return 1
@@ -3998,6 +5228,7 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
         except (TypeError, ValueError):
             pass
         o.booked_qty = int(o.booked_qty or 0) + n
+        _set_flag(o, 'X')                              # booked at an approximate price
         _absorb_user_sale(db, o, book, n)              # the user's sale is now reflected in the row
         _note_once(o, 'PART CLOSED IN FYERS', f': {n} sh')
         _note_once(o, 'PART CLOSE PRICE', ': exit price approximate: last traded price')
@@ -4051,6 +5282,20 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
             reason, note = 'stop', 'Stopped out (protective stop leg).'
         else:
             reason, note = 'target', 'Target hit (protective target leg).'
+        _proof: dict = {}
+
+        def _proven_adds(per_) -> bool:
+            """A stop/target leg (never a market exit of ours) filled more than the row held, and today's order book
+            alone proves the extra was exactly shares the user added in FYERS (`_added_shares_fills`)."""
+            if not _row_book(o) or per_['exit_order_id'] or not (per_['stop_order_id'] or per_['target_order_id']):
+                return False
+            try:
+                _proof['adds'] = _added_shares_fills(db, user, app_id, token, o, book, fq - rem, fq)
+            except Exception as e:
+                print(f'[order-engine] added-shares check skipped for order {o.id}: {type(e).__name__}: {e}')
+                _proof['adds'] = None
+            return bool(_proof['adds'])
+
         _extra = 0
         try:
             import re as _re
@@ -4060,15 +5305,20 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
             _extra = 0
         if fq > rem and per['exit_order_id'] and _extra and fq <= rem + _extra:
             note += f' [also closed {fq - rem} of your own shares]'   # sold on purpose: the stock's last row at a close-all
-        elif fq > rem and _raised_cover_not_reversed(o, book, per, get_net):
+        elif fq > rem and (_raised_cover_not_reversed(o, book, per, get_net) or _proven_adds(per)):
             # The user's raised leg also closed shares they had added in FYERS before the merge confirmed them. When
             # the order book proves which fills those were, the row takes them in first - it closes exactly as if
             # the merge had already happened (the whole quantity, FYERS's average, FYERS's P&L); otherwise as before.
-            try:
-                _adds = _added_shares_fills(db, user, app_id, token, o, book, fq - rem, fq)
-            except Exception as e:                      # never a reason not to close the row
-                print(f'[order-engine] added-shares check skipped for order {o.id}: {type(e).__name__}: {e}')
-                _adds = None
+            # (After an engine restart the leg's own size is not remembered, so "the user raised it" cannot be said -
+            # but the order book's proof needs no memory: when it holds, the same close applies; when it does not,
+            # the overfill alert below stands.)
+            _adds = _proof.get('adds')
+            if 'adds' not in _proof:
+                try:
+                    _adds = _added_shares_fills(db, user, app_id, token, o, book, fq - rem, fq)
+                except Exception as e:                  # never a reason not to close the row
+                    print(f'[order-engine] added-shares check skipped for order {o.id}: {type(e).__name__}: {e}')
+                    _adds = None
             _n = 0
             if _adds:
                 try:                                    # its one read comes before any change to the row
@@ -4093,6 +5343,7 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
             cancel(getattr(o, attr))
         mark_closed(o, avg, note=note, reason=reason)
         _STOP_LEG_REJECTS.pop(o.id, None); _STOP_PLACE_REFUSALS.pop(o.id, None)
+        _STOP_REJECT_AT.pop(o.id, None); _STOP_WORKING_SINCE.pop(o.id, None); _HAND_STOP_ROWS.discard(o.id)
         return 1
     if o.exit_order_id:
         st = (book.get(o.exit_order_id) or {}).get('status')
@@ -4112,10 +5363,12 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
             _exit_resolved(o)                          # booked: its tag must never be adopted again
             positions = get_net()
             net = (positions or {}).get(watchpins.bare(o.symbol)) if positions is not None else None
-            if positions is not None and int((net or {}).get('net_qty') or 0) == 0:
+            # (a stock traded today that is MISSING from the reply = an incomplete reply, not "flat": audit L-A4)
+            if positions is not None and int((net or {}).get('net_qty') or 0) == 0 \
+                    and (net is not None or not _traded_today(o, book)):
                 for attr in ('stop_order_id', 'target_order_id'):
                     cancel(getattr(o, attr))
-                _px, _q = _flat_exit_price(db, o, net)
+                _px, _q = _flat_exit_price(db, o, net, book)
                 mark_closed(o, _px, note=_EXIT_NOTES.get(o.exit_reason or '', 'Closed at broker.') +
                             ' [broker held fewer shares than recorded]' + _flat_note(_q),
                             reason=o.exit_reason or 'manual')
@@ -4133,19 +5386,61 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
         return 0                                       # exit working: leave the position alone
     # ---- no exit in flight: keep the protective legs right ---------------------------------------------
     touched = 0
+    hand_cancelled_now = False
     for kind, attr in (('stop', 'stop_order_id'), ('target', 'target_order_id')):
         bid = getattr(o, attr)
-        if bid and (book.get(bid) or {}).get('status') in ('rejected', 'cancelled'):
+        _st = (book.get(bid) or {}).get('status') if bid else None
+        if kind == 'stop' and _st == 'pending':
+            # A stop WORKING: its rejections are history once it has kept working for 5 minutes (one accepted and
+            # then rejected moments later must still count).
+            since = _STOP_WORKING_SINCE.get(o.id)
+            if not since or since[0] != bid:
+                _STOP_WORKING_SINCE[o.id] = since = (bid, _mono())
+            if _mono() - since[1] >= _STOP_WORKING_RESET_SECONDS:
+                _STOP_LEG_REJECTS.pop(o.id, None); _STOP_REJECT_AT.pop(o.id, None)
+        if bid and _st == 'cancelled' and bid not in _OWN_CANCELS and not o.exit_order_id \
+                and _flat_for_row(o, book, get_net):
+            # FYERS shows the stock FLAT: a cancelled leg is never put back (our own cancel whose record an engine
+            # restart lost, or the user's): the close waits for the fills instead - no "cancelled at broker" alarm.
+            _FLAT_WAITS.setdefault(o.id, _mono())
+            _note_once(o, 'FLAT AT BROKER', ': legs cancelled, waiting for the fills to price the close')
+            done = _flat_wait_pass(db, user, app_id, token, o, book, get_net, cancel)
+            if done is not None:
+                return max(done, 1)
+        if bid and _st in ('rejected', 'cancelled'):
             ours = bid in _OWN_CANCELS                 # cancelled by our own exit attempt, not by the broker
             _OWN_CANCELS.discard(bid)
             _drop_leg(o, attr, book)                   # no longer working: re-place
             touched = 1
-            if kind == 'stop' and not ours:
-                n = _STOP_LEG_REJECTS[o.id] = _STOP_LEG_REJECTS.get(o.id, 0) + 1
+            if kind == 'stop' and not ours and _st == 'cancelled':
+                # CANCELLED (the user in the FYERS app, or FYERS): put back, never counted towards a market exit - a
+                # position must not be sold because its stop was cancelled by hand (audit L-A5).
+                _note_once(o, 'STOP LEG CANCELLED AT BROKER')
+                _HAND_STOP_ROWS.add(o.id); hand_cancelled_now = True
+                _alert(db, user, o, 'stop_cancelled', f'{watchpins.bare(o.symbol)}: the stop order was cancelled at the '
+                       f'broker (in the FYERS app?). Re-placing it - a position is never left without its stop.')
+            elif kind == 'stop' and not ours:
+                from types import SimpleNamespace
+                now_m = _mono()
+                _STOP_WORKING_SINCE.pop(o.id, None)
+                times = [t for t in _STOP_REJECT_AT.get(o.id, []) if now_m - t < _STOP_REJECT_WINDOW_SECONDS] + [now_m]
+                _STOP_REJECT_AT[o.id] = times
+                n = _STOP_LEG_REJECTS[o.id] = len(times)
                 _note_once(o, 'STOP LEG REJECTED BY BROKER')
-                _alert(db, user, o, 'stop_rejected', f'{watchpins.bare(o.symbol)}: the stop order was rejected or '
-                       f'cancelled at the broker. Re-placing it.')
-                if n >= _MAX_STOP_LEG_REJECTS:
+                _alert(db, user, o, 'stop_rejected', f'{watchpins.bare(o.symbol)}: the stop order was rejected at the '
+                       f'broker. Re-placing it.')
+                book_row = o.source == 'fyers' or getattr(o, 'fyers_merged', 0)
+                if n % _STOP_REJECT_ALERT_EVERY == 0:
+                    if book_row:
+                        # A FYERS-placed (or merged) position is never market-exited over its stop: retry, tell the user.
+                        _alert(db, user, SimpleNamespace(id=f'{o.id}-rej{n}'), 'book_stop_refused',
+                               f'{watchpins.bare(o.symbol)}: FYERS rejected this position\'s stop {n} times. It is NOT '
+                               f'being closed; still retrying. Check it in the FYERS app NOW.')
+                    elif n < _STOP_REJECTS_TO_EXIT:
+                        _alert(db, user, SimpleNamespace(id=f'{o.id}-rej{n}'), 'stop_rejected_again',
+                               f'{watchpins.bare(o.symbol)}: the stop order was rejected {n} times. Re-placing it; '
+                               f'at {_STOP_REJECTS_TO_EXIT} within 30 minutes the position is exited at market.')
+                if n >= _STOP_REJECTS_TO_EXIT and not book_row:
                     _alert(db, user, o, 'stop_fail', f'{watchpins.bare(o.symbol)}: the stop order was refused '
                            f'{n} times. Exiting the position at market.')
                     _exit_live(db, user, app_id, token, o, 'stop_fail')
@@ -4163,6 +5458,18 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
         _alert(db, user, o, 'book_user_stops_exceed', f'{watchpins.bare(o.symbol)}: your own stop orders in FYERS for '
                f'this stock add up to more than the {rem} shares held. Together they could sell into a reverse '
                f'position - reduce them in the FYERS app.')
+    if o.id in _HAND_STOP_ROWS and not _row_book(o):
+        # The user cancelled our stop by hand (two-way sync off): it is put back, but only for what their own working
+        # stop orders do not cover - read fresh right after the cancel (they may have placed one since this book).
+        bk = book
+        if hand_cancelled_now:
+            try:
+                bk = fetch_orderbook_after(app_id, token)
+            except OrderError:
+                bk = book
+        room = _hand_stop_room(o, bk, get_net, _ROW_LEGS.get(o.user_id) or set())
+        if room is not None:
+            cover_s = max(cover_s, base - room)
     (_COVERED_BY_USER.add if (cover_s and base - cover_s <= 0) else _COVERED_BY_USER.discard)(o.id)
     if not o.stop_order_id or (o.target and not o.target_order_id):
         had_stop = bool(o.stop_order_id)
@@ -4183,8 +5490,9 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
         db.commit()                                    # leg ids must survive a crash
         touched = 1
         n = _STOP_PLACE_REFUSALS.get(o.id, 0)
-        if not o.stop_order_id and n and o.source == 'fyers':
-            # A FYERS-placed position is never market-exited over a refused stop: retry (clamped) and tell the user.
+        if not o.stop_order_id and n and (o.source == 'fyers' or getattr(o, 'fyers_merged', 0)):
+            # A FYERS-placed (or merged) position is never market-exited over a refused stop: retry (clamped) and
+            # tell the user.
             if n >= _MAX_STOP_LEG_REJECTS:
                 _alert(db, user, o, 'book_stop_refused', f'{watchpins.bare(o.symbol)}: FYERS refused this position\'s '
                        f'stop {n} times. It is NOT being closed; still retrying. Check it in the FYERS app.')
@@ -4213,8 +5521,10 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
     zero_twice = cover_s or _cap_zero_twice(o, cap, want)
     if zero_twice and want <= 0 and stop_i and stop_i.get('status') == 'pending' and stop_i.get('type') != 1 \
             and not per['stop_order_id']:
-        cancel(o.stop_order_id)                        # the user's own stop orders cover it all: one stop, theirs
-        _drop_leg(o, 'stop_order_id', book)
+        # The user's own stop orders cover it all: one stop, theirs. Ours is only ASKED to go here; it stays on the row
+        # until the order book shows it cancelled (the branch above then detaches it, booking any fill) - a cancel
+        # that failed must not leave a working stop nobody tracks next to the user's (audit L-A3).
+        cancel(o.stop_order_id)
         stop_i = None
         touched = 1
     settled = not any(per.values()) and not short          # no leg fill / part close in flight
@@ -4243,8 +5553,7 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
     want_t = (min(rem - per['stop_order_id'] - short, cap) if cap is not None
               else rem - per['stop_order_id'] - short) - cover_t
     if (cover_t or (cap is not None and _CAP_ZERO.get(o.id, 0) >= 2)) and want_t <= 0 and tgt_i and tgt_i.get('status') == 'pending' and not per['target_order_id']:
-        cancel(o.target_order_id)
-        _drop_leg(o, 'target_order_id', book)
+        cancel(o.target_order_id)                      # (as the stop: detached only once the book shows it cancelled)
         tgt_i = None
         touched = 1
     want_t, hold_tgt = _leg_size(o, 'target', o.target_order_id, tgt_i, want_t, get_net, settled, cover_t) if (tgt_i and not
@@ -4276,7 +5585,7 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
                 if getattr(o, attr):
                     cancel(getattr(o, attr))
                     _drop_leg(o, attr, book)
-            px, quality = _flat_exit_price(db, o, net)
+            px, quality = _flat_exit_price(db, o, net, book)
             mark_closed(o, px, note='Closed at broker (position flat) after a part fill of its exit orders.'
                         + _flat_note(quality), reason='manual')
             return 1
@@ -4287,11 +5596,26 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
             # Closed outside the app (FYERS app, the broker's own intraday square-off) or a row left open
             # from an earlier day. A symbol missing from a successful read means the account holds none.
             net = positions.get(watchpins.bare(o.symbol))
-            entry_today = bool(o.broker_order_id and o.broker_order_id in book)
+            entry_today = _traded_today(o, book)        # (an adopted row has no entry id: any intraday fill counts)
+
+            def _newer_book():
+                try:
+                    return fetch_orderbook_after(app_id, token)
+                except OrderError:
+                    return None
             if (net is not None or not entry_today) and int((net or {}).get('net_qty') or 0) == 0:
+                # Priced BEFORE anything is cancelled: a leg of ours the book still shows working may well be what
+                # filled (the book lags the positions reply) - then the row waits a pass for its real fill.
+                px, quality = _flat_exit_price(db, o, net, book, fresh=_newer_book, may_wait=True)
                 for attr in ('stop_order_id', 'target_order_id'):
-                    cancel(getattr(o, attr))
-                px, quality = _flat_exit_price(db, o, net)
+                    cancel(getattr(o, attr))           # at once, always: never a working leg on a flat account
+                if quality == 'wait':
+                    # Only the CLOSE waits for the fills (a leg that already filled is unaffected by the cancel and
+                    # is priced from the book on the next passes; see _flat_wait_pass). Synced every pass meanwhile.
+                    _FLAT_WAITS.setdefault(o.id, _mono())
+                    _BOOK_URGENT.add(user.id)
+                    _note_once(o, 'FLAT AT BROKER', ': legs cancelled, waiting for the fills to price the close')
+                    return 1
                 mark_closed(o, px, note='Closed at broker (position flat).' + _flat_note(quality))
                 if quality == 'unknown':
                     _alert(db, user, o, 'price_unknown', f'{watchpins.bare(o.symbol)}: this position was closed '
@@ -4305,9 +5629,8 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
                 # user's). Booked at the last price; the user is told once.
                 for attr in ('stop_order_id', 'target_order_id'):
                     cancel(getattr(o, attr))
-                # FYERS's own average of today's opposite trades when that can only be the manual ones (the app's
-                # only trade in the stock today, nothing of it booked yet) - else the last price, said so.
-                px, quality = _flat_exit_price(db, o, net)
+                # The user's own exit fills when they are exactly this position's shares - else the last price, said so.
+                px, quality = _flat_exit_price(db, o, net, book)
                 mark_closed(o, px, note='Offset by a manual FYERS trade (account now net '
                             f'{nq}); the app no longer manages it.' + _flat_note(quality), reason='manual')
                 _alert(db, user, o, 'offset_manual', f'{watchpins.bare(o.symbol)}: a manual trade in FYERS offset '
@@ -4345,8 +5668,8 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
                 seen = _PART_CLOSE_SEEN.get(o.id)
                 if mine_filled == 0 and seen == gone:
                     _PART_CLOSE_SEEN.pop(o.id, None)
-                    # FYERS's average of today's opposite trades = the manual sale when the app has none of its own.
-                    px, _q = _flat_exit_price(db, o, net)
+                    # The user's own exit fills when they are exactly the shares gone - else the last price, said so.
+                    px, _q = _flat_exit_price(db, o, net, fresh if fresh is not None else book, gone)
                     if _q != 'exact':
                         _note_once(o, 'PART CLOSE PRICE', ': ' + _flat_note(_q).strip(' []'))
                     ref = o.fill_price if o.fill_price is not None else o.entry
@@ -4509,9 +5832,15 @@ def _expire_awaiting(db: Session) -> int:
     n = 0
     cache: dict = {}
     for o in rows:
+        if _pass_must_stop():
+            break                          # lease lost / shutting down
         user = db.get(User, o.user_id)
         sdata = user_settings(user.settings.data if (user and user.settings) else None)
-        cutoff = str(sdata.get('square_off_time', cfg.get('square_off_time', '15:15')) or '15:15')
+        # The square-off time (config default 15:00), never later than 15:19: an unconfirmed ticket must not be
+        # confirmable after the session's own square-off.
+        cutoff = _trading_times(sdata, cfg)[1]          # the same clamped square-off the engine uses everywhere
+        if o.source == 'auto' and _orb_entry_cutoff_on(cfg):
+            cutoff = _trading_times(sdata, cfg)[0]      # an ORB ticket is an ENTRY: it ends at the new-trade cutoff
         why_cancel = None
         if _ist_date(o.created_at) != now.date() or now.strftime('%H:%M') >= cutoff:
             why_cancel = ' [not confirmed in time]'
@@ -4525,10 +5854,217 @@ def _expire_awaiting(db: Session) -> int:
             upd = {'status': 'cancelled', 'closed_at': datetime.utcnow(), 'note': ((o.note or '') + why_cancel)[:255]}
             if 'signal withdrawn' in why_cancel:
                 upd['exit_reason'] = 'withdrawn'       # survives a note cut at 255 (_declined_today)
-            n += db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting').update(
+            got = db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting').update(
                 upd, synchronize_session=False)
+            n += got
+            if got:
+                decision_log.ticket_withdrawn(db, o, why_cancel, cache)   # pure recording; never raises
     if n:
         db.commit()
+    return n
+
+
+_ORB_LIMIT_CANCEL_SENT: dict = {}     # order id -> monotonic time the expiry cancel was last sent (live)
+# order id -> when the LATEST order-book read (start of the read) showed this live ORB limit working with NO fill:
+# such a limit is not "in flight" for hand-position detection (_manual_positions). Set / cleared by _sync_live (the
+# order engine) on every book read; absent = unknown (another process, a partial fill) = in flight.
+_ORB_UNFILLED_SEEN: dict = {}
+_ORB_CANCEL_TIMES: list = []          # monotonic times of the ORB-limit cancels sent (all users): a global rate cap
+_ORB_CANCEL_MAX, _ORB_CANCEL_WINDOW = 5, 10.0     # at most 5 such cancels per 10 s across the engine
+_ORB_UNREADABLE_SINCE: dict = {}      # order id -> monotonic time its signal first could not be checked
+_ORB_UNREADABLE_ALERT_SECONDS = 600
+
+
+def _expire_orb_limits(db: Session, cfg: dict | None = None) -> int:
+    """An ORB entry is a LIMIT at the OR edge that waits for the price to come back to it - never chased. It must not
+    still be waiting when new entries stop for the day: a fill after the user's `new_trade_cutoff` (default 14:30) would
+    be a new trade after the cutoff. So an UNFILLED ORB limit (source 'auto', order_type 'limit', status pending) is
+    cancelled at that cutoff, or when it is from an earlier day. Paper: the row is cancelled here. Live: the broker
+    is asked to cancel (at most every 30 s per order); the row follows the order book (_sync_live), so a fill that
+    raced the cancel is still booked. Practice simulation rows are left to the simulation. Key
+    `orb_limit_expire_at_entry_cutoff` (default on); off = the limit waits until the square-off cancels it.
+    Also cancelled when the user's ORB midday no-entry window (orb_no_entry_start/end) begins: no new ORB trade may
+    open inside it (final review O2)."""
+    from radar.utils import now_ist, load_config
+    cfg = cfg if cfg is not None else load_config()
+    at_cutoff = bool(cfg.get('orb_limit_expire_at_entry_cutoff', True))
+    rows = (db.query(Order).filter(Order.status == 'pending', Order.source == 'auto', Order.order_type == 'limit',
+                                   Order.sim == 0).all())
+    if not rows:
+        return 0
+    now = now_ist()
+    n = 0
+    for o in rows:
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: the lease holder cancels, not us
+        user = db.get(User, o.user_id)
+        sdata = user_settings(user.settings.data if (user and user.settings) else None)
+        cutoff = _trading_times(sdata, cfg)[0]
+        if at_cutoff and (_ist_date(o.created_at) != now.date() or now.strftime('%H:%M') >= cutoff):
+            why = 'ORB limit unfilled at the new-trade cutoff'
+        elif _in_no_entry_window(sdata, cfg, sim=False):
+            # The owner's midday no-entry window: "no NEW ORB trade is opened in it" - a resting limit filling inside
+            # it would be one. Cancelled when the window starts (a later signal places a fresh one after it).
+            why = 'ORB limit unfilled at the start of the midday no-entry window'
+        else:
+            continue
+        if o.mode == 'live':
+            n += _cancel_orb_limit_live(db, user, o, why)
+            continue
+        n += _cancel_orb_row(db, o, why)
+    if n:
+        db.commit()
+    return n
+
+
+_SIG_RE = None
+
+
+def _orb_sig_tag(entry, stop) -> str:
+    """The engine's ticket an ORB row was placed from, kept in its note: the signal identity used by replace-don't-stack."""
+    return f'[sig {float(entry)!r}/{float(stop)!r}]'
+
+
+def _orb_sig(o: Order):
+    """(entry, stop) of the signal an ORB row was placed from, or None (rows placed before this tag existed)."""
+    global _SIG_RE
+    import re
+    _SIG_RE = _SIG_RE or re.compile(r'\[sig ([0-9.eE+-]+)/([0-9.eE+-]+)\]')
+    m = _SIG_RE.search(o.note or '')
+    if not m:
+        return None
+    try:
+        return float(m.group(1)), float(m.group(2))
+    except ValueError:
+        return None
+
+
+def _orb_replaceable(old, side, entry, stop):
+    """`old` when a resting ORB row may be REPLACED by the signal (entry, stop): same side, the row is exactly what the
+    engine sent (the owner has not edited its entry or stop, no [EDITED] marker, nor confirmed it - [CONFIRMED]), and the SIGNAL differs from the one
+    the row was placed from. Otherwise None (keep the row)."""
+    if old is None or old.side != side:
+        return None
+    sig = _orb_sig(old)
+    if sig is None or '[EDITED]' in (old.note or '') or '[CONFIRMED' in (old.note or ''):
+        return None                                      # the owner acted on it (edited / confirmed): theirs
+    se, ss = sig
+    same = lambda a, b: abs(float(a or 0) - float(b or 0)) <= 1e-6
+    if not (same(old.entry, se) and same(old.stop, ss)):
+        return None                                      # the owner changed it: theirs, never replaced
+    if same(entry, se) and same(stop, ss):
+        return None                                      # the same signal
+    return old
+
+
+def _cancel_orb_row(db: Session, o: Order, why: str, exit_reason: str | None = None) -> int:
+    """Cancel an UNSENT ORB row (paper working order, or a ticket still awaiting Confirm) - only while it is still
+    pending / awaiting (a fill or a Confirm that won the race is never overwritten). Returns rows changed."""
+    upd = {'status': 'cancelled', 'closed_at': datetime.utcnow(), 'note': ((o.note or '') + f' [{why}: cancelled]')[:255]}
+    if exit_reason:
+        upd['exit_reason'] = exit_reason
+    got = db.query(Order).filter(Order.id == o.id, Order.status == o.status).update(upd, synchronize_session=False)
+    if got:
+        db.commit()
+        db.refresh(o)
+    return got
+
+
+_REPLACED_NOTE = ' [replaced by a newer ORB signal: cancelled]'
+
+
+def _claim_orb_row(db: Session, o: Order, expected_status: str) -> bool:
+    """Atomically take an unsent ORB row (paper working / awaiting Confirm) out of play for a replacement: ONE
+    conditional UPDATE on (id, the status it was loaded with). False when anything changed it meanwhile (a Confirm
+    claimed it, a fill, an expiry) - then it is not touched."""
+    got = db.query(Order).filter(Order.id == o.id, Order.status == expected_status).update(
+        {'status': 'cancelled', 'closed_at': datetime.utcnow(), 'exit_reason': 'replaced',
+         'note': ((o.note or '')[:255 - len(_REPLACED_NOTE)] + _REPLACED_NOTE)}, synchronize_session=False)
+    db.commit()
+    db.refresh(o)
+    return got == 1
+
+
+def _unclaim_orb_row(db: Session, o: Order, status: str) -> None:
+    """Undo `_claim_orb_row` when the replacement ticket could not be placed: the old row stands again (only if it is
+    still exactly as claimed - nobody else can have changed a cancelled row's state)."""
+    note = (o.note or '')
+    if note.endswith(_REPLACED_NOTE):
+        note = note[:-len(_REPLACED_NOTE)]
+    db.query(Order).filter(Order.id == o.id, Order.status == 'cancelled', Order.exit_reason == 'replaced').update(
+        {'status': status, 'closed_at': None, 'exit_reason': None, 'note': note}, synchronize_session=False)
+    db.commit()
+    db.refresh(o)
+
+
+def _cancel_orb_limit_live(db: Session, user, o: Order, why: str) -> int:
+    """Ask FYERS to cancel a working live ORB limit, at most once per 30 s per order. The row is NOT changed: it follows
+    the order book (_sync_live), so a fill that raced the cancel is still booked - and gets its protective stop."""
+    if not o.broker_order_id or _mono() - _ORB_LIMIT_CANCEL_SENT.get(o.id, -1e9) < 30:
+        return 0
+    now_m = _mono()
+    while _ORB_CANCEL_TIMES and now_m - _ORB_CANCEL_TIMES[0] > _ORB_CANCEL_WINDOW:
+        _ORB_CANCEL_TIMES.pop(0)
+    if len(_ORB_CANCEL_TIMES) >= _ORB_CANCEL_MAX:
+        return 0                                         # global cap: the rest go on a later pass (FYERS rate limits)
+    app_id, token = _live_creds(db, user) if user is not None else (None, None)
+    if not (app_id and token):
+        return 0
+    _ORB_CANCEL_TIMES.append(now_m)
+    _ORB_LIMIT_CANCEL_SENT[o.id] = _mono()
+    _note_once(o, f'{why}: cancel sent')
+    _cancel_live_entry(app_id, token, o)
+    return 1
+
+
+def _orb_radar_readable_again(oid) -> None:
+    """The radar answered for this order again: a later outage starts a new 10-minute clock and may alert again."""
+    if _ORB_UNREADABLE_SINCE.pop(oid, None) is not None:
+        _ALERTED.discard((oid, 'orb_limit_unverified'))
+
+
+def _withdraw_orb_limits(db: Session, cfg: dict | None = None) -> int:
+    """A working ORB limit (auto, or a semi ticket the user confirmed) whose SETUP has been withdrawn - the radar
+    no longer shows the signal it was placed from (EXPIRED after a runaway, RETRACTED after a close through the stop,
+    FAILED, the other side) - must not stay at the exchange and open a position on a dead setup later (nor hold a
+    position slot). Same check as an unconfirmed ticket (`_signal_still_valid`); an unreadable radar or a not-yet-
+    official signal changes nothing. Paper: the row is cancelled. Live: FYERS is asked to cancel (throttled) and the
+    row follows the order book. Key `orb_entry_limit_at_level` (the limit rules); practice rows are left alone."""
+    from radar.utils import load_config
+    cfg = cfg if cfg is not None else load_config()
+    if not _orb_limit_rules(cfg):
+        return 0
+    rows = (db.query(Order).filter(Order.status == 'pending', Order.source == 'auto', Order.order_type == 'limit',
+                                   Order.sim == 0).all())
+    n = 0
+    cache: dict = {}
+    for o in rows:
+        if _pass_must_stop():
+            break                          # lease lost / shutting down: the lease holder withdraws, not us
+        if o.filled_at:
+            continue
+        user = db.get(User, o.user_id)
+        if user is None:
+            continue
+        ok, why = _signal_still_valid(db, user, o, cache)
+        if ok:
+            _orb_radar_readable_again(o.id)
+            continue
+        if 'could not be checked' in why:
+            # Orders stay working (until the cutoff) by design when the radar cannot be read; after 10 minutes of
+            # that the owner is told once, so they can check the working orders themselves.
+            since = _ORB_UNREADABLE_SINCE.setdefault(o.id, _mono())
+            if _mono() - since >= _ORB_UNREADABLE_ALERT_SECONDS:
+                _alert(db, user, o, 'orb_limit_unverified',
+                       f'{watchpins.bare(o.symbol)}: the ORB limit order ({o.side} @ {o.entry}) is still working, but the '
+                       'radar has not been readable for 10 minutes, so whether its setup still stands cannot be checked. '
+                       'It stays working until your new-trade cutoff unless you cancel it.')
+            continue
+        _orb_radar_readable_again(o.id)
+        if o.mode == 'live':
+            n += _cancel_orb_limit_live(db, user, o, f'ORB setup withdrawn ({why[:60]})')
+        else:
+            n += _cancel_orb_row(db, o, f'ORB setup withdrawn: {why[:80]}', 'withdrawn')
     return n
 
 
@@ -4565,8 +6101,9 @@ def _place_protective_legs(app_id, token, o: Order, book: dict | None = None, qt
     # flat, or the user's own orders cover it all): nothing is placed - never a full-size leg by default.
     leg_qty = o.qty if qty is None else max(0, int(qty))
     sizes = {'stop': leg_qty, 'target': leg_qty if qty_target is None else max(0, int(qty_target))}
+    _done = _booked_ids(o)                             # (a leg whose fills are already booked is never adopted again)
     by_tag = {v.get('tag'): bid for bid, v in (book or {}).items()
-              if v.get('tag') and v.get('status') in ('pending', 'filled')}
+              if v.get('tag') and v.get('status') in ('pending', 'filled') and bid not in _done}
     for kind, attr, price, tag in (('stop', 'stop_order_id', o.stop, f'rr{o.id}s'),
                                    ('target', 'target_order_id', o.target, f'rr{o.id}t')):
         if getattr(o, attr) or not price:
@@ -4649,31 +6186,43 @@ def _pnl_parity_check(db: Session, user: User, snap: dict, book: dict) -> list:
         from before a stop fill would otherwise show FYERS 0 against the app's booked loss;
       * the same gap is seen on TWO consecutive fresh snapshots.
     Only then is the gap (above max(Rs 1, a paisa per share traded)) noted on the latest row and alerted once per
-    day per symbol. Returns the mismatches [(symbol, app, fyers)]."""
+    day per symbol. Returns the mismatches [(symbol, app, fyers)].
+    A stock the user ALSO traded by hand in FYERS (one book: adopted / merged positions, hand closes) is compared too,
+    once it is settled for good: FYERS lists it flat, every row of it is closed, and every intraday fill in today's
+    order book is on those rows (bought = sold = the rows' shares; a hand round trip that never became a row leaves
+    the rows a part of the stock's trades - not compared). There a gap means a row was priced approximately."""
     from datetime import timedelta as _td, timezone as _tz
     from radar.utils import IST, now_ist
     per = snap.get('eq_per_symbol')
     if not per:
         return []
     try:
-        snap_at = datetime.utcfromtimestamp(float(snap.get('ts')))
+        snap_at = _snap_taken_at(snap)
     except (TypeError, ValueError):
         return []
     today = now_ist().date()
     lo = datetime(today.year, today.month, today.day, tzinfo=IST).astimezone(_tz.utc).replace(tzinfo=None)
     rows = db.query(Order).filter(Order.user_id == user.id, Order.mode == 'live', Order.sim == 0,
-                                  Order.broker_order_id.isnot(None), Order.created_at >= lo,
-                                  Order.created_at < lo + _td(days=1)).all()
+                                  Order.created_at >= lo, Order.created_at < lo + _td(days=1)).all()
     by_sym: dict = {}
+    hand_rows: dict = {}                               # every row that held shares, adopted ones without an entry id too
     for o in rows:
-        by_sym.setdefault(watchpins.bare(o.symbol), []).append(o)
+        if o.broker_order_id is not None:
+            by_sym.setdefault(watchpins.bare(o.symbol), []).append(o)
+        if o.status in ('pending', 'open', 'closed'):
+            hand_rows.setdefault(watchpins.bare(o.symbol), []).append(o)
     manual_syms = {watchpins.bare(str(v.get('symbol') or '')) for v in (book or {}).values()
                    if v.get('symbol') and not str(v.get('tag') or '').startswith('rr')}
     out = []
     for sym, info in per.items():
         mine = by_sym.get(sym)
         key = (user.id, sym)
-        if not mine or sym in manual_syms:
+        if sym in manual_syms:
+            mine = hand_rows.get(sym)
+            if not mine or not _hand_stock_settled(sym, mine, info, book):
+                _PARITY_SEEN.pop(key, None)
+                continue
+        if not mine:
             _PARITY_SEEN.pop(key, None)
             continue
         unsettled = any(o.exit_order_id or o.status == 'pending' or (o.status == 'open' and any(
@@ -4705,6 +6254,26 @@ def _pnl_parity_check(db: Session, user: User, snap: dict, book: dict) -> list:
     if out:
         db.commit()
     return out
+
+
+def _hand_stock_settled(sym: str, rows: list, info: dict, book: dict) -> bool:
+    """A stock the user traded by hand today can be compared with FYERS: FYERS lists it flat, every row of it is closed,
+    and today's intraday fills in it are exactly the rows' shares on both sides (nothing traded outside a row)."""
+    if int((info or {}).get('net_qty') or 0) != 0 or any(o.status != 'closed' for o in rows):
+        return False
+    bought = sold = 0
+    for v in (book or {}).values():
+        if watchpins.bare(str(v.get('symbol') or '')) != sym:
+            continue
+        if str(v.get('product') or 'INTRADAY').upper() not in _INTRADAY_BOOK:
+            continue
+        f = int(v.get('filled_qty') or 0)
+        if int(v.get('side') or 0) == 1:
+            bought += f
+        else:
+            sold += f
+    held = sum(int(o.qty or 0) for o in rows)
+    return bought == sold == held and held > 0
 
 
 _TRUE_PRICED: dict = {}         # broker order id -> (filled qty, true average) already read from the trade book
@@ -4821,13 +6390,22 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
         return 0
     from .crypto import decrypt
     token = decrypt(own.token_enc) or ''
+    # Consumed BEFORE the book read: an event that lands while the book is being read must still force the next pass
+    # (it may not be in this book).
+    _BOOK_URGENT.discard(user.id)
+    book_from = datetime.utcnow()                       # (before the read: what it shows held at least from here)
     try:
         book = fetch_orderbook(own.app_id, token)        # {broker_order_id -> {status, traded_price}}
     except OrderError:
         return 0
+    for o in orders:                                    # resting ORB limits this book shows working, unfilled
+        v = book.get(o.broker_order_id) if (o.broker_order_id and o.status == 'pending' and _orb_limit(o)) else None
+        if v is not None and v.get('status') == 'pending' and not int(v.get('filled_qty') or 0):
+            _ORB_UNFILLED_SEEN[o.id] = book_from
+        else:
+            _ORB_UNFILLED_SEEN.pop(o.id, None)
     _true_fill_prices(own.app_id, token, orders, book)  # trade-book averages for fills booked this pass
     _ROW_LEGS[user.id] = set()
-    _BOOK_URGENT.discard(user.id)
     _BOOK_FLAG.pop(user.id, None)                       # the user's two-way sync setting, read fresh once per pass
     if _one_book(user) or any(o.source == 'fyers' and o.status == 'open' for o in orders):
         _open = db.query(Order).filter(Order.user_id == user.id, Order.mode == 'live', Order.status == 'open').all()
@@ -4885,9 +6463,15 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
     from radar.utils import now_ist as _now_ist
     _today = _now_ist().date()
     _backstop_done: set = set()                         # stocks the backstop looked at in THIS pass
-    for o in orders:
+
+    def _sync_row(o) -> int:
+        """One row of the pass; returns how many changes it made."""
+        changed = 0
         info = book.get(o.broker_order_id) if o.broker_order_id else None
         if o.status == 'closed':
+            if _has_flag(o, 'A') and 'ENTRY APPROXIMATE' not in (o.note or ''):
+                _note_once(o, 'ENTRY APPROXIMATE', ': FYERS day average')   # the closing note replaced it
+                changed += 1
             # Sweep, for the rest of the day: a closed position must leave NOTHING working at the broker, and
             # its exits must not have sold more than it held. A cancel that failed is retried; an exit attempt
             # that landed late (after another attempt already closed the row) is caught here as an overfill.
@@ -4922,13 +6506,13 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
             if _left_user_orders(db, user, own.app_id, token, o, book, _net, _backstop_done):
                 alive = True                               # keep sweeping this row every pass until it is settled
             (_SWEEP_DIRTY.add if alive else _SWEEP_DIRTY.discard)(o.id)
-            continue
+            return changed
         if o.status == 'pending' and o.broker_order_id and info is None and _ist_date(o.created_at) != _today:
             # A working entry from an earlier day: day orders do not survive the session.
             o.status, o.closed_at = 'cancelled', datetime.utcnow()
             o.note = ((o.note or '') + ' [expired: not in today\'s broker book]')[:255]
             changed += 1
-            continue
+            return changed
         if o.status == 'pending' and info:
             fq = int(info.get('filled_qty') or 0)
             if _resolve_entry(o, info):
@@ -4949,6 +6533,21 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
             except OrderError as e:
                 _note_once(o, 'SYNC ERROR', f': {str(e)[:40]}')
             db.commit()
+        return changed
+
+    db.commit()                                         # the pass's work so far is saved before any row can roll back
+    for o in orders:
+        if _pass_must_stop():
+            break                                       # lease lost / shutting down: the lease holder syncs
+        try:
+            changed += _sync_row(o)
+            db.commit()                                 # each row's changes are saved on their own
+        except Exception as e:
+            # One row that cannot be handled must never stop the rest of the user's rows (their stops, their exits):
+            # whatever it half-changed is rolled back, it is tried again next pass.
+            db.rollback()
+            print(f'[order-engine] live sync skipped for order {getattr(o, "id", None)} (user {user.id}): '
+                  f'{type(e).__name__}: {e}')
     if changed:
         invalidate_funds(own.app_id)   # a fill/exit moved buying power — next sizing reads it fresh
     try:   # warm the cross-pod broker-P&L cache (TTL-gated — ~one positions call per 45s, web reads cache)

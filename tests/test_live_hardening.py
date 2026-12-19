@@ -3,6 +3,7 @@ confirm that can only fire once."""
 import asyncio
 import tempfile
 import unittest
+from tests.session_clock import in_session, pin_in_session   # Confirm of an ORB ticket: inside the session
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -107,7 +108,10 @@ class EngineLeaseTest(_Db):
         self.assertFalse(oe._hold_lease(self.db, 'order-engine-pod'))     # second engine idles
         self.assertTrue(oe._hold_lease(self.db, 'scanner-pod'))           # holder renews
         row = self.db.query(EngineLease).one()
-        row.expires_at = datetime.utcnow() - timedelta(seconds=1); self.db.commit()   # holder died
+        row.expires_at = datetime.utcnow() - timedelta(seconds=1); self.db.commit()   # just expired:
+        self.assertFalse(oe._hold_lease(self.db, 'order-engine-pod'))     # not inside the clock-skew grace
+        row.expires_at = datetime.utcnow() - timedelta(seconds=oe._LEASE_TAKEOVER_GRACE_SECONDS + 1)
+        self.db.commit()                                                 # holder died
         self.assertTrue(oe._hold_lease(self.db, 'order-engine-pod'))      # takeover
         self.assertFalse(oe._hold_lease(self.db, 'scanner-pod'))
 
@@ -165,6 +169,7 @@ class SemiConfirmOnceTest(_Db):
                    patch.object(oe, '_signal_still_valid', return_value=(True, ''))]   # signal still standing
         for p in self.ps:
             p.start()
+        pin_in_session(self)        # an ORB Confirm after the 14:30 cutoff is refused by design: confirm in session
 
     def tearDown(self):
         for p in self.ps:
@@ -266,7 +271,13 @@ class FlatPriceSymbolTest(_Db):
         net = {'sell_avg': 98.5, 'last_price': 103.0}
         self.assertEqual(oe._flat_exit_price(self.db, a, net), (103.0, 'approx'))      # two trades: average is a blend
         self.db.delete(b); self.db.commit()
-        self.assertEqual(oe._flat_exit_price(self.db, a, net), (98.5, 'exact'))        # only trade: average is exact
+        # Since audit L-A7 (2026-12-18) the exact price comes from the FILLS (FYERS's day average blends in every other
+        # trade in the stock, hand round trips too): here the row's own stop, which the book shows filled at 98.5.
+        a.stop_order_id = 'S1'; self.db.commit()
+        book = {'S1': {'symbol': 'NSE:SBIN-EQ', 'side': -1, 'qty': 1, 'filled_qty': 1, 'traded_price': 98.5,
+                       'status': 'filled', 'tag': f'rr{a.id}s', 'product': 'INTRADAY'}}
+        self.assertEqual(oe._flat_exit_price(self.db, a, net, book), (98.5, 'exact'))
+        self.assertEqual(oe._flat_exit_price(self.db, a, net), (103.0, 'approx'))       # no fills to read: said so
 
 
 class AutoUniverseTest(unittest.TestCase):

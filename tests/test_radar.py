@@ -6,7 +6,7 @@ import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from radar.models import Candle, Instrument, Tick
-from radar.engine import RadarEngine, same_time_baseline
+from radar.engine import RadarEngine
 from radar.selecting import compute_daily_profile, choose_top100, load_universe, SelectionError
 from radar.fyers import RateLimiter
 from radar.utils import IST, load_config, market_dt
@@ -98,7 +98,9 @@ class RadarTests(unittest.TestCase):
     def test_level_engine_falls_back_to_formula_when_no_confluence(self):
         # Same retest that reaches RETEST_READY above; with the Level Engine ON but no confluence found,
         # ORB FALLS BACK to the retest formula (still trades the retest) — not RISK_FAIL.
-        e = engine(highs=[1016], config=dict(CFG, use_level_engine=True))
+        # LEGACY switch orb_no_level_no_trade=false (the default since 2026-12-19 is RISK_FAIL - no real level, no trade:
+        # tests/test_orb_true_retest.py)
+        e = engine(highs=[1016], config=dict(CFG, use_level_engine=True, orb_no_level_no_trade=False))
         e._level_plan = lambda *a, **k: None   # force "no confluence found"
         e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
         e.ingest_closed_bar(SYM, cd('09:20', 1002, 1006, 1001, 1005, 30000), market_dt(DAY, '09:25'))
@@ -109,7 +111,10 @@ class RadarTests(unittest.TestCase):
     def test_min_stop_floor_widens_a_hair_trigger_stop(self):
         # The structure stop would sit ~0.1% beyond the OR level; the floor widens it to at least
         # max(0.4%, 0.5 x daily_atr=0.9%) ~ 0.9% so it isn't a noise/slippage hair-trigger (ANGELONE).
-        e = engine(highs=[1050], config=dict(CFG, orb_min_stop_pct=0.4, orb_min_stop_atr_mult=0.5))
+        # 'atr_floor': the ATR part of the floor applies there only ('structure' floors at the % only since 2026-12-19,
+        # audit O-A5: before, the two modes gave the same stop)
+        e = engine(highs=[1050], config=dict(CFG, orb_min_stop_pct=0.4, orb_min_stop_atr_mult=0.5,
+                                             orb_stop_mode='atr_floor'))
         e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
         e.ingest_closed_bar(SYM, cd('09:20', 1002, 1006, 1001, 1005, 30000), market_dt(DAY, '09:25'))
         e.ingest_closed_bar(SYM, cd('09:25', 1005, 1007, 1003.7, 1004.7, 20000), market_dt(DAY, '09:30'))
@@ -169,7 +174,7 @@ class RadarTests(unittest.TestCase):
         e.ingest_closed_bar(SYM, cd('09:20', 1002, 1007, 1001, 1005, 20000), market_dt(DAY, '09:25'))
         st = e.states[SYM]
         self.assertEqual(st.state, 'CONFIRMED')
-        self.assertEqual(st.entry, 1005)                 # the confirming close
+        self.assertEqual(st.entry, 1004)                 # a LIMIT at the OR edge (was the confirming close, 1005)
         self.assertAlmostEqual(st.stop, 1000.4995, places=3)  # structural, below the OR high
         self.assertEqual(st.target, 1020)
         self.assertGreater(st.net_rr, 2)
@@ -182,7 +187,7 @@ class RadarTests(unittest.TestCase):
         e.ingest_closed_bar(SYM, cd('09:15', 1000, 1004, 998, 1002, 20000), market_dt(DAY, '09:20'))
         e.ingest_closed_bar(SYM, cd('09:20', 1002, 1007, 1001, 1005, 20000), market_dt(DAY, '09:25'))
         st = e.states[SYM]
-        self.assertEqual((st.state, st.entry), ('CONFIRMED', 1005))
+        self.assertEqual((st.state, st.entry), ('CONFIRMED', 1004))   # a LIMIT at the OR edge (was 1005)
         self.assertLess(st.stop, 998)                    # beyond the range LOW, not just under the range high
         self.assertAlmostEqual(st.stop, 998 * (1 - 0.0005), places=3)
         self.assertGreater(st.net_rr, 2)                 # the wider stop still has to clear the 2:1 gate
@@ -223,15 +228,6 @@ class RadarTests(unittest.TestCase):
         p = compute_daily_profile(SYM, 'Test', data, days[-1])
         self.assertEqual(p.previous_close, 1000)
         self.assertLess(p.median_turnover_cr, 200)
-
-    def test_baseline_uses_previous_days_only(self):
-        past = []
-        for i in range(20):
-            day = DAY-timedelta(days=i+1)
-            past.append(Candle(market_dt(day,'09:20'), 1000, 1004, 997, 1000, 10000))
-        past.append(Candle(market_dt(DAY,'09:20'),1000,1004,997,1000,999999))
-        b = same_time_baseline(past, DAY)
-        self.assertEqual(b['09:20'], 10000)
 
     def test_selection_limits_and_pin(self):
         cfg=dict(CFG,max_symbols=100,max_industry_members=25,morning_pins=['KEEP'])

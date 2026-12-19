@@ -95,10 +95,11 @@ def analyze_single_stock(adapter: FyersAdapter, symbol_input: str, config: dict,
             # Fall through to fetch
 
     # Fetch from FYERS API.
-    # RVOL's same_time_baseline needs >=10 prior sessions (ideally ~20, matching its
-    # lookback_sessions default) before it returns ANY baseline — otherwise baseline_volume is
-    # None, RVOL is None, and the prerequisite check fails for every symbol. A 5-day window only
-    # covers ~3 trading sessions, so fetch ~40 calendar days (~20 sessions after weekends/holidays).
+    # The RVOL baseline (radar.rvol.build_baseline)
+    # is built from the last `rvol length` prior sessions and is empty below 2 sessions (radar.rvol
+    # _MIN_SESSIONS; a per-bar slot also needs min(8, sessions) samples) - then RVOL is None and the
+    # prerequisite check fails. A 5-day window only covers ~3 trading sessions, a thin baseline, so fetch
+    # ~40 calendar days (~20 sessions after weekends/holidays).
     print(f'[Debug] Fetching historical data for {symbol}...')
     from_dt = market_dt(today - timedelta(days=40), '09:15')
     to_dt = market_dt(today, '15:30')

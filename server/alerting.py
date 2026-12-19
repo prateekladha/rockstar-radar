@@ -19,7 +19,7 @@ from radar.notify import format_ticket, send_telegram
 from radar.utils import load_config, now_ist
 
 from .crypto import decrypt
-from .models import AlertConfig, AlertDelivery, User
+from .models import AlertConfig, AlertDelivery, Order, User
 
 DEFAULT_STATES = ['CONFIRMED', 'RETEST_READY']
 # What a stock's row says after a RETEST READY alert stopped being true, and what to tell the user.
@@ -39,6 +39,21 @@ try:
     _FRESH_SEC = int(load_config().get('alert_fresh_seconds', 360) or 360)
 except Exception:
     _FRESH_SEC = 360
+
+
+# A standing RETEST READY can be invalidated by a LATER bar (price ran away from the entry, or closed back
+# through the stop) hours after it was alerted. That stand-down is only worth a message while it can still
+# matter: within this many minutes of the alert, or while a semi ticket for the signal awaits the user's
+# Confirm. Later ones are recorded (and the alert retired) without a message.
+_LATE_INVALIDATION_MIN = 60
+
+
+def _semi_ticket_awaiting(db: Session, user: User, symbol: str, side: str) -> bool:
+    """A semi-auto ticket for this stock and side still waiting for the user's Confirm."""
+    from .watchpins import bare
+    want = bare(symbol)
+    return any(bare(o.symbol) == want for o in
+               db.query(Order).filter_by(user_id=user.id, status='awaiting', side=side).all())
 
 
 def _num(v):
@@ -261,6 +276,9 @@ def dispatch(db: Session, user: User, state: dict) -> int:
         if not (alerted_at and changed and changed > alerted_at - timedelta(seconds=2)):
             continue                     # that row's last change predates the alert: not this setup
         was_sent = bool(d.ok)
+        late = (bool(row.get('retest_invalidated'))
+                and changed - alerted_at > timedelta(minutes=_LATE_INVALIDATION_MIN)
+                and not _semi_ticket_awaiting(db, user, d.symbol, d.side))
         if not _retire(db, d):
             continue                     # another sweep got there first
         if not was_sent:
@@ -271,6 +289,13 @@ def dispatch(db: Session, user: User, state: dict) -> int:
             db.commit()
         except IntegrityError:
             db.rollback()
+            continue
+        if late:
+            # invalidated long after the alert, no ticket waiting on it: recorded, not sent
+            note.ok = 0
+            note.detail = (f'not sent: invalidated ({now_state}) '
+                           f'{int((changed - alerted_at).total_seconds() // 60)} min after the alert')[:300]
+            db.commit()
             continue
         bare = (d.symbol or '').replace('NSE:', '').replace('-EQ', '')
         banner = '🧪 <b>PRACTICE MODE</b> — ' if simulated else ''

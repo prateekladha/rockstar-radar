@@ -29,7 +29,7 @@ class LiveE2E(unittest.TestCase):
         self.fy = FakeFyers(ltp=100.0)
         self.fy.auto_fill_market = False
         bo._GOVS.clear(); bo._BREAKERS.clear(); bo._FUNDS_CACHE.clear(); bo._PNL_CACHE.clear()
-        oe._ALERTED.clear(); oe._TRUE_PRICED.clear(); oe._STOP_LEG_REJECTS.clear(); oe._ENTRY_COOLDOWN.clear(); oe._STOP_PLACE_REFUSALS.clear(); oe._EXIT_REFUSED.clear()
+        oe._ALERTED.clear(); oe._TRUE_PRICED.clear(); oe._STOP_LEG_REJECTS.clear(); oe._STOP_REJECT_AT.clear(); oe._STOP_WORKING_SINCE.clear(); oe._SOCKET_OCO.clear(); oe._FLAT_WAITS.clear(); oe._HAND_STOP_ROWS.clear(); oe._ENTRY_COOLDOWN.clear(); oe._STOP_PLACE_REFUSALS.clear(); oe._EXIT_REFUSED.clear()
         oe._OWN_CANCELS.clear(); oe._SWEEP_DIRTY.clear()
         own = Mock(app_id='A', token_enc=b'x')
         self._patches = [
@@ -316,7 +316,9 @@ class LiveE2E(unittest.TestCase):
     def test_stop_rejected_after_acceptance_is_replaced_then_position_exited(self):
         o = self.open_pos()
         with patch('server.notifications.notify_trade_alert') as alert:
-            for i in range(oe._MAX_STOP_LEG_REJECTS):
+            # (review 2026-12-18: 5 rejections within 30 minutes - a re-placed stop seen working resets the count only
+            # after working for 5 minutes; tests/test_live_audit_fixes.py covers the window and the reset)
+            for i in range(oe._STOP_REJECTS_TO_EXIT):
                 working_stop = [w for w in self.fy.working() if w['type'] == 3]
                 self.assertEqual(len(working_stop), 1, f'round {i}: exactly one stop must be working')
                 self.fy.reject_later(working_stop[0]['id'])
@@ -600,8 +602,10 @@ class LiveE2E(unittest.TestCase):
         self.sync(); self.sync()
         r = self.row(second)
         self.assertEqual(r.status, 'closed')
-        self.assertEqual(r.exit_price, 103.0)                    # last price, NOT the day's blended 98.5 average
-        self.assertIn('approximate', r.note)
+        # The user's own exit fill (audit L-A7, 2026-12-18): exactly the 10 shares, at 102 - neither the day's blended
+        # 98.5 average nor the last price (103)
+        self.assertEqual(r.exit_price, 102.0)
+        self.assertNotIn('approximate', r.note)
 
     def test_closed_position_keeps_cancelling_a_surviving_stop(self):
         o = self.open_pos()

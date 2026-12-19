@@ -1,6 +1,6 @@
 # Analytics events
 
-Last updated: **2026-12-17**
+Last updated: **2026-12-19**
 
 Product analytics is PostHog, wired in `web/src/analytics.js` and sent first-party through `/ingest/*`
 (`server/routers/analytics_proxy.py`). With no `VITE_POSTHOG_KEY` at build time, all of it is a no-op.
@@ -13,6 +13,10 @@ Three things are sent:
 
 The static pages under `/blog` load no analytics script. Blog reads are not counted; clicks on a blog link
 *from the landing page* are (`blog_link_clicked`).
+
+**Server-side, separate from PostHog:** when configured, the server also sends five milestones (sign-up, first broker
+connection, daily broker login, and the first paper / first live trade that actually opens) to OpenAI's Ads Conversions
+API, with only a hashed email and a pseudonymous id. What is sent and how to switch it on: `docs/OPENAI_CONVERSIONS.md`.
 
 ## Privacy rules for `track()`
 

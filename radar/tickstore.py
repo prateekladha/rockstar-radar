@@ -52,6 +52,10 @@ class ObjectStore:
     def get(self, key: str) -> Optional[bytes]: raise NotImplementedError
     def list(self, prefix: str) -> list[str]: raise NotImplementedError
 
+    def put_file(self, key: str, path) -> None:
+        """Store a file's content. Backends override this to stream it; the default reads it whole."""
+        self.put(key, Path(path).read_bytes())
+
 
 class LocalObjectStore(ObjectStore):
     def __init__(self, root: str | Path):
@@ -67,6 +71,14 @@ class LocalObjectStore(ObjectStore):
         tmp = p.with_suffix(p.suffix + '.tmp')
         tmp.write_bytes(data)
         tmp.replace(p)   # atomic — never a half-written blob
+
+    def put_file(self, key: str, path) -> None:
+        import shutil
+        p = self._p(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + '.tmp')
+        shutil.copyfile(path, tmp)
+        tmp.replace(p)
 
     def get(self, key: str) -> Optional[bytes]:
         p = self._p(key)
@@ -96,6 +108,14 @@ class ParObjectStore(ObjectStore):
 
     def put(self, key: str, data: bytes) -> None:
         r = self._requests.put(self.base + key, data=data, timeout=180)
+        r.raise_for_status()
+
+    def put_file(self, key: str, path) -> None:
+        # Streamed from disk: a day's gzipped log is ~50-90 MB and must not sit in the scanner's memory.
+        size = Path(path).stat().st_size
+        with open(path, 'rb') as fh:
+            r = self._requests.put(self.base + key, data=fh, timeout=600,
+                                   headers={'Content-Length': str(size)})
         r.raise_for_status()
 
     def get(self, key: str) -> Optional[bytes]:
@@ -139,7 +159,14 @@ def _day_str(d: date | datetime) -> str:
 
 class TickLog:
     """Append-only, NON-BLOCKING tick writer. `append()` only enqueues; a daemon thread writes. A full
-    queue drops (and counts) rather than block the live feed. One newline-JSON file per IST day."""
+    queue drops (and counts) rather than block the live feed. One newline-JSON file per IST day.
+
+    The day's file is SHARED by every scanner process on the volume, so lines are written whole: each
+    batch of complete lines goes out in one `os.write` on an O_APPEND descriptor (a buffered text handle
+    flushes at arbitrary byte counts and two processes could splice each other's lines). All file access
+    is under one lock - `flush()`/`roll_up()` run on other threads than the writer."""
+
+    _BATCH_BYTES = 64 * 1024
 
     def __init__(self, root: str | Path, *, max_queue: int = 100_000, flush_every: int = 500):
         self.root = Path(root)
@@ -148,8 +175,13 @@ class TickLog:
         self._flush_every = flush_every
         self.dropped = 0            # ticks dropped under backpressure (reconciler backfills these)
         self.written = 0
+        self.write_errors = 0       # failed writes (disk full, volume gone) - counted in `dropped` too
+        self.last_write_mono = None  # time.monotonic() of the last successful write (health check)
         self._stop = threading.Event()
-        self._handles: dict[str, object] = {}
+        self._lock = threading.RLock()
+        self._fds: dict[str, int] = {}
+        self._buf: dict[str, list] = {}
+        self._buf_bytes: dict[str, int] = {}
         self._thread = threading.Thread(target=self._run, name='ticklog', daemon=True)
         self._thread.start()
 
@@ -163,12 +195,57 @@ class TickLog:
         except queue.Full:
             self.dropped += 1
 
-    def _handle(self, day: str):
-        h = self._handles.get(day)
-        if h is None:
-            h = open(self.path_for(day), 'a', encoding='utf-8')
-            self._handles[day] = h
-        return h
+    def stats(self) -> dict:
+        """Counters for the pipeline-health check (never raises)."""
+        import time as _t
+        age = None if self.last_write_mono is None else round(_t.monotonic() - self.last_write_mono, 1)
+        return {'written': self.written, 'dropped': self.dropped, 'write_errors': self.write_errors,
+                'queued': self._q.qsize(), 'last_write_age_s': age}
+
+    # ---- file access (call with self._lock held)
+    def _fd(self, day: str) -> int:
+        fd = self._fds.get(day)
+        if fd is None:
+            fd = os.open(self.path_for(day), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o664)
+            self._fds[day] = fd
+            for old in [d for d in self._fds if d < day]:     # an earlier day's file is finished
+                self._write_out(old)
+                try:
+                    os.close(self._fds.pop(old))
+                except OSError:
+                    pass
+        return fd
+
+    def _add(self, tick: Tick) -> None:
+        day = _day_str(tick.time)
+        line = tick_to_json(tick) + '\n'
+        self._buf.setdefault(day, []).append(line)
+        self._buf_bytes[day] = self._buf_bytes.get(day, 0) + len(line)
+        if self._buf_bytes[day] >= self._BATCH_BYTES:
+            self._write_out(day)
+
+    def _write_out(self, day: str) -> None:
+        lines = self._buf.pop(day, None)
+        self._buf_bytes.pop(day, None)
+        if not lines:
+            return
+        data = ''.join(lines).encode('utf-8')
+        try:
+            fd = self._fd(day)
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            self.written += len(lines)
+            import time as _t
+            self.last_write_mono = _t.monotonic()
+        except Exception:
+            self.dropped += len(lines)      # a write failure degrades to a gap, never crashes the feed
+            self.write_errors += 1
+
+    def _write_all(self) -> None:
+        for day in list(self._buf):
+            self._write_out(day)
 
     def _run(self) -> None:
         pending = 0
@@ -176,53 +253,108 @@ class TickLog:
             try:
                 tick = self._q.get(timeout=0.25)
             except queue.Empty:
-                for h in self._handles.values():
-                    h.flush()
+                with self._lock:
+                    self._write_all()
                 pending = 0
                 continue
             try:
-                h = self._handle(_day_str(tick.time))
-                h.write(tick_to_json(tick) + '\n')
-                self.written += 1
-                pending += 1
-                if pending >= self._flush_every:
-                    h.flush()
-                    pending = 0
+                with self._lock:
+                    self._add(tick)
+                    pending += 1
+                    if pending >= self._flush_every:
+                        self._write_all()
+                        pending = 0
             except Exception:
-                self.dropped += 1   # a write failure degrades to a gap, never crashes the feed
+                self.dropped += 1   # a bad tick degrades to a gap, never crashes the feed
 
     def flush(self) -> None:
-        # drain the queue best-effort, then flush handles
-        for _ in range(self._q.qsize()):
-            try:
-                tick = self._q.get_nowait()
-            except queue.Empty:
-                break
-            self._handle(_day_str(tick.time)).write(tick_to_json(tick) + '\n')
-            self.written += 1
-        for h in self._handles.values():
-            h.flush()
+        """Write out everything queued so far (best-effort; safe from any thread)."""
+        with self._lock:
+            for _ in range(self._q.qsize()):
+                try:
+                    tick = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._add(tick)
+                except Exception:
+                    self.dropped += 1
+            self._write_all()
 
     def close(self) -> None:
         self._stop.set()
         self._thread.join(timeout=5)
         self.flush()
-        for h in self._handles.values():
-            h.close()
-        self._handles.clear()
+        with self._lock:
+            for fd in self._fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._fds.clear()
 
     def roll_up(self, day: str, store: ObjectStore) -> int:
         """Ship a day's tick log to the object store, GZIPPED (idempotent overwrite). Returns compressed
-        bytes shipped. ndjson ticks compress ~5-10x, so a full ~460MB day becomes ~50-90MB — keeping the
-        archive well within OCI Always-Free Object Storage. `read_ticks(store=)` transparently gunzips."""
+        bytes shipped (0 when there is nothing to ship or another scanner process is shipping it right
+        now). ndjson ticks compress ~5-10x, so a full ~460MB day becomes ~50-90MB - keeping the archive
+        well within OCI Always-Free Object Storage. `read_ticks(store=)` transparently gunzips.
+
+        Memory-bounded: the log is compressed in 1 MB pieces to a temp file on the same volume and that
+        file is streamed to the store (`put_file`). It used to read the whole day and compress it in memory
+        (~600 MB at the close, in each scanner process that shares the file, every 30 minutes - inside a
+        1.5 GiB pod). Only one process ships a given day at a time (a non-blocking file lock); the other
+        skips, since they would upload the same file."""
         import gzip
+        import shutil
         self.flush()
         p = self.path_for(day)
         if not p.exists():
             return 0
-        gz = gzip.compress(p.read_bytes())
-        store.put(f'ticks/{day}.ndjson.gz', gz)
-        return len(gz)
+        lock_path = p.with_name(p.name + '.rollup.lock')
+        try:
+            import fcntl
+        except ImportError:                       # non-POSIX dev box: no cross-process lock
+            fcntl = None
+        with open(lock_path, 'a') as lk:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return 0                      # another scanner process is shipping this day
+            _clean_stale_rollup_temps(p.parent)
+            tmp = p.with_name(p.name + f'.{os.getpid()}.gz.tmp')
+            try:
+                with open(p, 'rb') as src, gzip.open(tmp, 'wb', compresslevel=6) as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                store.put_file(f'ticks/{day}.ndjson.gz', tmp)
+                return tmp.stat().st_size
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+ROLLUP_TEMP_MAX_AGE_SECONDS = 3600
+
+
+def _clean_stale_rollup_temps(ticks_dir: Path) -> int:
+    """Remove roll-up temp files (`*.<pid>.gz.tmp`) left by a process killed mid-roll-up (each is up to ~90 MB
+    on the volume). Age-based, so a file another process is writing right now (another day's roll-up) is kept.
+    Never raises; returns how many were removed."""
+    import time
+    n = 0
+    try:
+        for f in Path(ticks_dir).glob('*.gz.tmp'):
+            try:
+                if time.time() - f.stat().st_mtime > ROLLUP_TEMP_MAX_AGE_SECONDS:
+                    f.unlink()
+                    n += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return n
 
 
 def read_ticks(root: str | Path, day: str, symbol: Optional[str] = None,
@@ -242,14 +374,18 @@ def read_ticks(root: str | Path, day: str, symbol: Optional[str] = None,
             with p.open(encoding='utf-8') as fh:
                 yield from fh                       # streamed; the file is never read whole
         elif store is not None:
+            import io
             blob = store.get(f'ticks/{day}.ndjson.gz')   # archive is gzipped (OCI free-tier footprint)
             if blob:
                 import gzip
-                yield from gzip.decompress(blob).decode('utf-8').splitlines()
+                # Decompressed line by line: the whole day unpacked is ~500 MB (and its split lines more).
+                with io.TextIOWrapper(gzip.GzipFile(fileobj=io.BytesIO(blob)), encoding='utf-8') as fh:
+                    yield from fh
             else:
                 blob = store.get(f'ticks/{day}.ndjson')   # back-compat: uncompressed archive
                 if blob:
-                    yield from blob.decode('utf-8').splitlines()
+                    with io.TextIOWrapper(io.BytesIO(blob), encoding='utf-8') as fh:
+                        yield from fh
 
     needle = f'"s":"{symbol}"' if symbol else None
     for ln in _lines():

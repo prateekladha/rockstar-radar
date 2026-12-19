@@ -1,16 +1,14 @@
 """Real-time order sync via the FYERS Order WebSocket (#10 tight OCO, #13 near-real-time broker sync).
 
 The SDK's `order_ws.FyersOrderSocket` (wss://socket.fyers.in/trade/v3) pushes order-status changes the
-instant they happen; we apply each to the matching local Order immediately — an entry fill places the
-protective legs, and a stop/target leg fill closes the position and cancels its sibling (OCO) within a
-tick instead of up to ~20s later.
+instant they happen. An event for one of the user's orders flags that user for a sync on the engine's very
+next pass (instead of up to ~20s later); a full-size stop/target leg fill also cancels its sibling (OCO) at once.
 
-This is an ACCELERATOR, not a replacement: the REST `_sync_live` reconciler keeps running as the
-backstop, so if the socket drops, misses a message, or isn't connected, state is still corrected on the
-next poll. That makes the feature safe to ship ahead of a live smoke-test — it can only make sync
-faster, never less correct.
+This is an ACCELERATOR, not a replacement, and it never writes a row: the REST `_sync_live` reconciler is the
+single owner of every row's status, quantity and prices (audit L-A2). If the socket drops, misses a message,
+or isn't connected, nothing is lost - the poll does the same work on its own cadence.
 
-`apply_order_event` is pure w.r.t. the socket and fully unit-tested. The socket plumbing (connect /
+`apply_order_event` is pure w.r.t. the socket and unit-tested. The socket plumbing (connect /
 subscribe / per-user lifecycle) is thin and delegates to it; the exact `access_token` form and message
 envelope are the only things a live connection must confirm (noted inline).
 """
@@ -18,7 +16,6 @@ from __future__ import annotations
 
 import threading
 import tempfile
-from datetime import datetime
 
 from .models import Order, User
 
@@ -32,41 +29,28 @@ _FILLED, _CANCELLED, _REJECTED = 2, 1, 5
 
 
 def apply_order_event(db, user: User, app_id: str, token: str, ev: dict) -> bool:
-    """Apply ONE FYERS order-update event to the matching local Order. Handles the entry order (fill ->
-    open + protective legs; cancel/reject -> status) and the protective legs (a stop/target fill -> OCO
-    close + cancel the sibling). Returns True if something changed and was committed. Idempotent: a
-    repeat event for an already-advanced order is a no-op. Safe from the socket thread (own session)."""
+    """React to ONE FYERS order-update event. The socket NEVER writes a row (audit L-A2, 2026-12-18): an event's
+    quantity and price are not FYERS's order book (a fill could open the position at the ROW's size and price, not
+    what FYERS filled; a leg fill could close it at the ROW's stop price). The REST poll - `_resolve_entry` /
+    `_sync_open`, from the order book and the trade book - is the SINGLE owner of a row's status, quantity and
+    prices. An event for one of this user's orders only asks the engine to sync this user on its very next pass.
+
+    One broker action is kept, because it needs no row change and only ever removes risk: when a stop/target leg
+    that covers the WHOLE position reports FILLED, its sibling is cancelled at once (OCO), so it cannot fill into a
+    reverse position before the poll closes the row. Returns True when the event was one of ours."""
     oid = str(ev.get('id') or '')
     if not oid:
         return False
     status = ev.get('status')
-    traded = ev.get('tradedPrice') or ev.get('tradePrice') or ev.get('price_traded')
+    from .order_engine import _BOOK_URGENT, _OWN_CANCELS, _SOCKET_OCO, _mono   # lazy: avoid an import cycle
 
     # 1) Is this our ENTRY order?
     o = db.query(Order).filter_by(user_id=user.id, broker_order_id=oid).first()
     if o is not None:
-        if o.status != 'pending':
-            return False   # already advanced (poll or an earlier event got there first)
-        if status == _FILLED:
-            o.status = 'open'
-            o.fill_price = traded or o.entry
-            o.filled_at = datetime.utcnow()
-            # NB: we deliberately DO NOT place the protective legs here. The REST _sync_live poll is the
-            # SINGLE owner of leg placement (it has an "open + no stop_order_id -> place" branch). If both
-            # this socket thread and the poll placed legs — each on its own DB session, both seeing the
-            # fill before either commits — we'd get TWO stop orders at the broker, the untracked one able
-            # to open a reverse position after the exit. Marking the fill here (fast UI/sync) with the poll
-            # owning legs keeps leg placement single-threaded, and the protection timing is unchanged (the
-            # poll would place the leg on the same pass it detected the fill anyway).
-            db.commit()
-            return True
-        if status == _CANCELLED:
-            if int(ev.get('filledQty') or 0) > 0:
-                return False   # part-filled then cancelled = a real position: the poll opens + protects it
-            o.status = 'cancelled'; db.commit(); return True
-        if status == _REJECTED:
-            o.status = 'rejected'; db.commit(); return True
-        return False
+        if o.status != 'pending' or status not in (_FILLED, _CANCELLED, _REJECTED):
+            return False   # already advanced (the poll got there first), or nothing final yet
+        _BOOK_URGENT.add(user.id)      # the poll opens it (FYERS's size, the trade book's price) and places its legs
+        return True
 
     # 2) Is this a protective LEG of an open position?
     if status != _FILLED:
@@ -76,27 +60,33 @@ def apply_order_event(db, user: User, app_id: str, token: str, ev: dict) -> bool
                    (Order.stop_order_id == oid) | (Order.target_order_id == oid)).first())
     if leg is None:
         return False
-    # Only a leg that covers the WHOLE position is closed from the push. After a part fill the sizes differ
-    # (the stop was resized, shares were booked); the REST poll owns that accounting.
-    ev_qty = ev.get('qty')
-    if (leg.booked_qty or 0) or (ev_qty and int(ev_qty) != int(leg.qty or 0)):
-        return False
+    _BOOK_URGENT.add(user.id)          # the poll books the fill at its real price and closes the row
+    # OCO only for a leg that covers the WHOLE position and says it filled all of it. After a part fill the sizes
+    # differ (the stop was resized, shares were booked); the REST poll owns that.
+    ev_qty, ev_filled = ev.get('qty'), ev.get('filledQty')
+    if (leg.booked_qty or 0) or not ev_qty or int(ev_qty) != int(leg.qty or 0) \
+            or (ev_filled is not None and int(ev_filled or 0) != int(leg.qty or 0)):
+        return True
     if 'STOP RESIZE FAILED' in (leg.note or ''):
-        return False   # the stop was left larger than the position: only the poll can account for that fill
-    from .order_engine import mark_closed          # lazy: avoid import cycle
-    from .broker_orders import cancel_live_order, OrderError
-    if leg.stop_order_id == oid:
-        mark_closed(leg, traded or leg.stop, note='Stopped out (protective stop leg, live push).', reason='stop')
-        sibling = leg.target_order_id
-    else:
-        mark_closed(leg, traded or leg.target, note='Target hit (protective target leg, live push).', reason='target')
-        sibling = leg.stop_order_id
+        return True    # the stop was left larger than the position: only the poll can account for that fill
+    sibling = leg.target_order_id if leg.stop_order_id == oid else leg.stop_order_id
+    from .order_engine import _pass_must_stop
+    if sibling and _pass_must_stop():
+        # This process no longer (surely) holds the engine lease: an event already in flight must not act. The
+        # engine that holds the lease cancels the sibling from its own socket / REST poll.
+        return True
     if sibling:
+        from .broker_orders import cancel_live_order, OrderError
+        # Recorded BEFORE the call: ours (the poll must not read it as a broker refusal), and cancelled because its
+        # partner FILLED - so the poll must not re-place it while its order book still lags this push (review R1b:
+        # a new target SELL on a flat account). order_engine._socket_oco_hold reads it.
+        _OWN_CANCELS.add(sibling)
+        _SOCKET_OCO[sibling] = (oid, _mono())
         try:
             cancel_live_order(app_id, token, sibling)   # OCO: the other leg must go, now
         except OrderError:
-            pass   # the engine's closed-row sweep (_sync_live) retries this cancel until the leg is dead
-    db.commit()
+            _OWN_CANCELS.discard(sibling); _SOCKET_OCO.pop(sibling, None)
+            # the poll cancels it when it closes the row; the closed-row sweep retries until it is dead
     return True
 
 

@@ -117,6 +117,17 @@ class SymbolState:
     retest_withdrawn: bool = False     # a provisional retest was withdrawn: the breakout entry is not re-offered
     pre_retest_score: int = 0          # the score before a retest raised it (restored on withdrawal)
     state_changed_at: Optional[datetime] = None   # wall clock of the last state change (not the bar's time)
+    # the ticket's target is not a real level: the Level Engine set it at the minimum reward:risk
+    target_synthetic: bool = False
+    # live (provisional) bars after the retest that WOULD invalidate the standing RETEST_READY (runaway /
+    # close through the stop). A live bar never invalidates by itself: these wait for their official candle.
+    invalidation_ts: set = field(default_factory=set)
+    # bars after the retest bar that arrived while the retest itself was still PROVISIONAL: not judged against
+    # the live retest's unvalidated levels; judged in order once the retest's official copy settles it
+    held_ts: set = field(default_factory=set)
+    # the standing retest was withdrawn by a later bar (ran away / closed through its stop), not by its own
+    # official copy - lets alerting tell a late invalidation from an overturned signal
+    retest_invalidated: bool = False
 
 
 # SMC (Smart Money Concepts) models
@@ -200,6 +211,13 @@ class SMCOpportunity:
     # Decision-support confluence stack (RSI, fib pivots, volume profile, cumulative RVOL, structure,
     # weighted score) computed for the trader to read on the radar. Context only — never an auto gate.
     confluence: Optional[dict] = None
+    # Structure data for the structure rule (radar.smc_engine.structure_gate_data), each
+    # {type, bias, level, time, internal} or None: the latest SWING break, the latest INTERNAL break, and
+    # the most recent break today (>= 09:30) in the trade's direction not followed by an opposite SWING
+    # break. `recent_structure` above stays the latest break of any kind.
+    swing_break: Optional[dict] = None
+    internal_break: Optional[dict] = None
+    aligned_break_today: Optional[dict] = None
 
 
 @dataclass
@@ -234,15 +252,54 @@ class SMCSymbolState:
     # Fair Value Gaps
     fair_value_gaps: list[SMCFairValueGap] = field(default_factory=list)
 
-    # Recent structures
+    # Recent structures (the last 10 breaks, swing + internal, in candle-time order)
     structures: list[SMCStructure] = field(default_factory=list)
+    # Incremental swing/internal structure state (radar.smc_luxalgo.StructureState): `structure` as of the
+    # latest candle, `structure_anchor` as of just before the first candle of the buffer (so a re-seed from
+    # the buffer continues instead of starting blind). State, not candles: ~60 candles' worth per symbol.
+    structure: Optional[object] = field(default=None, repr=False)
+    structure_anchor: Optional[object] = field(default=None, repr=False)
+    # score / note read the latest break by candle time (`smc_engine.latest_break`) instead of the last one
+    # listed - set from `smc_incremental_structure` by the engine
+    latest_break_by_time: bool = False
 
     # Equal highs / equal lows — liquidity pools (levels only). Populated by the faithful detectors.
     equal_highs: list[float] = field(default_factory=list)
     equal_lows: list[float] = field(default_factory=list)
+
+    # Session dealing range (premium/discount) from the structure state - `smc_zone_swing_size` - and the
+    # in-progress bar's tick extremes since the latest candle (live_day: their IST date)
+    # LuxAlgo's Strong/Weak High and Low (smc_engine.key_levels): the swing trailing extremes, flagged by trend
+    key_high: Optional[SMCPivot] = None
+    key_low: Optional[SMCPivot] = None
+    zone_hi: Optional[float] = None
+    zone_lo: Optional[float] = None
+    zone_day: Optional[object] = None
+    live_hi: Optional[float] = None
+    live_lo: Optional[float] = None
+    live_day: Optional[object] = None
 
     # Current opportunity
     opportunity: Optional[SMCOpportunity] = None
 
     # ATR for volatility measurement
     atr: float = 0.0
+
+    # RVOL: `candles` is trimmed to ~2 sessions, too few for the RVOL baseline. The per-session volumes
+    # of the last N sessions are kept here in compact form (radar.rvol.absorb_sessions: {date: (minutes,
+    # volumes)}, ~1 KB a session), filled from the full history at seed time and at each new session;
+    # `rvol_cache` holds the baseline built from them ({'key', 'baseline'}), rebuilt when they change.
+    vol_sessions: dict = field(default_factory=dict)
+    rvol_cache: dict = field(default_factory=dict)
+    # The live scanner's RVOL baseline for this stock (radar.rvol.build_baseline over the last `rvol_length`
+    # regular sessions, the SAME dict the ORB engine uses; set by SMCEngine.set_rvol_baseline). Preferred over
+    # `vol_sessions` (which only holds the few sessions of the SMC seed) whenever it was built for today.
+    rvol_baseline: Optional[dict] = field(default=None, repr=False)
+    # Volume a feed outage left in no bar ([(bar_start, volume)], radar.aggregator): part of the day's total.
+    unbarred: list = field(default_factory=list, repr=False)
+    # Official-candle volume added to a live bar that no unbarred entry has absorbed yet ({bar_start: volume}):
+    # the bar an outage starts in is often corrected BEFORE the outage ends and books its volume (SMCEngine).
+    official_extra: dict = field(default_factory=dict, repr=False)
+    # True while today's bars are known to be incomplete (a restart awaiting radar.service.SmcCatchUp): the
+    # cumulative RVOL is then None, never an understated number.
+    rvol_incomplete: bool = False

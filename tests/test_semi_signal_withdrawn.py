@@ -289,7 +289,10 @@ class EditAwaitingTicketTest(SignalWithdrawnTest):
         self.db.refresh(self.o)
         return (r.status_code, json.loads(r.body)['error']) if hasattr(r, 'status_code') else (200, r)
 
-    def test_setting_your_own_entry_makes_the_ticket_a_limit_order(self):
+    # LEGACY ORB rules (orb_entry_limit_at_level=false): these switch an ORB ticket to a MARKET order, which the
+    # 2026-12-19 rules refuse (tests/test_orb_true_retest.py::test_orb_ticket_cannot_be_switched_to_market)
+    @patch.object(oe, '_orb_limit_rules', return_value=False)
+    def test_setting_your_own_entry_makes_the_ticket_a_limit_order(self, _legacy):
         self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()
         # Owner 2026-12-18: "i understood from the chart what is the right entry ... but i cant fill during confirm".
         self.assertEqual(self.o.order_type, 'market')
@@ -305,7 +308,10 @@ class EditAwaitingTicketTest(SignalWithdrawnTest):
         code, out = self.entry({'market': True}, cmp_=3118.0)          # 3 x (3118 - 3057.57) = 181: fits
         self.assertEqual((code, out['order_type'], out['entry']), (200, 'market', 3118.0))
 
-    def test_a_limit_ticket_cannot_be_enlarged_and_then_fired_at_the_market(self):
+    # LEGACY ORB rules (orb_entry_limit_at_level=false): these switch an ORB ticket to a MARKET order, which the
+    # 2026-12-19 rules refuse (tests/test_orb_true_retest.py::test_orb_ticket_cannot_be_switched_to_market)
+    @patch.object(oe, '_orb_limit_rules', return_value=False)
+    def test_a_limit_ticket_cannot_be_enlarged_and_then_fired_at_the_market(self, _legacy):
         self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()
         # Review finding: LMT just above the stop -> tiny risk per share -> a huge quantity fits the limit -> "MKT".
         self.assertEqual(self.entry({'entry': 3060.0}, cmp_=3118.0)[0], 200)         # 2.43 a share
@@ -352,7 +358,10 @@ class EditAwaitingTicketTest(SignalWithdrawnTest):
         self.db.refresh(self.o)
         return r, sent
 
-    def test_confirm_measures_an_edited_ticket_at_the_price_it_fills_at(self):
+    # LEGACY ORB rules (orb_entry_limit_at_level=false): these switch an ORB ticket to a MARKET order, which the
+    # 2026-12-19 rules refuse (tests/test_orb_true_retest.py::test_orb_ticket_cannot_be_switched_to_market)
+    @patch.object(oe, '_orb_limit_rules', return_value=False)
+    def test_confirm_measures_an_edited_ticket_at_the_price_it_fills_at(self, _legacy):
         # Third review: [market toggle | limit next to the stop] -> huge quantity -> price comes back -> Confirm.
         self.o.mode = 'live'; self.u.trading_mode = 'live'; self.db.commit()         # LONG 3 @ 3115.45, stop 3057.57
         self.assertEqual(self.entry({'entry': 3060.0}, cmp_=3060.5)[0], 200)         # LMT a hair above the stop

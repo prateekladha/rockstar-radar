@@ -753,9 +753,10 @@ class JournalAndSnapshotTest(unittest.TestCase):
             j = service.SessionJournal(DAY)
             when = OPEN + timedelta(minutes=47, seconds=3)
             j.candle(SYMS[0], Candle(OPEN, 100, 101, 99, 100.5, 5000), when)
-            j.candle(SYMS[0], Candle(OPEN, 1, 1, 1, 1, 1), when)                     # same bar again: ignored
+            j.candle(SYMS[0], Candle(OPEN, 100, 101, 99, 100.5, 5000), when)         # the same copy again: ignored
             rows = list(csv.DictReader(j.candles_path.open()))
             self.assertEqual(len(rows), 1)
+            # (a REVISED copy is appended, bounded - tests/test_journal_revisions.py)
             self.assertEqual(rows[0]['ingested_at_ist'], when.isoformat())
             got = read_journal_candles(j.candles_path, {SYMS[0]}, DAY, 5, OPEN + timedelta(hours=2))
             self.assertEqual(got[0][0], when)

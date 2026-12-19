@@ -39,6 +39,8 @@ export function nowRisk(o) {
 // price: Confirm places a limit order there). Editing the figure makes it LMT; "use market" turns it back.
 function TicketEntryCell({ o, onSaved, live }) {
   const limit = o.order_type === 'limit'
+  // An ORB ticket is a LIMIT at the opening-range edge and is never sent at the market (owner's rule, 2026-12-19).
+  const orb = o.source === 'auto' && limit
   const [editing, setEditing] = useState(false)
   const [val, setVal] = useState('')
   const [err, setErr] = useState('')
@@ -64,8 +66,8 @@ function TicketEntryCell({ o, onSaved, live }) {
       <span>{fmt(o.entry)}</span>{' '}
       {live && <><span className="srcchip" title={limit ? 'Confirm places a limit order at this price' : 'Confirm sends a market order; this figure is only a reference level'}>{limit ? 'LMT' : 'MKT'}</span>{' '}</>}
       <button className="btn" title="Set your own entry price (limit order)" style={{ padding: '2px 6px', fontSize: 11 }}
-        onClick={() => { setErr(''); setVal(o.ltp != null ? String(o.ltp) : (o.entry != null ? String(Math.round(o.entry * 100) / 100) : '')); setEditing(true) }}>✎</button>
-      {live && limit && <>{' '}<button className="btn" title="Back to a market order (the risk is re-checked at the current price)" style={{ padding: '2px 6px', fontSize: 11 }}
+        onClick={() => { setErr(''); setVal(!orb && o.ltp != null ? String(o.ltp) : (o.entry != null ? String(Math.round(o.entry * 100) / 100) : '')); setEditing(true) }}>✎</button>
+      {live && limit && !orb && <>{' '}<button className="btn" title="Back to a market order (the risk is re-checked at the current price)" style={{ padding: '2px 6px', fontSize: 11 }}
         onClick={() => post({ market: true })}>MKT</button></>}
       {err && <div className="err-txt cell-err">{err}</div>}
     </td>)
@@ -79,7 +81,7 @@ function NowRisk({ o, live }) {
   return (
     <div style={{ lineHeight: 1.35 }}>
       <div className={more ? 'down' : undefined}>{money(n.risk)} risk{n.rr != null ? <> · R:R {n.rr.toFixed(2)}</> : ''}</div>
-      <div className="faint" style={{ fontSize: 11.5 }}>{n.limit ? 'at your limit price · ' : ''}stop {n.stopPct.toFixed(2)}% away{n.planned != null ? <> · planned {money(n.planned)}</> : ''}</div>
+      <div className="faint" style={{ fontSize: 11.5 }}>{n.limit ? 'at the limit price · ' : ''}stop {n.stopPct.toFixed(2)}% away{n.planned != null ? <> · planned {money(n.planned)}</> : ''}</div>
     </div>)
 }
 
@@ -213,7 +215,8 @@ export default function Trades() {
         const when = past ? `· ${sess} session` : 'today'                // "Realised today" / "Realised · 17 Dec session"
         const tail = (
           <>
-            <div className="kpi accent"><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub">{pnl.wins} winners{pnl.live_view ? ' · app trades' : ''}</div></div>
+            <div className="kpi accent" title="Share of this book's closed trades that made money after charges. All of them, not only today's."><div className="label">Win rate</div><div className="val">{pnl.win_rate}%</div><div className="sub multi">{pnl.wins} of {pnl.trades} · {pnl.sim ? 'practice trades · after charges'
+              : mode === 'live' ? 'all time · app trades · after est. charges' : 'all time · paper trades · after charges'}</div></div>
             <div className="kpi"><div className="label">Working</div><div className="val">{pnl.working}</div><div className="sub">orders not yet filled</div></div>
           </>)
         const ft = pnl.fyers_today
@@ -231,7 +234,7 @@ export default function Trades() {
                   <div className="sub multi">of which app trades: <b>{money(pnl.app_unrealised ?? 0)}</b></div></div>
                 <div className="kpi"><div className="label">Total P&L {when} <span className="srcchip">FYERS · provisional</span></div><div className="val" style={ink(ft.gross)}>{money(ft.gross)}</div>
                   <div className="sub multi">before charges · {ft.charges != null
-                    ? <>FYERS report: charges <b>{money(ft.charges)}</b>{ft.net != null && <>, net <b>{money(ft.net)}</b></>}</>
+                    ? <>FYERS's charges for the day: <b>{money(ft.charges)}</b> (all trades in its report)</>
                     : <>app trades' charges ≈ {money(pnl.app_charges_est ?? 0)} (estimate)</>}</div></div>
                 {tail}
               </div>
@@ -257,7 +260,7 @@ export default function Trades() {
               </div>
               <div className="fyline">
                 From FYERS's realised P&L and charges reports{ft.fetched_at ? <>, read at <b>{hhmm(ft.fetched_at)} IST</b></> : ''} ·
-                all your equity trades {past ? <>in the <b>{sess} session</b></> : 'today'}, including trades you placed in the FYERS app and any delivery sells.
+                every trade in FYERS's report {past ? <>for the <b>{sess} session</b></> : 'for today'} — intraday equity, delivery (swing) sells and any F&amp;O — including trades you placed in the FYERS app.
               </div>
             </>)
         }
@@ -276,7 +279,7 @@ export default function Trades() {
                   <div className="sub multi">of which app trades: <b>{money(pnl.app_unrealised ?? 0)}</b></div></div>
                 <div className="kpi live"><div className="label">Total P&L {when} <span className="srcchip">FYERS</span></div><div className="val" style={ink(to)}>{money(to)}</div>
                   <div className="sub multi">before charges · {ft && ft.charges != null
-                    ? <>FYERS report: charges <b>{money(ft.charges)}</b>{ft.net != null && <>, net <b>{money(ft.net)}</b></>}</>
+                    ? <>FYERS's charges for the day: <b>{money(ft.charges)}</b> (all trades in its report)</>
                     : <>app trades' charges ≈ {money(pnl.app_charges_est ?? 0)} (estimate)</>}</div></div>
                 {tail}
               </div>
@@ -296,6 +299,8 @@ export default function Trades() {
                 <b>App trades only — FYERS figure unavailable.</b> {pnl.fyers_state === 'cleared'
                   ? <>FYERS no longer lists the positions of {past ? <>the <b>{sess} session</b></> : 'the session'}, and its report for the day is
                     not published yet (usually the next morning). Until then these</>
+                  : pnl.fyers_error
+                  ? <>FYERS's figures could not be prepared just now (a server error — it is retried on the next refresh), so these</>
                   : pnl.broker === 'ok'
                   ? <>FYERS's figure{past ? <> for the <b>{sess} session</b></> : ''} is being read — this page will update. Until then these</>
                   : pnl.broker === 'no_login'
@@ -324,11 +329,12 @@ export default function Trades() {
           </>)
       })()}
       {pnl.capital && (
-        <div className="capbar" title="Margin is what the broker would block for each auto trade. A new auto trade is opened only if its margin fits in the free amount.">
+        <div className="capbar" title="Margin is what the broker blocks for an order. Only orders placed through the app are counted here: positions you opened in the FYERS app use margin too, but the app has no figure for them. A new auto trade is opened only if its margin fits in the free amount. Positions are counted the way the auto-trader counts them for your limit: its open, working and waiting orders, plus positions you hold in the FYERS app.">
           <div className="capbar-top">
-            <span><b>{money(pnl.capital.free)}</b> free for new trades today</span>
-            <span className="muted">{money(pnl.capital.used)} in use of {money(pnl.capital.capital)} intraday capital
-              {pnl.capital.max_positions ? ` · ${pnl.capital.positions} of ${pnl.capital.max_positions} positions` : ''}</span>
+            <span><b>{money(pnl.capital.free)}</b> free for new trades today <span className="muted">(intraday capital less margin on app-placed orders)</span></span>
+            <span className="muted">{money(pnl.capital.used)} margin on app-placed orders, of {money(pnl.capital.capital)} intraday capital
+              {pnl.capital.max_positions && pnl.capital.positions != null
+                ? ` · ${pnl.capital.positions} of ${pnl.capital.max_positions} positions${pnl.capital.positions_full ? ' (limit reached)' : ''}${pnl.capital.positions_excl_manual ? ' · positions opened in the FYERS app not counted just now' : ''}` : ''}</span>
           </div>
           <div className="capbar-acct muted">
             Account {money(pnl.capital.account_total)} ({pnl.capital.source === 'fyers' ? 'FYERS, this morning' : 'paper'})
@@ -351,7 +357,9 @@ export default function Trades() {
               <b>CMP</b>), which can differ from the <b>Entry</b> shown — and your risk in rupees changes with the fill.
               To choose your own price, edit <b>Entry</b>: the ticket becomes a <b>limit order (LMT)</b> that Confirm
               places at FYERS at that price; it fills there or better, or waits in Working orders until it does (cancel
-              it there if the trade no longer makes sense).
+              it there if the trade no longer makes sense). <b>ORB tickets</b> are always <b>LMT</b> at the opening-range
+              edge and cannot be switched to a market order: the order waits there for the price to come back; it is
+              cancelled if the setup is withdrawn or it is still unfilled at your new-trade cutoff (no Confirm after it).
             </div>)}
           <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
             <table>
@@ -368,7 +376,7 @@ export default function Trades() {
                   <EditLevelCell o={o} field="stop" onSaved={onTargetSaved} /><td className="num">{o.target != null ? fmt(o.target) : '—'}</td>
                   <td className="num"><NowRisk o={o} live={mode === 'live'} /></td>
                   <td><div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
-                    <button className="btn primary" disabled={!!halt.halted} title={halt.halted ? 'Trading is stopped' : undefined}
+                    <button className="btn primary" disabled={!!(halt.halted || halt.globalHalt)} title={halt.globalHalt ? 'Trading is halted by the administrator' : halt.halted ? 'Trading is stopped' : undefined}
                       onClick={() => confirmOrder(o.id)}>Confirm</button>
                     <button className="btn" onClick={() => skipOrder(o.id)}>Skip</button>
                     <button className="btn" onClick={() => setChartFor(o)}>Chart</button></div></td>
@@ -455,7 +463,7 @@ export default function Trades() {
 
       <div className="panel">
         <div className="panel-h"><h2>Order history</h2><span className="spring" />
-          <a className="btn" href="/api/audit.csv">Export CSV</a></div>
+          <a className="btn" href={'/api/audit.csv?mode=' + mode} title={`Exports this view only (${pnl.sim ? 'practice' : mode === 'live' ? 'actual' : 'paper'} trades); each row names its book.`}>Export CSV</a></div>
         <div className="filterbar">
           <SearchInput value={f.q} onChange={v => { setPage(1); setF({ ...f, q: v }) }} placeholder="Search symbol…" />
           <Select value={f.side} onChange={v => { setPage(1); setF({ ...f, side: v }) }} options={[
@@ -476,8 +484,12 @@ export default function Trades() {
               <th className="num">Entry → Exit</th><th className="num" title="Stop-loss as originally set">Stop</th>
               <th className="num">Target</th><th>Status</th>
               <th className="num" title="Realised P&L before trading costs">Gross</th>
-              <th className="num" title="Brokerage + statutory charges modelled for a real FYERS intraday round-trip">Charges</th>
-              <th className="num" title="P&L after costs — what a live trade would have netted">Net P&L</th>
+              <th className="num" title={mode === 'live' && !pnl.sim
+                ? "ESTIMATED brokerage + statutory charges for the trade (marked est.). FYERS reports no charges per trade; its actual charges for the whole day are the day figure above."
+                : "Brokerage + statutory charges modelled for a real FYERS intraday round-trip"}>{mode === 'live' && !pnl.sim ? 'Est. charges' : 'Charges'}</th>
+              <th className="num" title={mode === 'live' && !pnl.sim
+                ? "Gross less the ESTIMATED charges (marked est.) — not FYERS's figure. FYERS's actual net for the day is the day figure above."
+                : "P&L after the modelled costs — what a live trade would have netted"}>{mode === 'live' && !pnl.sim ? 'Est. net' : 'Net P&L'}</th>
               <th className="num">R</th></tr></thead>
             <tbody>
               {orders.items.map(o => (
@@ -492,8 +504,12 @@ export default function Trades() {
                   <td className="num">{fmt(o.target)}</td>
                   <td><span className={'chip ' + statusChip(o)} title={o.exit_reason ? 'exit: ' + o.exit_reason : undefined}>{statusLabel(o.status)}</span></td>
                   <td className="num dim">{o.gross_pnl != null ? money(o.gross_pnl) : '—'}</td>
-                  <td className="num down">{o.charges ? money(-o.charges) : (o.status === 'closed' && o.mode !== 'live' ? '₹0' : '—')}</td>
-                  <td className={'num ' + (o.pnl >= 0 ? 'up' : 'down')}>{o.pnl != null ? money(o.pnl) : '—'}</td>
+                  <td className="num down">{o.charges ? money(-o.charges)
+                    : o.charges_est != null ? <span title="Estimated: FYERS reports no charges per trade">{money(-o.charges_est)}</span>
+                    : (o.status === 'closed' && o.mode !== 'live' ? '₹0' : '—')}</td>
+                  {o.net_est != null
+                    ? <td className={'num ' + (o.net_est >= 0 ? 'up' : 'down')} title="Estimated: gross less estimated charges">{money(o.net_est)}</td>
+                    : <td className={'num ' + (o.pnl >= 0 ? 'up' : 'down')}>{o.pnl != null ? money(o.pnl) : '—'}</td>}
                   <td className={'num ' + ((o.result_r || 0) >= 0 ? 'up' : 'down')}>{o.result_r != null ? o.result_r + 'R' : '—'}</td></tr>
               ))}
             </tbody>
@@ -584,16 +600,18 @@ function NumField({ lbl, ph, value, bad, onChange, onBlur }) {
 }
 
 // The manual kill switch (the user's own `trading_halted` setting, also on My settings): stops NEW trades only.
+// `globalHalt` = the administrator's halt (`trading_halted_global`), which stops everyone whatever the own switch says.
 function useTradingHalt() {
   const [halted, setHalted] = useState(null)
+  const [globalHalt, setGlobalHalt] = useState(false)
   const [loadErr, setLoadErr] = useState('')
-  const load = () => api('/api/settings').then(r => { setHalted(!!r.trading_halted); setLoadErr('') })
+  const load = () => api('/api/settings').then(r => { setHalted(!!r.trading_halted); setGlobalHalt(!!r.trading_halted_global); setLoadErr('') })
     .catch(e => setLoadErr(e.message || 'could not load'))
   useEffect(() => { load(); const t = setInterval(load, 30000); return () => clearInterval(t) }, [])
-  return { halted, setHalted, loadErr, reload: load }
+  return { halted, setHalted, globalHalt, setGlobalHalt, loadErr, reload: load }
 }
 
-function TradingSwitch({ halted, setHalted, loadErr, reload }) {
+function TradingSwitch({ halted, setHalted, globalHalt, setGlobalHalt, loadErr, reload }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   if (halted === null) return loadErr ? (
@@ -606,8 +624,16 @@ function TradingSwitch({ halted, setHalted, loadErr, reload }) {
     try {
       const r = await api('/api/settings', { method: 'PATCH', body: { trading_halted: !halted } })
       setHalted(r && r.trading_halted != null ? !!r.trading_halted : !halted)
+      if (r && r.trading_halted_global != null) setGlobalHalt(!!r.trading_halted_global)
     } catch (e) { setErr(e.message) } finally { setBusy(false) }
   }
+  if (globalHalt) return (
+    <div className="banner err" style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+      <span style={{ flex: 1 }}><b>Trading is halted by the administrator</b> for all accounts. The app opens no new
+        trades; open positions keep their stops and are squared off as usual.</span>
+      <button className="btn primary" disabled title="Only the administrator can lift this halt">Resume trading</button>
+    </div>
+  )
   return (
     <div className={'banner ' + (halted ? 'err' : 'ok')} style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
       <span style={{ flex: 1 }}>{halted

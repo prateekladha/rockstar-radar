@@ -16,13 +16,17 @@ const tone = (v) => ({ color: v > 0 ? 'var(--long-ink)' : v < 0 ? 'var(--short-i
 const ST = {
   awaiting: ['Waiting for you', 'WATCH'], queued: ['Queued', 'READY'], placed: ['Sent to broker', 'READY'],
   filled: ['Filled', 'LONG'], rejected: ['Rejected', 'FAILED'], skipped: ['Skipped', ''], expired: ['Expired', 'EXPIRED'],
-  cancelled: ['Cancelled', ''], unconfirmed: ['Not confirmed', 'FAILED'],
+  cancelled: ['Cancelled', ''], unconfirmed: ['Not confirmed', 'FAILED'], advice: ['Advice', 'WATCH'],
 }
 const MODE_TXT = {
   manual: 'Off: you follow the model portfolio yourself; no orders are prepared.',
+  advise: 'Manual: each rebalance is shown below as advice (what to sell and buy, how many, at about what price). Nothing is sent until you tap Place on a row; you may place fewer shares than advised. You can also adopt delivery trades you made yourself in FYERS today.',
   semi: 'Semi: at each rebalance your orders are prepared here and wait for your Confirm (until 15:00 on the fill day).',
   auto: 'Auto: at each rebalance your orders are placed for you.',
 }
+// row kinds by side code (server/swing_orders.py): rebalance BUY/SELL, adopted ABUY/ASEL, follow-up FSEL, split ADJL/ADJP
+const SIDE = { BUY: ['BUY', 'LONG'], SELL: ['SELL', 'SHORT'], ABUY: ['BUY · adopted', 'LONG'], ASEL: ['SELL · adopted', 'SHORT'],
+  FSEL: ['SELL · bonus rest', 'SHORT'], ADJL: ['Split/bonus', ''], ADJP: ['Split/bonus', ''] }
 const qtyTxt = (q) => (Number.isInteger(q) ? q : Number(q).toFixed(2))
 const px2 = (v) => (v == null ? '—' : Number(v).toLocaleString('en-IN', { maximumFractionDigits: 2 }))
 
@@ -47,18 +51,45 @@ function MySwing() {
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(null)
   const [edit, setEdit] = useState(null)   // {id, qty, price}: settling an unconfirmed order as filled
+  const [pq, setPq] = useState({})         // advice row id -> quantity to place
+  const [adopt, setAdopt] = useState(null) // today's untagged FYERS delivery trades (Manual mode)
   const load = () => api('/api/swing/mine').then(setM).catch(e => setMsg('Error: ' + e.message))
   useEffect(() => { load() }, [])
   const act = async (o, what) => {
     setBusy(o.id); setMsg('')
     try {
       await api(`/api/swing/orders/${o.id}/${what}`, { method: 'POST', body: {} })
-      track('swing_order_decided', { action: what === 'confirm' ? 'confirm' : 'skip', mode: o.mode === 'live' ? 'live' : 'paper' })
-      setMsg(what === 'confirm'
+      track('swing_order_decided', { action: what, mode: o.mode === 'live' ? 'live' : 'paper' })
+      setMsg(what === 'replace' ? `${bare(o.symbol)} placed again.` : what === 'confirm'
         ? `${o.side === 'BUY' ? 'Buy' : 'Sell'} ${bare(o.symbol)} confirmed.` + (o.mode === 'live' ? ' It is placed at the broker in the next execution run (from 09:20 on trading days).' : '')
         : `${bare(o.symbol)} skipped.`)
     } catch (e) { setMsg('Error: ' + e.message) }
     finally { setBusy(null); load() }
+  }
+  const place = async (o) => {
+    setBusy(o.id); setMsg('')
+    try {
+      const q = pq[o.id] !== undefined && pq[o.id] !== '' ? Number(pq[o.id]) : o.qty
+      const r = await api(`/api/swing/orders/${o.id}/place`, { method: 'POST', body: { qty: q } })
+      track('swing_order_decided', { action: 'place', mode: o.mode === 'live' ? 'live' : 'paper' })
+      const st = r.order.status
+      setMsg(`${o.side === 'BUY' ? 'Buy' : 'Sell'} ${q} ${bare(o.symbol)}: ` + (st === 'placed' ? 'sent to FYERS.' : st === 'queued'
+        ? (r.order.error ? `waiting: ${r.order.error}` : `queued for ${r.order.fill_day}.`) : st + (r.order.error ? ` (${r.order.error})` : '')))
+    } catch (e) { setMsg('Error: ' + e.message) }
+    finally { setBusy(null); load() }
+  }
+  const loadAdopt = async () => {
+    setMsg('')
+    try { setAdopt((await api('/api/swing/adoptable')).trades) } catch (e) { setMsg('Error: ' + e.message) }
+  }
+  const doAdopt = async (t) => {
+    setMsg('')
+    try {
+      await api('/api/swing/adopt', { method: 'POST', body: { symbol: t.symbol, side: t.side } })
+      setMsg(`${t.side === 'BUY' ? 'Buy' : 'Sell'} of ${t.qty} ${bare(t.symbol)} now counts as swing.`)
+      await loadAdopt()
+    } catch (e) { setMsg('Error: ' + e.message) }
+    finally { load() }
   }
   const settle = async (o, filled) => {
     setBusy(o.id); setMsg('')
@@ -82,8 +113,9 @@ function MySwing() {
       <div className="panel-b">
         {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')} role="status">{msg}</div>}
         <div className={'banner ' + (on && live ? 'warn' : on ? 'ok' : '')} style={{ marginBottom: 12 }}>
-          <b>Swing orders: {m.exec_mode === 'manual' ? 'Off' : m.exec_mode === 'semi' ? 'Semi' : 'Auto'}.</b> {MODE_TXT[m.exec_mode]}
-          {on && live && <> Orders are real FYERS delivery (CNC) market orders, placed from {m.exec_from} on the fill day: sells first; buys once those sells have filled, up to your swing target and within your available funds. They are held for weeks, never squared off at the end of the day, and need today’s broker login{m.broker_login_today ? '' : ' (not done yet today)'}.</>}
+          <b>Swing orders: {m.exec_mode === 'manual' ? 'Off' : m.exec_mode === 'advise' ? 'Manual' : m.exec_mode === 'semi' ? 'Semi' : 'Auto'}.</b> {MODE_TXT[m.exec_mode]}
+          {on && live && m.exec_mode === 'advise' && <> Place sends a REAL FYERS delivery (CNC) market order (from {m.exec_from} on a trading day; outside those hours it waits for the next session), with the same capital, funds and holdings checks as Semi/Auto. There is <b>no stop-loss</b> on swing holdings. Selling needs DDPI active at FYERS.</>}
+          {on && live && m.exec_mode !== 'advise' && <> Orders are real FYERS delivery (CNC) market orders, placed from {m.exec_from} on the fill day: sells first; buys once those sells have filled, up to your swing target and within your available funds. They are held for weeks, never squared off at the end of the day, and need today’s broker login{m.broker_login_today ? '' : ' (not done yet today)'}. An order not done on its fill day is tried again at the next sessions (5 in all, as the model does). There is <b>no stop-loss</b> on swing holdings: the model only exits at its monthly rebalance. Selling needs DDPI active at FYERS.</>}
           {on && !live && <> Your account is in paper mode, so these orders are simulated: filled at the next day’s open with 0.25% cost per side. No real order is placed.</>}
         </div>
         {(m.live_blockers || []).map((t, i) => <div key={i} className="banner err" style={{ marginBottom: 12 }} role="alert"><b>Swing orders paused.</b> {t}</div>)}
@@ -112,6 +144,15 @@ function MySwing() {
           <b>Sold outside the app:</b> {m.sold_outside.map(x => `${bare(x.symbol)} (app ${x.app_qty}, at FYERS ${x.broker_qty})`).join(', ')}.
           Your holdings below count only what FYERS still shows (as of {m.broker_checked_at ? new Date(m.broker_checked_at + 'Z').toLocaleString('en-IN') : 'the last check'});
           the order history is kept unchanged.</div>}
+        {(m.credit_pending || []).length > 0 && <div className="banner" style={{ margin: '16px 0 0' }} role="status">
+          <b>Split/bonus shares not credited yet:</b> {m.credit_pending.map(x => `${bare(x.symbol)} (app ${x.app_qty}, at FYERS ${x.broker_qty})`).join(', ')}.
+          FYERS usually credits them a few days after the ex-date; until then only the shares at FYERS are counted or sold.</div>}
+        {m.exec_mode === 'advise' && live && <div className="banner" style={{ margin: '16px 0 0' }}>
+          <b>Your own FYERS delivery trades.</b> Trades you place yourself in FYERS are never counted as swing unless you pick them here (today’s trades only).{' '}
+          <button className="btn" onClick={loadAdopt}>Check today’s FYERS trades</button>
+          {adopt && (adopt.length === 0 ? <span className="dim"> Nothing to adopt today.</span>
+            : <ul style={{ margin: '8px 0 0' }}>{adopt.map(t => <li key={t.symbol + t.side}>{t.side} {t.qty} {bare(t.symbol)} @ {px2(t.avg)}{' '}
+                <button className="btn primary" onClick={() => doAdopt(t)}>Count as swing</button></li>)}</ul>)}</div>}
         <Holdings rows={m.holdings} title="Holdings" hint={live ? '(live, from filled orders placed by this app)' : '(paper)'} />
         <Holdings rows={m.other_holdings} title={`Earlier ${m.other_mode} holdings`} hint="(from before the account mode changed; not traded by the current mode)" />
         {m.awaiting > 0 && <div className="banner warn" style={{ margin: '16px 0 0' }} role="status">
@@ -129,14 +170,21 @@ function MySwing() {
                 const [label, chip] = ST[o.status] || [o.status, '']
                 return (
                   <tr key={o.id}><td className="dim">{o.day}</td><td className="dim">{o.fill_day}</td>
-                    <td><span className={'chip ' + (o.side === 'BUY' ? 'LONG' : 'SHORT')}>{o.side}</span></td>
+                    <td><span className={'chip ' + (SIDE[o.side] || [o.side, ''])[1]}>{(SIDE[o.side] || [o.side])[0]}</span></td>
                     <td><b>{bare(o.symbol)}</b></td><td>{o.filled_qty != null && o.filled_qty !== o.qty ? `${o.filled_qty}/${o.qty}` : o.qty}</td>
                     <td>{px2(o.ref_price)}</td>
                     <td>{o.mode === 'live' ? <b>live</b> : <span className="dim">paper</span>}</td>
                     <td><span className={'chip ' + chip}>{label}</span></td>
-                    <td>{px2(o.fill_price)}</td>
+                    <td>{String(o.side).startsWith('ADJ') ? '' : px2(o.fill_price)}{o.cost ? <span className="dim"> · charges {inr(o.cost)}</span> : null}</td>
                     <td className="dim" style={{ maxWidth: 260, whiteSpace: 'normal' }}>{o.error || o.note || ''}{o.broker_order_id ? ` · #${o.broker_order_id}` : ''}</td>
-                    <td style={{ whiteSpace: 'nowrap' }}>{o.status === 'awaiting' && <>
+                    <td style={{ whiteSpace: 'nowrap' }}>{o.status === 'advice' && <>
+                      <input type="number" min={1} max={o.qty} step={1} value={pq[o.id] ?? o.qty} style={{ width: 64 }} aria-label="Quantity to place"
+                        onChange={e => setPq({ ...pq, [o.id]: e.target.value })} />{' '}
+                      <button className="btn primary" disabled={busy === o.id} onClick={() => place(o)}>Place{o.mode === 'live' ? ' (real)' : ''}</button>{' '}
+                      <button className="btn" disabled={busy === o.id} onClick={() => act(o, 'skip')}>Skip</button></>}
+                      {o.can_replace &&
+                        <button className="btn" disabled={busy === o.id} onClick={() => act(o, 'replace')}>Re-place{o.mode === 'live' ? ' (real)' : ''}</button>}
+                      {o.status === 'awaiting' && <>
                       <button className="btn primary" disabled={busy === o.id} onClick={() => act(o, 'confirm')}>Confirm</button>{' '}
                       <button className="btn" disabled={busy === o.id} onClick={() => act(o, 'skip')}>Skip</button></>}
                       {o.status === 'unconfirmed' && (edit?.id === o.id

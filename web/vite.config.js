@@ -2,6 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import fs from 'node:fs'
 import path from 'node:path'
+import { sitemap } from './sitemap.mjs'
 
 // Dev server proxies API/auth to the FastAPI backend (default :8080, matching the README).
 // Override with VITE_API_TARGET if you run the backend on a different port.
@@ -24,7 +25,7 @@ function versionManifest() {
 }
 
 export default defineConfig({
-  plugins: [react(), versionManifest()],
+  plugins: [react(), versionManifest(), sitemap()],   // sitemap(): dist/sitemap.xml from the real pages
   define: { __BUILD_ID__: JSON.stringify(BUILD_ID) },
   build: { outDir: 'dist', emptyOutDir: true },
   server: {

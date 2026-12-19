@@ -8,7 +8,10 @@ These are the pages search engines and AI assistants read. The checks are the on
   * the risk / not-advice statement is on every public page, and no page promises a result.
 """
 import json
+import os
 import re
+import shutil
+import subprocess
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -62,13 +65,63 @@ class PublicContentTest(unittest.TestCase):
             self.assertIn(f['q'], full, 'llms-full.txt is missing a FAQ question')
 
     def test_sitemap_is_valid_and_lists_every_post(self):
+        # The sitemap is generated at build time (web/sitemap.mjs, a Vite plugin) - run the same generator here.
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        env = {k: v for k, v in os.environ.items() if k != 'SITE_URL'}
+        xml = subprocess.run([node, str(WEB / 'sitemap.mjs')], capture_output=True, text=True, check=True,
+                             timeout=60, env=env).stdout
         ns = {'s': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
-        root = ET.parse(WEB / 'public' / 'sitemap.xml').getroot()
+        root = ET.fromstring(xml)
         locs = [u.find('s:loc', ns).text for u in root.findall('s:url', ns)]
         self.assertEqual(len(locs), len(set(locs)), 'duplicate URL in the sitemap')
         self.assertEqual(set(locs), {BASE + '/', BASE + '/blog'} | {f'{BASE}/blog/{s}' for s in _posts()})
+        self.assertEqual(locs[:2], [BASE + '/', BASE + '/blog'])
         for u in root.findall('s:url', ns):
             self.assertRegex(u.find('s:lastmod', ns).text, r'^\d{4}-\d{2}-\d{2}$')
+            self.assertIsNone(u.find('s:priority', ns))          # Google ignores priority/changefreq
+        self.assertFalse((WEB / 'public' / 'sitemap.xml').exists(), 'remove web/public/sitemap.xml: the build '
+                         'writes dist/sitemap.xml from the real pages')
+
+    def test_sitemap_lastmod_is_never_older_than_the_declared_modified_date(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        xml = subprocess.run([node, str(WEB / 'sitemap.mjs')], capture_output=True, text=True, check=True,
+                             timeout=60).stdout
+        ns = {'s': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+        lastmod = {u.find('s:loc', ns).text: u.find('s:lastmod', ns).text
+                   for u in ET.fromstring(xml).findall('s:url', ns)}
+        for slug in _posts():
+            m = re.search(r'"dateModified"\s*:\s*"(\d{4}-\d{2}-\d{2})', (BLOG / f'{slug}.html').read_text('utf-8'))
+            if m:
+                self.assertGreaterEqual(lastmod[f'{BASE}/blog/{slug}'], m.group(1), slug)
+
+    def test_sitemap_noindex_detection_accepts_either_attribute_order(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        script = ("import(process.argv[1]).then(m => console.log(JSON.stringify([" 
+                  "m.isNoindex('<meta name=\"robots\" content=\"noindex\" />'),"
+                  "m.isNoindex('<meta content=\"noindex, follow\" name=\"robots\">'),"
+                  "m.isNoindex(\"<meta name='robots' content='index,follow'>\"),"
+                  "m.isNoindex('<meta name=\"googlebot\" content=\"noindex\">')])))")
+        out = subprocess.run([node, '-e', script, (WEB / 'sitemap.mjs').as_uri()], capture_output=True, text=True,
+                             check=True, timeout=60).stdout
+        self.assertEqual(json.loads(out), [True, True, False, False])
+
+    def test_robots_points_at_the_sitemap_and_keeps_the_app_private(self):
+        robots = (WEB / 'public' / 'robots.txt').read_text(encoding='utf-8')
+        self.assertIn(f'Sitemap: {BASE}/sitemap.xml', robots)
+        for path in ('/api/', '/auth/', '/ingest/'):
+            self.assertIn(f'Disallow: {path}', robots)
+        self.assertNotRegex(robots, r'(?m)^Disallow: /\s*$')
+
+    def test_indexnow_key_file_is_at_the_site_root(self):
+        keys = [p for p in (WEB / 'public').glob('*.txt')
+                if re.fullmatch(r'[A-Za-z0-9-]{8,128}', p.stem) and p.read_text('utf-8').strip() == p.stem]
+        self.assertEqual(len(keys), 1, 'exactly one IndexNow key file (scripts/indexnow.py keygen)')
 
     def test_every_post_is_listed_and_canonical(self):
         index = (BLOG / 'index.html').read_text(encoding='utf-8')

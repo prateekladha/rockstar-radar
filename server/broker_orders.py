@@ -790,12 +790,11 @@ def fetch_trade_history(app_id: str, access_token: str, *, from_date: str, to_da
     return out
 
 
-def fetch_tradebook_fills(app_id: str, access_token: str, *, protective: bool = True) -> list:
+def fetch_tradebook_fills(app_id: str, access_token: str, *, protective: bool = True, strict: bool = True) -> list:
     """Every fill on the account TODAY from FYERS's trade book (all platforms), one governed read:
     [{order_id, symbol 'NSE:X-EQ', side (1 buy / -1 sell), qty, price, product 'INTRADAY', tag (FYERS's '1:' prefix
     removed)}]. A row that cannot be read as a fill (no quantity, no price, not a number) raises OrderError: the
     caller (the loss limit's relief) must never work from a partly understood book."""
-    import math
     fy = _model(app_id, access_token)
     # protective=False (the loss limit's relief): with the breaker open the read fails at once - no relief, the old
     # rule - instead of adding calls to a broker that is already failing.
@@ -808,19 +807,30 @@ def fetch_tradebook_fills(app_id: str, access_token: str, *, protective: bool = 
     out = []
     for t in rows:
         try:
-            raw_qty = t.get('tradedQty')
-            if isinstance(raw_qty, bool) or float(raw_qty) != int(float(raw_qty)):
-                raise ValueError('not a whole number of shares')       # 10.5 must never be read as 10
-            side, qty, price = int(t.get('side')), int(float(raw_qty)), float(t.get('tradePrice'))
-        except (AttributeError, TypeError, ValueError, OverflowError):
-            raise OrderError('tradebook: a fill could not be read')
-        if side not in (1, -1) or qty <= 0 or not math.isfinite(price) or price <= 0 or not t.get('symbol') \
-                or 'orderTag' not in t or not t.get('productType'):
-            raise OrderError('tradebook: a fill could not be read')   # (no tag field = can't tell whose fill it is)
-        out.append({'order_id': str(t.get('orderNumber') or ''), 'symbol': str(t.get('symbol')), 'side': side,
-                    'qty': qty, 'price': price, 'product': str(t.get('productType') or '').upper(),
-                    'tag': str(t.get('orderTag') or '').split(':', 1)[-1]})
+            out.append(_tradebook_fill(t))
+        except OrderError:
+            if strict:
+                raise
+            continue                                    # strict=False (swing adoption list): an odd row is skipped
     return out
+
+
+def _tradebook_fill(t) -> dict:
+    """One trade-book row as a fill; OrderError when it cannot be read."""
+    import math
+    try:
+        raw_qty = t.get('tradedQty')
+        if isinstance(raw_qty, bool) or float(raw_qty) != int(float(raw_qty)):
+            raise ValueError('not a whole number of shares')       # 10.5 must never be read as 10
+        side, qty, price = int(t.get('side')), int(float(raw_qty)), float(t.get('tradePrice'))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        raise OrderError('tradebook: a fill could not be read')
+    if side not in (1, -1) or qty <= 0 or not math.isfinite(price) or price <= 0 or not t.get('symbol') \
+            or 'orderTag' not in t or not t.get('productType'):
+        raise OrderError('tradebook: a fill could not be read')   # (no tag field = can't tell whose fill it is)
+    return {'order_id': str(t.get('orderNumber') or ''), 'symbol': str(t.get('symbol')), 'side': side,
+            'qty': qty, 'price': price, 'product': str(t.get('productType') or '').upper(),
+            'tag': str(t.get('orderTag') or '').split(':', 1)[-1]}
 
 
 def fetch_tradebook_tags(app_id: str, access_token: str) -> dict:
@@ -933,6 +943,10 @@ def fetch_orderbook(app_id: str, access_token: str, *, protective: bool = True) 
         # FYERS prefixes the returned orderTag ('1:' for user tags, '2:' for internal) — strip it so it
         # matches the tag we sent (docs: order-book get-orders).
         out[oid] = {'status': _FY_STATUS.get(o.get('status'), 'pending'),
+                    # the raw code too: 1 Canceled and 7 Expired both read as 'cancelled' above, and a swing DAY order
+                    # that EXPIRED unfilled is tried again next session while one the user cancelled is not
+                    # (fyers.in/api-docs/v3/api/trading/order-book/get-orders: 1 Canceled ... 6 Pending, 7 Expired)
+                    'raw_status': o.get('status'), 'message': str(o.get('message') or '')[:160],
                     'traded_price': o.get('tradedPrice') or o.get('tradePrice') or None,
                     'tag': (o.get('orderTag') or '').split(':', 1)[-1],
                     'qty': o.get('qty'), 'filled_qty': o.get('filledQty') or 0,
@@ -1029,10 +1043,13 @@ def fetch_delivery_holdings(app_id: str, access_token: str) -> dict:
         # Start-of-day `quantity`, NOT remainingQuantity: the docs define remainingQuantity as quantity minus what
         # was sold today, and today's sells are already in the CNC net position added below (counting them in
         # both would subtract a same-day sale twice). qty_t1 is not added: T1 shares are listed as their own
-        # rows (holdingType 'T1') - unverified against a real account.
-        q = h.get('quantity', 0)
+        # rows (holdingType 'T1') - unverified against a real account. The docs define qty_t1 only as "Quantity t+1
+        # day", so a T1 row may carry its shares there instead: the larger of the two is taken per row - never their
+        # sum, which would count a T1 row whose `quantity` already holds them twice (an over-count could sell shares
+        # that are not there; an under-count only holds a sale or a buy back).
         try:
-            out[sym] = out.get(sym, 0) + int(q or 0)
+            q = max(int(h.get('quantity') or 0), int(h.get('qty_t1') or 0))
+            out[sym] = out.get(sym, 0) + q
         except (TypeError, ValueError):
             continue
     for bare_sym, p in _positions_by_symbol(_read_positions(app_id, access_token, protective=False),

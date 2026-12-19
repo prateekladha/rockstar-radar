@@ -79,6 +79,11 @@ def upsert_user(db: Session, info: dict) -> User:
             notify_new_signup(user)
         except Exception as e:
             print(f'signup notify skipped: {e}')
+        try:   # OpenAI conversions (OFF unless configured; queued, never blocks the login)
+            from . import openai_conversions
+            openai_conversions.track('signup', user.id, user.email)
+        except Exception as e:
+            print(f'signup conversion skipped: {type(e).__name__}')
     return user
 
 

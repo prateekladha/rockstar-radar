@@ -106,6 +106,20 @@ def _save_tokens(c: BrokerConnection, access: str, refresh: str) -> None:
         pass
 
 
+def _track_broker_login(user: User, first: bool) -> None:
+    """OpenAI conversions (OFF unless configured): the first broker connection ever, and one daily-login event per IST
+    day. Queued only - never blocks or fails the login. Sends no broker/app id or token (see server/openai_conversions)."""
+    try:
+        from radar.utils import now_ist
+        from .. import openai_conversions
+        if first:
+            openai_conversions.track('broker_connected', user.id, user.email)
+        openai_conversions.track('broker_daily_login', user.id, user.email,
+                                 dedup_key=now_ist().strftime('%Y%m%d'))
+    except Exception as e:
+        print(f'broker conversion skipped: {type(e).__name__}')
+
+
 @router.get('')
 def get_broker(request: Request, user: User = Depends(require_user), db: Session = Depends(get_db)):
     c = _active(db, user)
@@ -295,8 +309,10 @@ async def broker_login_finish(request: Request, user: User = Depends(require_use
     except Exception as e:
         return JSONResponse({'error': 'The broker rejected the login: ' + _user_safe(str(e))[:140]},
                             status_code=400)
+    first = not c.token_enc and not c.token_refreshed_at
     _save_tokens(c, access, refresh)
     db.commit()
+    _track_broker_login(user, first)
     return {'ok': True, 'auto_refresh': bool(c.pin_enc and c.refresh_enc)}
 
 
@@ -322,8 +338,10 @@ def broker_callback(request: Request, db: Session = Depends(get_db),
                                         auth_code)
     except Exception:
         return RedirectResponse('/brokers?error=exchange', status_code=303)
+    first = not c.token_enc and not c.token_refreshed_at
     _save_tokens(c, access, refresh)
     db.commit()
+    _track_broker_login(user, first)
     return RedirectResponse('/brokers?connected=1', status_code=303)
 
 

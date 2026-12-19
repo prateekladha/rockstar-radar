@@ -5,7 +5,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from .engine import RadarEngine
-from .smc_engine import SMCEngine
+from .smc_engine import SMCEngine, opportunity_structure_fields
 
 PAGE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -71,6 +71,8 @@ def serve(engine: RadarEngine, port: int = 8765, mode: str = 'LIVE', smc_engine:
                         {
                             'symbol': opp.symbol,
                             'price': opp.price,
+                            # when that price was seen (the order engine's per-stock freshness check)
+                            'price_time': opp.time.isoformat() if getattr(opp, 'time', None) else None,
                             'score': opp.score,
                             'zone': opp.zone.zone_type if opp.zone else None,
                             'strong_high': opp.strong_high,
@@ -83,12 +85,9 @@ def serve(engine: RadarEngine, port: int = 8765, mode: str = 'LIVE', smc_engine:
                             'recent_structure': opp.recent_structure.structure_type if opp.recent_structure else None,
                             # The last structure break in full (BOS/CHoCH, direction, the candle it happened
                             # on). SMC auto-trading only acts after a break in the trade's direction.
-                            'structure_break': ({'type': opp.recent_structure.structure_type,
-                                                 'bias': opp.recent_structure.bias,
-                                                 'level': opp.recent_structure.level,
-                                                 'time': opp.recent_structure.time.isoformat(),
-                                                 'internal': bool(opp.recent_structure.internal)}
-                                                if opp.recent_structure else None),
+                            # Plus (data for the structure rule): swing_break, internal_break and
+                            # aligned_break_today - see radar.smc_engine.structure_gate_data.
+                            **opportunity_structure_fields(opp),
                             'trade': opp.trade,  # derived auto-trade plan (side/entry/stop/target/rr) or None
                             'confluence': opp.confluence,  # decision-support stack for the trader
                         }

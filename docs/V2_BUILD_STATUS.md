@@ -1,6 +1,180 @@
 # V2 Build Status
 
-Last updated: **2026-12-14**. The newest section is first; the original overnight hand-off follows it.
+Last updated: **2026-12-19**. The newest section is first; the original overnight hand-off follows it.
+
+## Status 2026-12-19 — audit against what is really deployed, hardening, P3 finished
+
+**The 2026-12-14 table below was out of date the same night.** Commit 77a4783 (2026-12-14 23:31) switched
+BOTH flags on in `deploy/helm/rockstar/values.yaml`, and the cluster runs them (read-only check, 2026-12-19):
+the `order-engine` Deployment exists (image 9b357b7), the scanner has `RADAR_ORDER_ENGINE=0` and
+`RADAR_REPLAY_RESTORE=1`, tick capture + snapshots + the OCI roll-up (PAR set) are on.
+
+| Phase | Real state (2026-12-19) | What this change does | What is left |
+|---|---|---|---|
+| **P1** capture + store | Live; ~470-610 MB/day on the PVC (6.0 GB, 13% of 49 GB); gzipped to OCI every 30 min | roll-up made memory-bounded + one shipper; writer thread-safe | nothing |
+| **P2** resume after restart | **ON in prod since 2026-12-14.** Resumes so far were all pre-open (12-17 08:45 "done in 0s", 12-18 09:13 "done in 2s", 85,926 ticks). No mid-session resume has happened yet | time + memory budget, clean SMC rollback, hook muting, snapshot robustness | the deliberate live kill (docs/P2_RESTART_RUNBOOK.md) after this is deployed |
+| **P3** observability | was: auto_verdicts + a pipeline-health line on the radar + a small "Today's decisions" box in Replay | **per-stock drill-down page** (`/stock`) + **pipeline health alerts** to Telegram | nothing in code |
+| **P4** separate order engine | **ON in prod since 2026-12-14** (pod up 22 h, holds the lease) | lease fencing fixes (below) + handover tests | see "P4 follow-up" |
+| **P5** CronJobs / scan Jobs | Parked; the chart still refuses `cronJobs.enabled: true` | none | stays parked (reason below) |
+
+### Bugs found and fixed
+P1 - `radar/tickstore.py`
+- `TickLog.roll_up` read the whole day into memory and gzipped it there (`gzip.compress(p.read_bytes())`):
+  ~500 MB raw + the result, every 30 min, in **each** scanner process that shares the file (u1 and u3 both
+  archived 12-18: 29 and 14 times) - inside one 1536 Mi pod. Now: compressed in 1 MB pieces to a temp file,
+  streamed to OCI (`ParObjectStore.put_file`), and a non-blocking `flock` lets only one process ship a day.
+- `TickLog.flush()` (called by `roll_up` from the roll-up thread) drained the queue and wrote to the same
+  file handle as the writer thread with no lock - spliced/out-of-order lines possible. Now one lock, and
+  whole-line batches go out in one `os.write` on an `O_APPEND` fd (the file is shared by every scanner
+  process; a buffered text handle flushes at arbitrary byte counts). `stats()` added for health checks.
+- `read_ticks(store=...)` decompressed a whole archived day into memory and split it into a list of lines
+  (>1 GB). Now streamed line by line.
+
+P2 - `radar/resume.py`, `radar/service.py` (`_resume_or_fall_back`), `radar/snapshot.py`
+- **A failed resume left the SMC engine half-replayed.** The fallback reset only the ORB engine; SMC kept the
+  replay's live bars / order blocks / structure trackers, and the old restore then merged today's bars on
+  top. Now the SMC per-symbol state is deep-copied before the replay and put back on any failure
+  (`smc_save` / `smc_restore`; generic, so new LuxAlgo/structure fields come back too).
+- **No time or memory bound.** A resume that ran long kept the scanner offline; one that grew too much
+  could OOM the shared pod. Now `make_guard`: abort after `RADAR_RESUME_MAX_SECONDS` (default 360) or
+  `RADAR_RESUME_MAX_RSS_GROWTH_MB` (default 450, read from /proc) -> `ResumeBudgetExceeded` -> the same
+  clean fallback, marker `failed ... ResumeBudgetExceeded` (never retried that day).
+- Only `engine.on_signal` was silenced during the replay. Any other hook an engine grows (`on_*` callables
+  on either engine) would fire for re-lived events. Now every `on_*` hook on both engines is muted and put
+  back (`_mute_hooks`).
+- `serialize_state` read SymbolState fields directly; a renamed/removed field made every snapshot raise,
+  silently (the tap swallows it) - a day with no gate data. Now getattr with defaults; snapshot taken under
+  `engine.lock` (consistent picture while the feed thread mutates). Extra context fields (reason, rvol,
+  held/invalidation/gap bar counts) are stored but NOT diffed (`DIFF_FIELDS` unchanged).
+
+P4 - `server/order_engine.py` (split brain)
+- **Lease released while a pass could still be running.** On shutdown the engine waited 45 s for the pass,
+  then released the lease even if the worker thread was still placing orders -> the next pod could act at
+  the same time. Now the lease is released (and the DB session closed) only if the pass really finished;
+  otherwise it simply expires (TTL 45 s).
+- **No fencing after losing the lease.** Leadership was checked only at the start of a pass; a pass that
+  lost the lease (heartbeat failed) carried on with every user, new entries and square-off. Now
+  `_LEASE_LOST` is set by the heartbeat; `tick()` stops at the next user boundary and skips new entries and
+  square-off (`_pass_must_stop`). A heartbeat exception counts as lost (fail safe). The holder learns within
+  one heartbeat (10 s), long before another engine may take over (TTL 45 s + grace 5 s).
+- **Clock skew.** An expired lease was taken the instant the taker's clock passed the expiry the holder's
+  clock wrote. Now it must be expired by `_LEASE_TAKEOVER_GRACE_SECONDS` (5 s).
+- **Order WebSockets kept on a lost lease** (they can cancel an OCO sibling, and FYERS allows one socket per
+  app). Now closed when the lease is lost; the new holder opens its own.
+
+### Review round (2026-12-19, independent review) - all fixed, each with a failing test first
+- **P4 fence covered every acting step:** `tick()` now checks `_pass_must_stop()` before the entries, the semi-ticket
+  expiry, the loss guard (and inside its per-user loop, so `_flatten_user_auto` never runs after the lease is lost),
+  the book-only pass (and inside its per-user loop: no `_sync_live` adoption / legs / square-off) and square-off.
+  Tests run those steps for real (only the innermost broker leaves are stubbed).
+- **P4 lease deadline:** `_pass_must_stop()` is also true once the last SUCCESSFUL renewal is older than
+  TTL - 15 s (`_LEASE_SAFETY_SECONDS`; timings rebalanced in round 2, below), so a hung heartbeat cannot let a pass act until another engine takes
+  over. Every lease attempt is bounded: `asyncio.wait_for` (10 s) around it, python-oracledb `call_timeout`
+  5 s per round trip on the lease statements (`_call_timeout`, restored after). All Oracle connections now get
+  `tcp_connect_timeout=10 s`, `expire_time=1 min` (keepalive) and `call_timeout=120 s` per round trip
+  (`server/db.py`; env `DB_TCP_CONNECT_TIMEOUT_S`, `DB_EXPIRE_TIME_MIN`, `DB_CALL_TIMEOUT_MS`; a round trip, not
+  a whole query - legitimate long queries are far below it).
+- **P4 sockets:** a lease attempt is now 'held' / 'lost' (another holder) / 'error'. A single error while the
+  lease is still valid by the deadline changes nothing (no socket flapping); 'lost', or errors past the deadline,
+  stop the engine and close its order sockets; regaining the lease reopens them on the very next pass (not up to
+  60 s later). An order-socket event already in flight no longer cancels an OCO sibling once the lease is lost.
+- **P2:** the `started` marker is written BEFORE the SMC copy (an OOM during the copy is not repeated on every
+  restart); the guard also stops the replay when the POD's cgroup working set (memory.current - inactive_file,
+  v1 fallback) is above 85% of its limit (`RADAR_RESUME_MAX_POD_MEMORY_FRACTION`); hooks are muted inside the
+  try (restored whatever fails); bad bytes in the candle / signals journals spoil one row, not the boot
+  (`errors='replace'` in `read_journal_candles` and `restore_today_from_local_logs`).
+- **P1:** roll-up temp files left by a killed roll-up (`*.<pid>.gz.tmp`, older than 1 h) are removed at roll-up.
+- **Script:** `kill` matches `RADAR_SCANNER_ID=<sid>` in the process environment (a stale pid can no longer hit
+  another owner's scanner); `offline` refuses on weekdays 08:45-15:45 IST.
+- **P3:** `day` must be a real YYYY-MM-DD (400 otherwise) on the drill-down and `/internal/state-trail`; a
+  "Recovered" goes out even past the daily cap, but only to those told the problem started (so it can never
+  outnumber alerts); the support bot has its own cap; each scanner read in the alert check has a 4 s limit on a
+  daemon thread (a hung scanner is "unknown", not an alarm) and the check runs as a background task, never
+  holding up the scheduler loop.
+- **Deploy safety:** `.github/workflows/deploy-oke.yml` reads the running scanner / order-engine tags with
+  `running_tag`: empty only on a real `(NotFound)`; any other kubectl failure fails the deploy (it used to be
+  read as "first install" and roll both onto new code). The order-engine Deployment is now gated like the
+  scanner (`helm.sh/resource-policy: keep`, rendered only with `deploy_scanner=true`, on first install or until
+  the live object carries the annotation), carries `rockstar/pod-template-sha256`, and a routine render that
+  would change the running pod template FAILS. Switching it off with `deploy_scanner=true` now scales it to 0
+  (keep prevents deletion). Verified: the rendered pod template is byte-identical to the current chart's, so
+  the first deploy with this change does not restart the engine; `running_tag` exercised read-only against the
+  cluster (found / NotFound / unreachable).
+
+### Review round 2 (2026-12-19) - the three remaining low items, each with a failing test first
+- **Lease round-trip limit could leak to another thread:** the 5 s `call_timeout` was set on the Session's connection
+  and restored only after `commit()` had already returned that connection to the pool. The lease statements now run
+  on their OWN Core connection (`db.get_bind().connect()`), the limit is set and restored while it is held, and the
+  Oracle pool also resets `call_timeout` to the normal 120 s on every checkout (`server/db.py _oracle_on_checkout`).
+- **Slow-but-working database:** rebalanced so the only engine does not fence itself (skipping stops and the 15:00
+  square-off) when ADB is slow: lease `call_timeout` 15 s per round trip, one attempt capped at 20 s, TTL 60 s,
+  safety margin 15 s (deadline 45 s after the last good renewal), takeover grace 5 s (another engine can act only
+  at 65 s). When the ACTIVE engine stops acting (lease lost or deadline passed) it logs and sends ONE loud alert to
+  the support bot and every live user's own bot (`_alert_standby`, at most one per 10 minutes, never blocks).
+- **Chart after switch-off:** the "engine is running but the flag is off" guard now applies only while the live
+  Deployment has replicas > 0, so after a switch-off (scaled to 0, kept) routine deploys pass. The unreachable
+  template-change `fail` is gone; instead `templates/NOTES.txt` prints a WARNING when a routine deploy left a
+  keep-annotated engine whose pod template differs from the chart, and the deploy workflow turns it into a
+  `::warning::` annotation (`helm upgrade ... | tee`, with `set -o pipefail` so a failed upgrade still fails).
+  Verified with a mocked live Deployment (`lookup` replaced by a values fake, `helm install --dry-run=client`):
+  first install renders; a live object without keep renders (one-time migration, pod template byte-identical);
+  keep + same template: skipped; keep + different template: skipped + WARNING; deploy_scanner: renders; flag off
+  while running: refused on a routine run; flag off + deploy_scanner: replicas 0; flag off after that: passes.
+
+### service.py hunks (final list, for the merge)
+1. `restore_today_from_local_logs`: `errors='replace'` on the two `open` calls.
+2. `_resume_or_fall_back`: the `from .resume import` line; `smc_saved = None` before the try; inside the try,
+   `guard = make_guard(...)` (three env knobs), then marker `started`, then `smc_saved = smc_save(...)`;
+   `guard=guard` on the `resume_session` call; the `smc_restore` try-block in the except branch.
+
+### What was built
+- **P3 per-stock drill-down:** `GET /api/stock-drilldown/{symbol}?day=` (server/routers/pipeline.py) - the
+  ORB radar row + its decision record (every gate vs its threshold), the ORB event trail, the SMC opportunity
+  and score row, the auto-trader's verdicts, the orders, and the engine-state trail from that day's
+  snapshots (`radar.snapshot.state_trail`, served by the scanner pod at `/internal/state-trail`), merged
+  into one timeline, plus plain "why no trade" sentences. Earlier days work from snapshots/verdicts/orders.
+  Web page `web/src/StockDay.jsx` at `/stock` (nav tab "Stock day"); the Replay window links to it.
+  Screenshot-verified desktop + 390 px, no horizontal overflow.
+- **P3 pipeline health alerts:** `server/pipeline_alerts.py`, run by the scanner pod's scheduler every 60 s
+  on trading days 09:16-15:25: scanner down, feed stale, not ticking, opening ranges missing, halted
+  (login / API limit / permission), scanner heartbeat (alive stamp) stale, no order-engine lease, tick log
+  not growing, snapshots stopped. Confirmed over two checks >= 60 s apart, one reminder an hour, one
+  "Recovered", max 20 messages per recipient per day, state on disk (no re-send after a restart). A user's
+  findings go to that user's own alert bot; platform findings to the support bot (if configured) and every
+  user trading today. `RADAR_PIPELINE_ALERTS=0` turns it off.
+- **P2 runbook + helper:** docs/P2_RESTART_RUNBOOK.md, scripts/p2_restart_rehearsal.sh (`check`,
+  `offline`, `kill` - one scanner process, never pid 1, `block` - no resume for that scanner today without
+  any restart).
+- Tests: tests/test_v2_resume_hardening.py, tests/test_engine_lease.py (handover, skew grace, release,
+  race, lost-lease fencing, shutdown with a pass still running), tests/test_pipeline_alerts.py,
+  tests/test_stock_drilldown.py.
+
+### Assumptions the resume makes about the engines (check when tonight's engine/SMC/RVOL work merges)
+- RadarEngine: `session, bar_minutes, or_minutes, states, lock, events, baselines, feed_health, halted,
+  reset(), update_tick(t, received_at=), ingest_live_bar(sym, c, observed_at=), ingest_closed_bar(sym, c,
+  observed_at=), is_provisional(sym, ts)`; any `on_*` attribute is treated as a hook.
+- SymbolState: `completed, provisional_ts, gap_ts, opening, state, last_signal_time, state_changed_at,
+  confirmed_at` (the last four read defensively). New fields such as `held_ts` / `invalidation_ts` need
+  nothing - the replay drives the engine's own code. **A new terminal ORB state must be added to
+  `radar/resume._SETUP_OVER`** (otherwise its gap bars are reconciled: extra fetches, never wrong).
+- SMCEngine: `states` (dict, replaced wholesale on rollback - nothing may hold references to the per-symbol
+  objects across a boot), `lock`, `process_candle`, `process_tick`, `load_historical_candles`.
+- LiveCandleBuilder: `on_bar`, `add_tick`, `flush_completed(now, grace_seconds=)`. **If the merged
+  service wires extra callbacks on the live builder (e.g. a feed-gap callback for RVOL catch-up), wire the
+  same on the replay builder** in `_resume_or_fall_back` (the `LiveCandleBuilder(bar_minutes=...)` argument
+  of `resume_session`) - otherwise the replay will not reproduce what that callback does live.
+- service.py hunks in this change (for the merge): the import line of `_resume_or_fall_back`; three lines
+  after `baselines, health = ...` (`smc_saved`, `guard`); `guard=guard` on the `resume_session` call; the
+  `smc_restore` try-block after `engine.feed_health = health` in the except branch. Nothing else.
+
+### P4 follow-up
+Done in the review round: the order-engine Deployment is gated like the scanner (see above). The switch-off
+procedure in the template header is updated (scale to 0, optional manual delete of the empty Deployment).
+
+### P5 - still parked
+Nothing found that changes the 2026-12-14 reasoning: P2 already makes a restart non-destructive, the per-owner
+Jobs would need the RWO volume (tick log, journals, snapshots, alive stamps, markers) shared across pods, and
+two scanner processes fit one pod. Revisit only if the number of broker accounts outgrows one pod.
 
 ## Status 2026-12-14 — where every phase stands
 

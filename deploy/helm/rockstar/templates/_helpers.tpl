@@ -52,3 +52,18 @@ securityContext:
   allowPrivilegeEscalation: false
   capabilities: { drop: ["ALL"] }
 {{- end -}}
+
+{{/* OpenAI Ads Conversions API env (server/openai_conversions.py). Only on the pods that EMIT events: web (sign-up,
+     broker login, trades placed / confirmed from the app) and whichever pod runs the order engine (fills that open a
+     trade) - the order-engine Deployment, or the scanner when orderEngine.enabled=false. NOT on the sim-worker (its
+     SimOrder rows are not orders) and not on the scanner while the order-engine Deployment owns the engine. Empty when
+     openaiConversions.enabled=false, so those pod templates are byte-identical to before. */}}
+{{- define "rockstar.openaiEnv" -}}
+{{- if .Values.openaiConversions.enabled -}}
+- name: OPENAI_CONVERSIONS_API_KEY
+  valueFrom: { secretKeyRef: { name: rockstar-secrets, key: openai-conversions-api-key } }
+- name: OPENAI_PIXEL_ID
+  valueFrom: { secretKeyRef: { name: rockstar-secrets, key: openai-pixel-id } }
+- { name: OPENAI_CONVERSIONS_VALIDATE_ONLY, value: {{ ternary "1" "0" (.Values.openaiConversions.validateOnly | default false) | quote }} }
+{{- end }}
+{{- end -}}

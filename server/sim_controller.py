@@ -387,6 +387,7 @@ class SimulationController:
     def _smc_opp_to_dict(opp) -> dict:
         """Serialize an SMCOpportunity to the dict the journaling/auto-trade code reads (mirrors the
         radar.dashboard /api/smc-state payload)."""
+        from radar.smc_engine import opportunity_structure_fields
         return {
             'symbol': opp.symbol,
             'price': opp.price,
@@ -397,9 +398,9 @@ class SimulationController:
             # the swing levels the production dynamic target falls back to (as /api/smc-state publishes them)
             'strong_high': opp.strong_high, 'strong_low': opp.strong_low,
             'weak_high': opp.weak_high, 'weak_low': opp.weak_low,
-            'structure_break': ({'type': opp.recent_structure.structure_type, 'bias': opp.recent_structure.bias,
-                                 'level': opp.recent_structure.level, 'time': opp.recent_structure.time.isoformat(),
-                                 'internal': bool(opp.recent_structure.internal)} if opp.recent_structure else None),
+            # structure_break (the latest break of any kind - what the order engine's gate reads) plus the
+            # swing_break / internal_break / aligned_break_today data, exactly as the dashboard exports them
+            **opportunity_structure_fields(opp),
         }
 
     def _retarget_open_smc(self, opps: list):

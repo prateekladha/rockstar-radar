@@ -28,6 +28,7 @@ const EXEC_OPTS = [
 ]
 const SWING_OPTS = [
   { value: 'manual', label: 'Off — follow the model portfolio, no orders' },
+  { value: 'advise', label: 'Manual — see each rebalance as advice, you place each order' },
   { value: 'semi', label: 'Semi — orders are prepared, you confirm each' },
   { value: 'auto', label: 'Auto — orders are placed for you' },
 ]
@@ -88,19 +89,24 @@ function TradingSettings() {
     if (!patch) fields.forEach(f => { if (String(cfg[f.k]) !== String(saved[f.k])) body[f.k] = f.kind === 'num' || f.kind === 'int' ? Number(cfg[f.k]) : cfg[f.k] })
     try {
       const r = await api('/api/settings', { method: 'PATCH', body })
-      setCfg(patch ? { ...cfg, ...patch } : r); setSaved(patch ? { ...saved, ...patch } : r)
+      // the server's reply is the truth (a Resume under the administrator's halt still leaves trading halted)
+      const keep = patch ? { trading_halted: r.trading_halted, trading_halted_global: r.trading_halted_global } : null
+      setCfg(patch ? { ...cfg, ...patch, ...keep } : r); setSaved(patch ? { ...saved, ...patch, ...keep } : r)
       setMsg('Saved'); setTimeout(() => setMsg(''), 3000)
     } catch (e) { setMsg('Error: ' + e.message) }
   }
-  const halted = !!cfg.trading_halted
+  const globalHalt = !!cfg.trading_halted_global
+  const halted = !!cfg.trading_halted || globalHalt
   return (
     <div className="panel" style={{ marginBottom: 16 }}>
       <div className="panel-h"><h2>Trading settings</h2><span className="hint">These are yours. The strategy rules themselves are fixed and the same for everyone.</span></div>
       <div className="panel-b">
         {msg && <div className={'banner toast ' + (msg.startsWith('Error') ? 'err' : 'ok')} role="status">{msg}</div>}
         <div className={'banner ' + (halted ? 'err' : 'ok')} style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 14 }}>
-          <span style={{ flex: 1 }}>{halted ? 'Trading is STOPPED. No new trades will be opened; open positions keep their stops.' : 'Trading is on.'}</span>
-          <button className={'btn ' + (halted ? 'primary' : 'danger')} onClick={() => save({ trading_halted: !halted })}>
+          <span style={{ flex: 1 }}>{globalHalt ? 'Trading is halted by the administrator for all accounts. No new trades will be opened; open positions keep their stops.'
+            : halted ? 'Trading is STOPPED. No new trades will be opened; open positions keep their stops.' : 'Trading is on.'}</span>
+          <button className={'btn ' + (halted ? 'primary' : 'danger')} disabled={globalHalt}
+            title={globalHalt ? 'Only the administrator can lift this halt' : undefined} onClick={() => save({ trading_halted: !halted })}>
             {halted ? 'Resume trading' : 'Stop trading'}</button>
         </div>
         {GROUPS.map((g, i) => (

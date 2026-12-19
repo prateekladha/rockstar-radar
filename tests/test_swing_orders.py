@@ -347,7 +347,9 @@ class LiveTest(Base_):
         st = [o.status for o in self.orders(self.u, side='BUY')]
         self.assertEqual(st.count('placed'), 5)
         swing_orders.expire_due(self.db, at(self.fill, '15:00'))
-        self.assertEqual(set(o.status for o in self.orders(self.u, side='BUY')[5:]), {'expired'})
+        # not placed by 15:00: carried to the next session, as the model carries its unfilled orders (audit 2026-12-19)
+        self.assertEqual({(o.status, o.fill_day) for o in self.orders(self.u, side='BUY')[5:]},
+                         {('queued', self.dd[self.D + 2])})
 
     def test_broker_holdings_cap_sells_and_stop_repeat_buys(self):
         target = swing_orders._target(self.pf)

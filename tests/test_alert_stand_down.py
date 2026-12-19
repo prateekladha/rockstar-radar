@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from radar.utils import now_ist
 from server import alerting
-from server.models import AlertConfig, AlertDelivery, Base, Household, User
+from server.models import AlertConfig, AlertDelivery, Base, Household, Order, User
 
 SYM = 'NSE:BEL-EQ'
 BEFORE = -3      # the row reached its state 3 seconds ago: before the alert about it is recorded
@@ -111,6 +111,51 @@ class StandDownTest(unittest.TestCase):
         self._alerted()
         self.assertEqual(self._sweep(row('RETEST_READY', age=900, changed=BEFORE)), 0)
         self.assertEqual(len(self.sent), 1)
+
+    # --- a standing retest INVALIDATED by a later bar (ran away / closed through its stop) can happen hours
+    # after the alert: told only within 60 minutes of the alert, or while a semi ticket for it still awaits
+    # the user's Confirm; otherwise retired and recorded without a message.
+    def _alerted_at(self, minutes_ago):
+        self._alerted()
+        d = self.db.query(AlertDelivery).filter_by(state='RETEST_READY').one()
+        d.sent_at = d.sent_at - timedelta(minutes=minutes_ago)
+        self.db.commit()
+
+    def test_invalidation_within_an_hour_of_the_alert_is_told(self):
+        self._alerted_at(30)
+        self.assertEqual(self._sweep(row('EXPIRED', age=1800, retest_invalidated=True, **GONE)), 1)
+        self.assertIn('Stand down', self.sent[-1])
+
+    def test_invalidation_hours_later_is_recorded_silently(self):
+        self._alerted_at(180)
+        self.assertEqual(self._sweep(row('RETRACTED', age=10800, retest_invalidated=True, **GONE)), 0)
+        self.assertEqual(len(self.sent), 1)                                  # only the original alert
+        notes = self.db.query(AlertDelivery).filter(AlertDelivery.state.like('STAND_DOWN%')).all()
+        self.assertEqual(len(notes), 1)                                      # recorded...
+        self.assertEqual(notes[0].ok, 0)
+        self.assertIn('not sent', notes[0].detail)
+        self.assertFalse(self.db.query(AlertDelivery).filter_by(state='RETEST_READY').count())   # ...and re-armed
+        self.assertEqual(self._sweep(row('RETRACTED', age=10820, retest_invalidated=True, changed=20, **GONE)), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_invalidation_hours_later_is_told_while_a_semi_ticket_awaits(self):
+        self._alerted_at(180)
+        self.db.add(Order(user_id=self.u.id, symbol=SYM, side='LONG', qty=10, entry=419.5, stop=416.4,
+                          target=428.0, status='awaiting', source='auto'))
+        self.db.commit()
+        self.assertEqual(self._sweep(row('EXPIRED', age=10800, retest_invalidated=True, **GONE)), 1)
+        self.assertIn('Stand down', self.sent[-1])
+
+    def test_an_awaiting_ticket_for_another_stock_or_side_does_not_count(self):
+        self._alerted_at(180)
+        self.db.add(Order(user_id=self.u.id, symbol=SYM, side='SHORT', qty=10, status='awaiting', source='auto'))
+        self.db.add(Order(user_id=self.u.id, symbol='NSE:HAL-EQ', side='LONG', qty=10, status='awaiting', source='auto'))
+        self.db.commit()
+        self.assertEqual(self._sweep(row('EXPIRED', age=10800, retest_invalidated=True, **GONE)), 0)
+
+    def test_other_stand_downs_are_still_told_however_late(self):
+        self._alerted_at(180)
+        self.assertEqual(self._sweep(row('RISK_FAIL', age=10800, **GONE)), 1)    # the retest's own official copy
 
 
 if __name__ == '__main__':

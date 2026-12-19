@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import csv
 import heapq
+import time
 from datetime import datetime, timedelta
 
 from .models import Candle
@@ -41,6 +42,152 @@ FALLBACK_INGEST_DELAY = timedelta(seconds=15)
 # The reconcile loop's own constant: an official candle first seen this long after its bar closed, for a
 # bar the live feed never produced, is stored for continuity but not evaluated (no late historical signal).
 OLD_BAR_SECONDS = 105
+# How often (in ticks) the replay asks its `guard` whether it may go on (time / memory budget).
+GUARD_EVERY_TICKS = 20_000
+# ...and at least this often in seconds of replay, whatever the ticks are (another scanner's ticks in the shared
+# log, a burst of official candles): memory can grow between two tick-count checks.
+GUARD_EVERY_SECONDS = 2.0
+
+
+class ResumeBudgetExceeded(RuntimeError):
+    """The replay ran past its time or memory budget. Raised from inside `resume_session`; the caller treats
+    it like any other failure and falls back to the old restore."""
+
+
+def make_guard(max_seconds: float | None = None, max_rss_growth_mb: float | None = None,
+               clock=None, rss_mb=None, max_pod_fraction: float | None = 0.85, pod_mb=None):
+    """A `guard` for resume_session: raises ResumeBudgetExceeded once the replay has run longer than
+    `max_seconds` or the process has grown by more than `max_rss_growth_mb` since the guard was made.
+    Either limit may be None (off). Memory is read from /proc (Linux); where it cannot be read, only the
+    time limit applies.
+
+    `max_pod_fraction`: the memory limit is the POD's (cgroup), shared by every scanner process and the server,
+    so the replay also stops once the pod's cgroup is above this fraction of its limit (`pod_memory_mb`;
+    skipped where the cgroup cannot be read or has no limit)."""
+    import time
+    clock = clock or time.monotonic
+    rss_mb = rss_mb or current_rss_mb
+    pod_mb = pod_mb or pod_memory_mb
+    t0 = clock()
+    base = rss_mb()
+
+    def guard(where: str = '') -> None:
+        if max_seconds is not None and clock() - t0 > max_seconds:
+            raise ResumeBudgetExceeded(f'resume took longer than {max_seconds:.0f}s ({where})')
+        if max_rss_growth_mb is not None and base is not None:
+            now = rss_mb()
+            if now is not None and now - base > max_rss_growth_mb:
+                raise ResumeBudgetExceeded(f'resume grew the process by {now - base:.0f} MB, over '
+                                           f'{max_rss_growth_mb:.0f} MB ({where})')
+        if max_pod_fraction is not None:
+            pod = pod_mb()
+            if pod is not None and pod[0] > max_pod_fraction * pod[1]:
+                raise ResumeBudgetExceeded(f'pod memory {pod[0]:.0f} of {pod[1]:.0f} MB, over '
+                                           f'{max_pod_fraction:.0%} ({where})')
+    return guard
+
+
+def pod_memory_mb(root: str = '/sys/fs/cgroup'):
+    """(used MB, limit MB) of this container's memory cgroup - v2 (memory.current / memory.max) or v1
+    (memory/memory.usage_in_bytes / memory.limit_in_bytes) - or None when unreadable or unlimited.
+
+    "Used" is the WORKING SET, as the kubelet counts it: usage minus inactive page cache (memory.stat
+    inactive_file / total_inactive_file). Reading the ~500 MB tick log fills the page cache, which the kernel
+    reclaims before any OOM kill; counting it would stop healthy resumes."""
+    import os
+    mb = 1024 * 1024
+    for cur, lim, stat, key in (('memory.current', 'memory.max', 'memory.stat', 'inactive_file'),
+                                (os.path.join('memory', 'memory.usage_in_bytes'),
+                                 os.path.join('memory', 'memory.limit_in_bytes'),
+                                 os.path.join('memory', 'memory.stat'), 'total_inactive_file')):
+        try:
+            with open(os.path.join(root, cur)) as fh:
+                used = int(fh.read().strip())
+            with open(os.path.join(root, lim)) as fh:
+                raw = fh.read().strip()
+        except (OSError, ValueError):
+            continue
+        if raw == 'max':
+            return None
+        try:
+            limit = int(raw)
+        except ValueError:
+            return None
+        if limit <= 0 or limit >= 1 << 60:          # v1 reports "unlimited" as a huge number
+            return None
+        try:
+            with open(os.path.join(root, stat)) as fh:
+                for line in fh:
+                    k, _, v = line.partition(' ')
+                    if k == key:
+                        used = max(0, used - int(v))
+                        break
+        except (OSError, ValueError):
+            pass
+        return used / mb, limit / mb
+    return None
+
+
+def current_rss_mb():
+    """Resident memory of this process in MB, or None where /proc is not available."""
+    try:
+        with open('/proc/self/statm') as fh:
+            pages = int(fh.read().split()[1])
+        import os
+        return pages * os.sysconf('SC_PAGE_SIZE') / (1024 * 1024)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _mute_hooks(obj) -> dict:
+    """Silence every callback hook on an engine (`on_signal` and any other `on_*` attribute that holds a
+    callable) for the duration of a replay, and return what was there so it can be put back. Generic on
+    purpose: an engine that grows a new hook (a decision recorder, an alert callback) must not fire it for
+    events that are only being re-lived. `smc_provider` and other non-`on_` attributes are left alone - they
+    are read-only lookups the replay needs."""
+    saved = {}
+    if obj is None:
+        return saved
+    for name, value in list(vars(obj).items()):
+        if name.startswith('on_') and callable(value):
+            saved[name] = value
+            setattr(obj, name, None)
+    return saved
+
+
+def _restore_hooks(obj, saved: dict) -> None:
+    for name, value in saved.items():
+        setattr(obj, name, value)
+
+
+def smc_save(smc_engine):
+    """What the SMC engine holds before a resume, so a resume that fails can put it back (the ORB engine is
+    reset by the caller; the SMC engine has no reset and would otherwise keep half-replayed candles, order
+    blocks and structure trackers). A deep copy of every symbol's state - generic, so new state fields
+    (the LuxAlgo trackers, the incremental-structure anchor) come back too. If the state cannot be copied,
+    only each symbol's candle buffer is kept (see smc_restore). None when there is no SMC engine."""
+    if smc_engine is None:
+        return None
+    import copy
+    with smc_engine.lock:
+        try:
+            return ('states', copy.deepcopy(smc_engine.states))
+        except Exception:
+            return ('candles', {sym: list(getattr(st, 'candles', []) or []) for sym, st in smc_engine.states.items()})
+
+
+def smc_restore(smc_engine, saved) -> None:
+    """Put back what smc_save took."""
+    if smc_engine is None or saved is None:
+        return
+    kind, data = saved
+    with smc_engine.lock:
+        if kind == 'states':
+            smc_engine.states = data
+        else:       # second best: reload each symbol's pre-resume candles (re-runs its analysis)
+            for sym, candles in data.items():
+                if sym in smc_engine.states:
+                    smc_engine.load_historical_candles(sym, candles)
 
 
 def read_journal_candles(path, symbols, day, bar_minutes: int, upto: datetime) -> list:
@@ -52,7 +199,7 @@ def read_journal_candles(path, symbols, day, bar_minutes: int, upto: datetime) -
     out = []
     delta = timedelta(minutes=bar_minutes)
     try:
-        fh = open(path, newline='', encoding='utf-8')
+        fh = open(path, newline='', encoding='utf-8', errors='replace')   # a bad byte spoils one row, not the boot
     except OSError:
         return out
     with fh:
@@ -91,7 +238,8 @@ def read_journal_candles(path, symbols, day, bar_minutes: int, upto: datetime) -
 def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builder, config: dict,
                    store=None, on_bar=None, smc_every_tick: bool = False, checkpoints=None,
                    after_crash: bool = False, ticks_until: datetime | None = None,
-                   start_after: datetime | None = None, officials: list | None = None) -> dict:
+                   start_after: datetime | None = None, officials: list | None = None,
+                   guard=None) -> dict:
     """Bring `engine` (and `smc_engine`) to the state the live session had reached at `now`.
 
     `builder` is the LiveCandleBuilder the live feed will go on using; it is fed here so it comes out
@@ -126,6 +274,9 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
     `start_after` - only later ticks and candles are fed - and take the official candles from the given
     [(arrived_at, symbol, Candle)] list, not the journal. Together they model the live feed taking over.
 
+    `guard(where)`: called every GUARD_EVERY_TICKS ticks, at least every GUARD_EVERY_SECONDS, and at the end; it raises to abort the replay (time /
+    memory budget, see `make_guard`). The engines are then half-replayed: the caller must throw them away.
+
     `ticks_until`: ignore logged ticks after this moment. The tick log is shared by every scanner process
     on the machine; if another one kept logging while this one was down, "the last logged tick" would be
     its, not ours. The caller passes the moment this scanner was last known to be alive.
@@ -147,19 +298,42 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
                 smc_engine.process_candle(sym, candle)
 
     clock = {'now': None}
-    saved_on_bar, saved_on_signal = builder.on_bar, engine.on_signal
-    builder.on_bar = lambda sym, candle: on_bar(sym, candle, clock['now'])
-    engine.on_signal = None                             # replaying announces nothing
-
-    official = (sorted(officials, key=lambda x: (x[0], x[1], x[2].at)) if officials is not None
-                else read_journal_candles(journal.candles_path, symbols, day, engine.bar_minutes, now))
+    saved_on_bar = builder.on_bar
+    # Replaying announces nothing: on_signal and any other hook either engine has (see _mute_hooks). Muted
+    # INSIDE the try below, so whatever fails from here on, the hooks are put back.
+    muted, muted_smc = {}, {}
+    try:
+        muted = _mute_hooks(engine)
+        muted_smc = _mute_hooks(smc_engine)
+        builder.on_bar = lambda sym, candle: on_bar(sym, candle, clock['now'])
+        official = (sorted(officials, key=lambda x: (x[0], x[1], x[2].at)) if officials is not None
+                    else read_journal_candles(journal.candles_path, symbols, day, engine.bar_minutes, now))
+    except BaseException:
+        builder.on_bar = saved_on_bar
+        _restore_hooks(engine, muted)
+        _restore_hooks(smc_engine, muted_smc)
+        raise
     if start_after is not None:
         official = [o for o in official if o[0] > start_after]
     heap = [(ing, i, sym, c) for i, (ing, sym, c) in enumerate(official)]
     heapq.heapify(heap)
     seq = len(heap)
+    smc_official_on = bool(config.get('smc_reconcile_official', True))
     stats = {'ticks': 0, 'official': len(official), 'official_ingested': 0, 'official_stored': 0,
              'deferred': 0, 'provisional_bars': 0}
+
+    def smc_official(sym, candle):
+        """The live reconcile loop also corrects SMC's live-built copy of every official candle it fetches
+        (radar.service reconcile_history on_official_bars -> SMCEngine.reconcile_official, key
+        smc_reconcile_official, default on). The replay does the same, so a resumed SMC has the official bars
+        (and the RVOL volume bookkeeping that goes with them) the live one had. Best-effort, as live."""
+        fix = getattr(smc_engine, 'reconcile_official', None) if smc_official_on else None
+        if fix is None:
+            return
+        try:
+            fix(sym, [candle])
+        except Exception as e:
+            print(f'[resume] SMC official-candle correction skipped for {sym}: {type(e).__name__}: {e}')
 
     def take_official(ingested, sym, candle):
         """What the reconcile loop does with one official candle at the moment it arrives."""
@@ -172,9 +346,11 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
             with engine.lock:
                 engine.states[sym].completed.setdefault(ts, candle)
             stats['official_stored'] += 1
+            smc_official(sym, candle)
             return
         engine.ingest_closed_bar(sym, candle, observed_at=ingested)
         stats['official_ingested'] += 1
+        smc_official(sym, candle)
         if engine.is_provisional(sym, ts):
             # Deferred (the stock had gone quiet): the live loop looks at the stock again once its next
             # bar has completed, and takes this candle in then.
@@ -208,6 +384,7 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
             ingested, _, sym, candle = heapq.heappop(heap)
             clock['now'] = max(clock['now'] or ingested, ingested)
             take_official(ingested, sym, candle)
+            guard_on_clock('official candles')
         clock['now'] = to
         if last_flush is None or to - last_flush >= timedelta(seconds=1):
             stats['provisional_bars'] += len(builder.flush_completed(to, grace_seconds=grace))
@@ -224,8 +401,17 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
             advance(moment - timedelta(microseconds=1))
             cb(moment)
 
+    last_guard = [time.monotonic()]
+
+    def guard_on_clock(where) -> None:
+        """Ask the guard again once GUARD_EVERY_SECONDS have passed since it was last asked."""
+        if guard is not None and time.monotonic() - last_guard[0] >= GUARD_EVERY_SECONDS:
+            last_guard[0] = time.monotonic()
+            guard(where() if callable(where) else where)
+
     try:
         for t in read_ticks(tick_root, str(day), store=store):
+            guard_on_clock(lambda: f"{stats['ticks']} ticks, at {t.time.strftime('%H:%M:%S')}")
             if t.symbol not in symbols or t.time > now or t.time.date() != day:
                 continue
             if ticks_until is not None and t.time > ticks_until:
@@ -254,6 +440,9 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
             if builder.add_tick(t) is not None:
                 stats['provisional_bars'] += 1
             stats['ticks'] += 1
+            if guard is not None and stats['ticks'] % GUARD_EVERY_TICKS == 0:
+                last_guard[0] = time.monotonic()
+                guard(f"{stats['ticks']} ticks, at {t.time.strftime('%H:%M:%S')}")
         reach_marks(now)
         if not after_crash:
             advance(now)
@@ -267,6 +456,7 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
                     continue                            # a deferral retry that would fall in the downtime
                 clock['now'] = max(clock['now'] or ingested, ingested)
                 take_official(ingested, sym, candle)
+                guard_on_clock('official candles after the last tick')
             if crash is not None:
                 clock['now'] = max(clock['now'], crash)
                 stats['provisional_bars'] += len(builder.flush_completed(crash, grace_seconds=0))
@@ -275,14 +465,17 @@ def resume_session(engine, smc_engine, journal, tick_root, now: datetime, builde
             for sym, (t, fed) in smc_last.items():
                 if not fed:
                     smc_engine.process_tick(sym, t)
+        if guard is not None:
+            guard('end of replay')
     finally:
         builder.on_bar = saved_on_bar
-        engine.on_signal = saved_on_signal
+        _restore_hooks(engine, muted)
+        _restore_hooks(smc_engine, muted_smc)
 
     # Every signal keeps its own time: nothing became true "just now" because the process restarted.
     with engine.lock:
         for st in engine.states.values():
-            if st.last_signal_time is not None:
+            if getattr(st, 'last_signal_time', None) is not None and hasattr(st, 'state_changed_at'):
                 st.state_changed_at = st.last_signal_time
         stats['events_replayed'] = len(engine.events)
     return stats
@@ -297,7 +490,9 @@ def _mark_gap_for_reconcile(engine, crash: datetime, now: datetime, include_open
         it a few minutes late costs nothing, and the retest that follows is then tradeable as usual);
       * a stock waiting for its retest: a close back inside the range still fails the setup, and a retest
         first seen more than five minutes late can never become tradeable.
-    Stocks whose setup is over for the day (failed, expired, retracted, already retest-ready) need nothing.
+      * a stock already RETEST_READY: the gap bars after its retest are judged like any later bar - a runaway
+        or a close back through the stop during the downtime withdraws it (and with it the resting ORB limit).
+    Stocks whose setup is over for the day (failed, expired, retracted, risk-failed) need nothing.
 
     `include_open` also marks the bar still in progress at `now`. The caller uses it AFTER the replay, on
     the real clock: the replay takes minutes, and a bar that closes while it runs is as unseen as any
@@ -308,7 +503,7 @@ def _mark_gap_for_reconcile(engine, crash: datetime, now: datetime, include_open
     marked = 0
     with engine.lock:
         for st in engine.states.values():
-            if st.opening is None or st.state in _SETUP_OVER:
+            if getattr(st, 'opening', None) is None or st.state in _SETUP_OVER:
                 continue
             ts = first
             while True:
@@ -323,8 +518,15 @@ def _mark_gap_for_reconcile(engine, crash: datetime, now: datetime, include_open
     return marked
 
 
-# States in which nothing more can happen to a stock's ORB setup today.
-_SETUP_OVER = frozenset({'RETEST_READY', 'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED', 'SESSION_CONSUMED', 'SESSION_CLOSED',
+# States in which nothing more can happen to a stock's ORB setup today. A DENY-list on purpose: a state
+# that is not listed (e.g. one the engine gains later) gets its restart-gap bars reconciled - the safe side
+# (a few extra history fetches, capped per stock by the reconcile loop) rather than skipping the check
+# that a close back inside the range during the downtime still fails the setup. Add a new terminal state
+# here when the engine gains one.
+# RETEST_READY is NOT here: a standing retest is still judged against every bar after it (runaway -> EXPIRED, a
+# close back through the stop -> RETRACTED, engine `_standing_retest_bar`), and the order engine withdraws its resting
+# ORB limit when that happens - so the bars it missed while the scanner was down must be judged too.
+_SETUP_OVER = frozenset({'RISK_FAIL', 'FAILED', 'EXPIRED', 'RETRACTED', 'SESSION_CONSUMED', 'SESSION_CLOSED',
                          'FILTERED', 'HALTED'})
 
 # Signals that mean a stock's setup for the day has started (the old restore parks exactly these).

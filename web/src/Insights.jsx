@@ -16,9 +16,17 @@ export default function Insights() {
   const [s, setS] = useState(null)
   const [rev, setRev] = useState(null)
   const [pnlKind, setPnlKind] = useState('bar')
+  const [err, setErr] = useState('')
+  const [tries, setTries] = useState(0)
   const mode = useViewMode()
-  useEffect(() => { setS(null); api('/api/insights?mode=' + mode).then(setS).catch(() => {}) }, [mode])
-  useEffect(() => { setRev(null); api('/api/insights/strategy-review?mode=' + mode).then(setRev).catch(() => {}) }, [mode])
+  useEffect(() => {
+    setS(null); setErr('')
+    api('/api/insights?mode=' + mode).then(setS).catch(e => setErr((e && e.message) || 'The server did not answer.'))
+  }, [mode, tries])
+  useEffect(() => { setRev(null); api('/api/insights/strategy-review?mode=' + mode).then(setRev).catch(() => {}) }, [mode, tries])
+  if (err && !s) return (
+    <div className="empty" role="alert"><div className="big">Could not load Insights</div>
+      {err} <div style={{ marginTop: 12 }}><button className="btn" onClick={() => setTries(tries + 1)}>Try again</button></div></div>)
   if (!s) return <div className="empty">Loading insights…</div>
   if (!s.trades && !s.open && !(s.live_view && s.fyers && s.fyers.days.length)) return <div className="empty"><div className="big">No trades yet</div>Your performance shows up here once you've taken a few trades.</div>
 
@@ -32,6 +40,12 @@ export default function Insights() {
   const sess = past ? fmtDay(s.session_day) : null
   const kept = !b && fy ? fy.days.find(d => d.day === s.session_day && d.gross != null && d.source === 'fyers') : null
   const nDays = fy ? `${fy.charges_days} day${fy.charges_days === 1 ? '' : 's'} with FYERS charges` : ''
+  // R needs a stop: trades closed without one are in no R figure, and the page says how many.
+  const nNoStop = s.no_stop_trades || 0
+  const noStop = nNoStop > 0 ? `${nNoStop} trade${nNoStop === 1 ? '' : 's'} without a stop not counted` : ''
+  const rTrades = s.r_trades ?? s.trades
+  const rTxt = (r) => (r > 0 ? '+' : '') + r + 'R'
+  const winSub = `${s.wins}W / ${s.losses}L · all time`
 
   return (
     <div>
@@ -46,19 +60,20 @@ export default function Insights() {
                     sub={kept.positions ? "from FYERS's positions after the close · before charges" : 'before charges'} />
                 : <Tile label={past ? `Last session (${sess}) · app trades only` : 'Today · app trades only'} val={money(s.app_today_gross ?? 0)} num={s.app_today_gross ?? 0} sub="FYERS figure unavailable · before charges" />}
             {fy && fy.charges_days > 0
-              ? <Tile label={<>Net P&L <span className="srcchip">FYERS</span></>} val={money(fy.net_actual)} num={fy.net_actual} sub={nDays} />
-              : <Tile label="Net P&L · app trades only" val={money(s.realised)} num={s.realised} sub="estimated charges · no FYERS days yet" />}
+              ? <Tile label={<>Net P&L · last 90 days <span className="srcchip">FYERS</span></>} val={money(fy.net_actual)} num={fy.net_actual} sub={`gross − FYERS's charges · the ${nDays} only`} />
+              : <Tile label="Net P&L · app trades only" val={money(s.realised)} num={s.realised} sub="all ended sessions · estimated charges · no FYERS days yet" />}
             {fy && fy.charges_days > 0
-              ? <Tile label={<>Charges <span className="srcchip">FYERS</span></>} val={money(fy.charges_actual)} sub={nDays} />
+              ? <Tile label={<>Charges · last 90 days <span className="srcchip">FYERS</span></>} val={money(fy.charges_actual)} sub={nDays} />
               : <Tile label="Charges" val="—" sub="FYERS's actual charges not read yet" />}
-            <Tile label="Win rate" val={s.win_rate + '%'} cls="accent" sub={`${s.wins}W / ${s.losses}L · app trades`} />
-            <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub="per trade · app trades" />
-            <Tile label="Total R" val={s.total_r + 'R'} sub={`cumulative · ${s.trades} app trades`} />
+            <Tile label="Win rate" val={s.win_rate + '%'} cls="accent" sub={`${winSub} · app trades · after est. charges`} />
+            <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub={`per trade with a stop · app trades · before charges${noStop ? ' · ' + noStop : ''}`} />
+            <Tile label="Total R" val={s.total_r + 'R'} sub={`cumulative · ${rTrades} app trades · before charges${noStop ? ' · ' + noStop : ''}`} />
           </div>
           <div className="fyline">
-            Live figures are FYERS's own. <b>Past days</b> (up to 90 days back) come from its realised P&L and charges reports: all your
-            equity trades, including trades you placed in the FYERS app and delivery (swing) sells. <b>{past ? `The last session (${sess})` : 'Today'}</b> is FYERS's
-            intraday positions figure, before charges, until its report for the day is published. Win rate and R are measured on the trades placed through this app.
+            Live figures are FYERS's own. <b>Past days</b> (up to 90 days back) come from its realised P&L and charges reports: every
+            trade in them — intraday equity, delivery (swing) sells and any F&amp;O — including trades you placed in the FYERS app. <b>{past ? `The last session (${sess})` : 'Today'}</b> is FYERS's
+            intraday positions figure, before charges, until its report for the day is published. Win rate and R are measured on the trades placed through this app, all time:
+            a win is a trade that made money after <b>estimated</b> charges; R is before charges.
             {fy && fy.broker === 'no_broker' && <> <b>Connect your own FYERS account</b> (Brokers page) to see FYERS's day figures here.</>}
             {fy && fy.broker === 'no_login' && fy.pending_days > 0 && <> <b>Log in to FYERS today</b> to read the {fy.pending_days} day{fy.pending_days === 1 ? '' : 's'} still missing.</>}
             {fy && fy.broker === 'ok' && fy.unread && fy.unread.unread > 0 && !fy.fetching
@@ -71,11 +86,11 @@ export default function Insights() {
       ) : (
       <div className="kpis">
         <Tile label="Gross P&L" val={money(s.running_pnl_gross ?? s.running_pnl)} num={s.running_pnl_gross ?? s.running_pnl} cls="live" sub="this session · before charges" />
-        <Tile label="Net P&L" val={money(s.running_pnl_net ?? s.running_pnl)} num={s.running_pnl_net ?? s.running_pnl} cls="live" sub="after charges · live" />
+        <Tile label="Net P&L" val={money(s.running_pnl_net ?? s.running_pnl)} num={s.running_pnl_net ?? s.running_pnl} cls="live" sub="this session · after charges" />
         <Tile label="Realised P&L" val={money(s.realised)} num={s.realised} sub={s.sim ? 'sim — not booked' : 'booked · ended sessions'} />
-        <Tile label="Win rate" val={s.win_rate + '%'} cls="accent" sub={`${s.wins}W / ${s.losses}L`} />
-        <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub="per trade" />
-        <Tile label="Total R" val={s.total_r + 'R'} sub={`cumulative · ${s.trades} trades`} />
+        <Tile label="Win rate" val={s.win_rate + '%'} cls="accent" sub={`${winSub} · after charges`} />
+        <Tile label="Expectancy" val={s.expectancy_r + 'R'} sub={`per trade with a stop · before charges${noStop ? ' · ' + noStop : ''}`} />
+        <Tile label="Total R" val={s.total_r + 'R'} sub={`cumulative · ${rTrades} trades · before charges${noStop ? ' · ' + noStop : ''}`} />
       </div>
       )}
 
@@ -105,23 +120,25 @@ export default function Insights() {
       {fy && fy.days.length > 0 && <FyersDays fy={fy} />}
 
       <div className="panel" style={{ marginBottom: 16 }}>
-        <div className="panel-h"><h2>Equity curve</h2><span className="hint">cumulative R by trade number · hover a point</span></div>
+        <div className="panel-h"><h2>Equity curve</h2><span className="hint">cumulative R by trade number · before charges{noStop ? ' · ' + noStop : ''} · hover a point</span></div>
         <div className="panel-b">{s.equity?.length
           ? <TradeChart points={s.equity.map((d, i) => ({ value: d.r, name: '#' + (i + 1) + ' ' + bare(d.symbol) + (d.t ? ' · ' + fmtDay(d.t) : '') }))} kind="line" unit="R" />
           : <div className="empty">No closed trades yet.</div>}</div>
       </div>
 
       <div className="rlayout rl-even">
-        <div className="panel"><div className="panel-h"><h2>By direction</h2></div>
+        <div className="panel"><div className="panel-h"><h2>By direction</h2>
+          <span className="hint">win = profit after {s.live_view ? 'est. ' : ''}charges · R before charges</span></div>
           <div className="panel-b">
             <div className="planrow"><span className="pk up">Long</span><span className="pv mono">{s.long.total} trades · {s.long.win_rate}% win · {s.long.r}R</span></div>
             <div className="planrow"><span className="pk down">Short</span><span className="pv mono">{s.short.total} trades · {s.short.win_rate}% win · {s.short.r}R</span></div>
           </div>
         </div>
-        <div className="panel"><div className="panel-h"><h2>Best &amp; worst</h2></div>
+        <div className="panel"><div className="panel-h"><h2>Best &amp; worst</h2>
+          <span className="hint">by R, before charges{noStop ? ' · ' + noStop : ''}</span></div>
           <div className="panel-b">
-            <div className="planrow"><span className="pk">Best trade</span><span className="pv mono up">{s.best ? bare(s.best.symbol) + '  ·  +' + s.best.r + 'R' : '—'}</span></div>
-            <div className="planrow"><span className="pk">Worst trade</span><span className="pv mono down">{s.worst ? bare(s.worst.symbol) + '  ·  ' + s.worst.r + 'R' : '—'}</span></div>
+            <div className="planrow"><span className="pk">Best trade</span><span className={'pv mono ' + (s.best && s.best.r < 0 ? 'down' : 'up')}>{s.best && s.best.r != null ? bare(s.best.symbol) + '  ·  ' + rTxt(s.best.r) : '—'}</span></div>
+            <div className="planrow"><span className="pk">Worst trade</span><span className={'pv mono ' + (s.worst && s.worst.r > 0 ? 'up' : 'down')}>{s.worst && s.worst.r != null ? bare(s.worst.symbol) + '  ·  ' + rTxt(s.worst.r) : '—'}</span></div>
           </div>
         </div>
       </div>
@@ -129,7 +146,7 @@ export default function Insights() {
       {rev && rev.trades > 0 && (
         <div className="panel" style={{ marginTop: 16 }}>
           <div className="panel-h"><h2>Strategy review</h2>
-            <span className="hint">real-cost P&amp;L, exits &amp; SMC score edge · {rev.mode}</span></div>
+            <span className="hint">{rev.costs.charges_estimated ? 'P&L after estimated charges' : 'P&L after modelled charges'}, exits &amp; SMC score edge · {rev.mode}</span></div>
           <div className="panel-b">
             {fy && fy.charges_days > 0 && (
               <div className="fyline" style={{ margin: '0 0 12px' }}>
@@ -138,10 +155,12 @@ export default function Insights() {
                 charges <b>{money(fy.charges_actual)}</b> · net <b>{money(fy.net_actual)}</b>.
               </div>)}
             <div className="kpis">
-              <Tile label="Gross P&L" val={money(rev.costs.gross_pnl)} sub="before costs" />
-              <Tile label="Charges" val={money(-rev.costs.charges)} cls="down"
-                sub={rev.costs.charges_pct_of_gross != null ? rev.costs.charges_pct_of_gross + '% of gross' : 'brokerage + taxes'} />
-              <Tile label="Net P&L" val={money(rev.costs.net_pnl)} cls={rev.costs.net_pnl >= 0 ? 'live' : ''} sub="after real costs" />
+              <Tile label="Gross P&L" val={money(rev.costs.gross_pnl)} sub={`before charges · ${rev.trades} ${rev.mode === 'live' ? 'app trades' : 'trades'} · all time`} />
+              <Tile label={rev.costs.charges_estimated ? 'Charges (est.)' : 'Charges'} val={money(-rev.costs.charges)} cls="down"
+                sub={(rev.costs.charges_estimated ? 'estimated, not FYERS\'s figure · ' : 'modelled · ')
+                  + (rev.costs.charges_pct_of_gross != null ? rev.costs.charges_pct_of_gross + '% of gross' : 'brokerage + taxes')} />
+              <Tile label={rev.costs.charges_estimated ? 'Net P&L (est.)' : 'Net P&L'} val={money(rev.costs.net_pnl)} cls={rev.costs.net_pnl >= 0 ? 'live' : ''}
+                sub={rev.costs.charges_estimated ? 'gross less estimated charges' : 'after modelled charges'} />
             </div>
             <div className="planrow" style={{ marginTop: 10 }}><span className="pk">How trades exited</span>
               <span className="pv mono">{Object.entries(rev.exit_reasons).map(([k, v]) => `${k}: ${v}`).join('  ·  ') || '—'}</span></div>

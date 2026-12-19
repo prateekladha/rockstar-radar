@@ -36,6 +36,8 @@ class AggregatorTests(unittest.TestCase):
     def test_volume_is_cumulative_delta_between_bar_ends(self):
         b = LiveCandleBuilder()
         b.seed_prev_cumulative(SYM, 1000)      # authoritative baseline
+        for k in range(0, 660, 20):            # the rest of the feed keeps ticking: this stock is merely quiet
+            b.add_tick(tick('09:20', k, 50, 1, symbol='NSE:SBIN-EQ'))
         b.add_tick(tick('09:20', 1, 100, 1100))
         b.add_tick(tick('09:22', 0, 102, 1150))  # bar 09:20 ends at cum 1150
         first = b.add_tick(tick('09:25', 30, 101, 1300))  # roll: vol = 1150-1000

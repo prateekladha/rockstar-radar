@@ -26,10 +26,24 @@ spec:
           env:
             {{- include "rockstar.commonEnv" . | nindent 12 }}
             - { name: RADAR_SCHED, value: "0" }        # the scanner pod runs the scheduler
+            {{- if .Values.openaiConversions.enabled }}
+            {{- include "rockstar.openaiEnv" . | nindent 12 }}
+            {{- end }}
             - { name: RADAR_ORDER_ENGINE, value: "0" } # the scanner pod runs the order engine
             - { name: SCANNER_HOST, value: "scanner" } # proxy radar/SMC state to the scanner Service
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }
+            {{- with .Values.siteVerification }}
+            {{- if .google }}
+            - { name: SITE_VERIFICATION_GOOGLE, value: {{ .google | quote }} }
+            {{- end }}
+            {{- if .bing }}
+            - { name: SITE_VERIFICATION_BING, value: {{ .bing | quote }} }
+            {{- end }}
+            {{- if .yandex }}
+            - { name: SITE_VERIFICATION_YANDEX, value: {{ .yandex | quote }} }
+            {{- end }}
+            {{- end }}
           ports: [{ name: http, containerPort: 8080 }]
           readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 10, timeoutSeconds: 3 }
           livenessProbe:  { httpGet: { path: /healthz, port: http }, periodSeconds: 20, failureThreshold: 3 }

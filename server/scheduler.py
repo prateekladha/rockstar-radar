@@ -66,6 +66,12 @@ def _save_done() -> None:
 
 _done: dict[str, str] = _load_done()
 _last_supervise_min: int | None = None
+_last_supervise_day: str | None = None
+# A once-a-day job is marked done only AFTER it succeeded. A failed run is tried again the same day, at most
+# _DAILY_MAX_TRIES times and not sooner than _DAILY_RETRY_SECONDS apart.
+_DAILY_MAX_TRIES = 3
+_DAILY_RETRY_SECONDS = 120
+_tries: dict[str, tuple] = {}       # action -> (day, attempts, monotonic time of the last attempt)
 
 
 def _hhmm(dt) -> str:
@@ -78,11 +84,49 @@ def _is_trading_day(dt) -> bool:
 
 
 def _run_once(action: str, today: str) -> bool:
+    """Is this once-a-day action due now? It no longer marks the action done: the caller does that with
+    _mark_done once the job has succeeded, so a job that failed is tried again (capped, spaced out)."""
+    import time
     if _done.get(action) == today:
         return False
+    day, n, last = _tries.get(action, (today, 0, 0.0))
+    if day != today:
+        n, last = 0, 0.0
+    if n >= _DAILY_MAX_TRIES or (n and time.monotonic() - last < _DAILY_RETRY_SECONDS):
+        return False
+    _tries[action] = (today, n + 1, time.monotonic())
+    return True
+
+
+def _mark_done(action: str, today: str) -> None:
     _done[action] = today
     _save_done()   # persist so a later restart/deploy won't re-fire this action today
-    return True
+
+
+async def _run_daily(action: str, today: str, fn) -> None:
+    """Run a once-a-day job off the loop and mark it done only if it succeeded (it did not raise and did
+    not return False). A failure is printed with how many tries are left."""
+    ok = False
+    try:
+        ok = (await asyncio.to_thread(fn)) is not False
+    except Exception as e:
+        print(f'[scheduler] {action} failed: {type(e).__name__}: {e}')
+    if ok:
+        _mark_done(action, today)
+        return
+    n = _tries.get(action, (today, 0, 0.0))[1]
+    left = max(0, _DAILY_MAX_TRIES - n)
+    print(f'[scheduler] {action} did NOT complete (try {n} of {_DAILY_MAX_TRIES}); '
+          + (f'retrying in about {_DAILY_RETRY_SECONDS // 60} min' if left else 'giving up for today'))
+
+
+def _calendar_check(today) -> None:
+    """One loud line a day while the official NSE holiday list for this year / next week's year is missing."""
+    from radar.utils import holiday_table_gap
+    year = holiday_table_gap(today)
+    if year is not None:
+        print(f'[scheduler] WARNING holiday calendar: the official NSE {year} holiday list is NOT loaded; '
+              f'an unlisted market holiday would be treated as a normal session (radar/utils.py _HOLIDAYS)')
 
 
 def _remind_logins() -> None:
@@ -103,22 +147,53 @@ def _remind_logins() -> None:
         db.close()
 
 
-def _daily_pnl_summary() -> None:
+def _daily_pnl_summary() -> bool:
     """End-of-session P&L: a DM to each user's own Telegram (their alert bot) AND the roll-up to the
     owner's support Telegram. The per-user DM is independent of the support bot being provisioned."""
     db = SessionLocal()
+    today = now_ist().date().isoformat()
+    ok = True
     try:
         from .notifications import notify_daily_pnl, notify_user_daily_pnl
-        n = notify_user_daily_pnl(db)
-        notify_daily_pnl(db)
-        print(f'[scheduler] daily P&L sent ({n} per-user DM{"s" if n != 1 else ""} + owner summary)')
+        # Two independent halves, each remembered on its own: a retry after the owner summary failed must not
+        # send every user their DM a second time.
+        if _done.get('pnl_users') != today:
+            try:
+                # Each delivered DM is remembered (persisted with the done state, key pnl_dm:<user id>) so a retry
+                # never sends a user their DM twice; one user's failure does not stop the others.
+                sent_ids = {int(k.split(':', 1)[1]) for k, v in _done.items() if k.startswith('pnl_dm:') and v == today}
+                failed: list = []
+                n = notify_user_daily_pnl(db, skip=sent_ids, on_sent=lambda uid: _mark_done(f'pnl_dm:{uid}', today),
+                                          failed=failed)
+                print(f'[scheduler] daily P&L: {n} per-user DM{"s" if n != 1 else ""} sent')
+                if failed:
+                    ok = False
+                    print(f'[scheduler] daily P&L per-user DMs NOT sent to user(s) {failed}')
+                else:
+                    _mark_done('pnl_users', today)
+            except Exception as e:
+                ok = False
+                print(f'[scheduler] daily P&L per-user DMs failed: {type(e).__name__}: {e}')
+        if _done.get('pnl_owner') != today:
+            try:
+                if notify_daily_pnl(db) is False:
+                    ok = False
+                    print('[scheduler] daily P&L owner summary was NOT delivered')
+                else:
+                    _mark_done('pnl_owner', today)
+                    print('[scheduler] daily P&L: owner summary done')
+            except Exception as e:
+                ok = False
+                print(f'[scheduler] daily P&L owner summary failed: {type(e).__name__}: {e}')
     except Exception as e:
+        ok = False
         print(f'[scheduler] daily P&L summary failed: {e}')
     finally:
         db.close()
+    return ok
 
 
-def _eod_cleanup() -> None:
+def _eod_cleanup() -> bool | None:
     """Session-end sweep: kill every lingering scanner process so none survives overnight holding its
     per-owner FYERS lock (a stale scanner blocks the next day's feed until it is manually killed)."""
     try:
@@ -126,6 +201,7 @@ def _eod_cleanup() -> None:
         print(f'[scheduler] EOD cleanup: stopped {n} scanner process(es)')
     except Exception as e:
         print(f'[scheduler] EOD cleanup failed: {e}')
+        return False
 
 
 def _start_all_scanners() -> None:
@@ -258,6 +334,34 @@ def _swing_refresh(today: str) -> None:
 
 
 _swing_exec = {'running': False, 'last_min': None}
+_PIPELINE_ALERT_EVERY_SECONDS = int(os.environ.get('RADAR_PIPELINE_ALERT_EVERY_SEC', '60'))
+_pipeline = {'last': 0.0, 'running': False}
+
+
+def _pipeline_alerts() -> None:
+    """P3 pipeline health alerts (server/pipeline_alerts.py): feed / scanner / order engine / capture checks,
+    debounced, deduplicated, sent to the users' own bots. Never raises."""
+    try:
+        db = SessionLocal()
+        try:
+            from .pipeline_alerts import run_once
+            run_once(db)
+        finally:
+            db.close()
+    except Exception as e:
+        print(f'[pipeline-alerts] error: {type(e).__name__}: {e}')
+    finally:
+        _pipeline['running'] = False
+
+
+def _pipeline_alerts_due() -> bool:
+    """At most one check at a time, every _PIPELINE_ALERT_EVERY_SECONDS. Runs as a background task: a slow
+    check never holds up the scheduler's own loop (signal alerts, journal, supervisor)."""
+    import time
+    if _pipeline['running'] or time.monotonic() - _pipeline['last'] < _PIPELINE_ALERT_EVERY_SECONDS:
+        return False
+    _pipeline['running'], _pipeline['last'] = True, time.monotonic()
+    return True
 
 
 def _swing_exec_due(now) -> bool:
@@ -292,16 +396,19 @@ async def run_scheduler() -> None:
         try:
             now = now_ist()
             today = now.date().isoformat()
+            if _done.get('calendar_check') != today:      # every day, trading or not: one loud line
+                _calendar_check(now.date())
+                _mark_done('calendar_check', today)
             if _is_trading_day(now):
                 hhmm = _hhmm(now)
                 if hhmm >= _REMIND_AT and _run_once('remind', today):
-                    await asyncio.to_thread(_remind_logins)
+                    await _run_daily('remind', today, _remind_logins)
                 if hhmm >= _START_AT and _run_once('start', today):
-                    await asyncio.to_thread(_start_all_scanners)
+                    await _run_daily('start', today, _start_all_scanners)
                 if hhmm >= _PNL_AT and _run_once('pnl', today):
-                    await asyncio.to_thread(_daily_pnl_summary)
+                    await _run_daily('pnl', today, _daily_pnl_summary)
                 if hhmm >= _EOD_CLEANUP_AT and _run_once('eod_cleanup', today):
-                    await asyncio.to_thread(_eod_cleanup)
+                    await _run_daily('eod_cleanup', today, _eod_cleanup)
                 if hhmm >= _SWING_AT and _swing_due(today):
                     t = asyncio.create_task(asyncio.to_thread(_swing_refresh, today))   # long: don't hold the loop
                     _bg_tasks.add(t); t.add_done_callback(_bg_tasks.discard)   # keep a reference until it ends
@@ -309,12 +416,18 @@ async def run_scheduler() -> None:
                     t = asyncio.create_task(asyncio.to_thread(_swing_execute))     # broker calls: off the loop
                     _bg_tasks.add(t); t.add_done_callback(_bg_tasks.discard)
                 # Supervisor: during market hours, keep scanners up (restart crashes) every few min.
-                global _last_supervise_min
+                global _last_supervise_min, _last_supervise_day
                 if _START_AT <= hhmm <= _SUPERVISE_UNTIL:
                     cur_min = now.hour * 60 + now.minute
-                    if _last_supervise_min is None or cur_min - _last_supervise_min >= _SUPERVISE_EVERY_MIN:
-                        _last_supervise_min = cur_min
+                    # The minute counter restarts every day: yesterday's last run (e.g. 15:34 = 934) must not
+                    # hold today's supervision off until that minute comes round again.
+                    if _last_supervise_day != today or _last_supervise_min is None \
+                            or cur_min - _last_supervise_min >= _SUPERVISE_EVERY_MIN:
+                        _last_supervise_min, _last_supervise_day = cur_min, today
                         await asyncio.to_thread(_supervise_scanners)
+                if _pipeline_alerts_due():                    # own trading-hours window inside; never blocks
+                    t = asyncio.create_task(asyncio.to_thread(_pipeline_alerts))
+                    _bg_tasks.add(t); t.add_done_callback(_bg_tasks.discard)
             # Outside the trading-day guard on purpose: the practice simulation runs on weekends
             # and evenings, and the real gate is whether a scanner is up (see alerting.sweep).
             await asyncio.to_thread(_sweep_alerts)

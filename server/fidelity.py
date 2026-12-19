@@ -55,8 +55,16 @@ def run(db, day: str, user_id: int, root: str = DEFAULT_ROOT, interval: int = 5)
     if not symbols:
         return {'clean': False, 'error': f'no captured ticks for {day} under {root}'}
 
-    engine = RadarEngine([Instrument(s) for s in symbols], load_config(), d, mode='REPLAY')
-    load_existing_baselines(engine, d)   # restore the SAME baselines the live run used
+    config = load_config()
+    try:     # the live scanner ran with the OWNER's RVOL lookback (radar.utils.load_config via RADAR_RVOL_LENGTH)
+        from .models import User
+        u = db.get(User, user_id)
+        if u is not None and u.settings is not None and u.settings.rvol_length:
+            config['rvol_length'] = int(u.settings.rvol_length)
+    except Exception:
+        pass
+    engine = RadarEngine([Instrument(s) for s in symbols], config, d, mode='REPLAY')
+    load_existing_baselines(engine, d)   # restore the SAME baselines the live run used (that lookback's file)
     # Memory-bounded streaming replay — the batch path OOMs the 1.5Gi scanner pod on a full session.
     result = replay_stream(engine, None, root, day, interval)
 

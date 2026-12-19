@@ -45,8 +45,26 @@ def _decision_diff(diff: dict) -> bool:
     return not (a in TICK_STATES and b in TICK_STATES)
 
 
+def owner_rvol_length(scanner_id: str):
+    """The RVOL lookback the scanner `u<owner id>` ran with: its owner's setting (radar.utils.load_config gets it
+    from RADAR_RVOL_LENGTH in the live scanner, which a replay process does not have). None when unknown."""
+    import re
+    m = re.fullmatch(r'u(\d+)', scanner_id or '')
+    if not m:
+        return None
+    try:
+        from server.db import SessionLocal
+        from server.models import User
+        with SessionLocal() as db:
+            u = db.get(User, int(m.group(1)))
+            return int(u.settings.rvol_length) if u is not None and u.settings is not None and u.settings.rvol_length else None
+    except Exception:
+        return None
+
+
 def build_engines(day: str, scanner_id: str, root: str, config: dict):
-    """The engines a scanner started with that morning: same instruments, baselines and SMC history."""
+    """The engines a scanner started with that morning: same instruments, baselines (the owner's RVOL lookback)
+    and SMC history."""
     from radar.engine import RadarEngine
     from radar.models import Instrument
     from radar.selecting import read_selection
@@ -63,10 +81,15 @@ def build_engines(day: str, scanner_id: str, root: str, config: dict):
         info = [Instrument(s) for s in sorted(symbols_for_day(root, day))]
         notes.append('no archived selection for that day: instruments carry no prior-session levels, so '
                      'targets and reward-to-risk outcomes will not match live (states before a retest will)')
+    length = owner_rvol_length(scanner_id)
+    if length:
+        config = dict(config, rvol_length=length)
     engine = RadarEngine(info, config, d)
     if load_existing_baselines(engine, d) == 0:
         notes.append('no RVOL baselines on disk for that day: no breakout can confirm in the replay')
     smc = SMCEngine(info, config)
+    for symbol, base in engine.baselines.items():
+        smc.set_rvol_baseline(symbol, base)          # SMC used the same baseline live (radar.service.start_live)
 
     def _levels(symbol):
         st = smc.states.get(symbol)

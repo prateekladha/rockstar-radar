@@ -32,3 +32,6 @@ restart_dev.sh
 # FYERS API logs
 fyersApi.log
 fyersRequests.log
+
+# Build-time sitemap dates written by `node web/sitemap.mjs --write-lastmod` in the deploy workflow
+web/.lastmod.json

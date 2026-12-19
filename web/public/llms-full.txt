@@ -209,7 +209,12 @@ views, clicks (including the text of the button or link you clicked, which can b
 and named product events such as "broker connected". Your account is identified to it by user id,
 email, name, role and team id, and your IP address is forwarded so that an approximate location can
 be worked out. Session recording is switched off. Named product events do not carry prices,
-quantities, P&L, capital, tokens or broker ids.
+quantities, P&L, capital, tokens or broker ids. If conversion measurement is switched on, our server
+also tells OpenAI (its Ads Conversions API) when an account signs up, first connects a broker, logs
+in to the broker for the day, and when its first paper trade and its first live trade actually open
+(fill). Each of those events carries only its name, its time, the app page it belongs to, a SHA-256
+hash of your email address and a pseudonymous id (a keyed hash of your Rockstar Radar user id). It
+never carries your name, IP address, prices, quantities, P&L, capital, tokens or broker ids.
 
 ### Is this investment advice? Can I lose money?
 It is not investment advice. Rockstar Radar is software that applies fixed rules to market data; it

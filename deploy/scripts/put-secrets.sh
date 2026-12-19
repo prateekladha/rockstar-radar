@@ -34,4 +34,8 @@ put() {
 put encryption-key        "App encryption/Fernet key (decrypts stored FYERS tokens — MUST match current)"
 put google-client-id      "Google OAuth client id"
 put google-client-secret  "Google OAuth client secret"
+# Optional - OpenAI Ads Conversions API (server/openai_conversions.py). Leave empty to skip. After storing both, set
+# openaiConversions.enabled=true in deploy/helm/values-shared.yaml (see docs/OPENAI_CONVERSIONS.md).
+put openai-conversions-api-key "OpenAI Conversions API key (Ads Manager -> Conversions)"
+put openai-pixel-id            "OpenAI Pixel ID (Ads Manager -> Conversions)"
 echo "done - secrets sync into the cluster within ~1 minute (via External Secrets)"

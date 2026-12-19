@@ -6,7 +6,9 @@ import Chart from './Chart.jsx'
 import { Select, SearchInput, Chip, label, useNewRowHighlight } from './ui.jsx'
 import { useStream } from './stream.js'
 import { track } from './analytics.js'
+import { useViewMode } from './viewmode.js'
 
+const BOOK = { live: 'actual trades', paper: 'paper trades', sim: 'practice trades' }
 const fmtDay = (d) => { try { return new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short' }) } catch { return d } }
 
 export default function Journal() {
@@ -19,19 +21,20 @@ export default function Journal() {
   const [open, setOpen] = useState(null)       // row whose timeline is expanded
   const [replayFor, setReplayFor] = useState(null)
   const [chartFor, setChartFor] = useState(null)
+  const mode = useViewMode()                   // the "traded" chip is about ONE book: the Paper / Actual view
 
   const load = async () => {
-    const p = new URLSearchParams({ ...f, view, sort, page, page_size: 25 })
+    const p = new URLSearchParams({ ...f, view, sort, page, page_size: 25, mode })
     if (day) p.set('day', day)
     const d = await api('/api/journal?' + p.toString())
     setData(d)
     if (!day && d.day) setDay(d.day)
   }
   // Re-run on any filter/sort/page/day change; also poll gently so new live signals surface (and blink).
-  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t) }, [f, view, sort, page, day])
+  useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t) }, [f, view, sort, page, day, mode])
   // Live updates via SSE (replaces the 20s poll). The current filters/page flow to the stream so the
   // pushed page matches what's on screen; the REST load stays as the fallback.
-  useStream('journal', { q: f.q, side: f.side, view, sort, page, day }, setData, { fallback: load })
+  useStream('journal', { q: f.q, side: f.side, view, sort, page, day, mode }, setData, { fallback: load })
 
   // Blink rows that just appeared on this same day/view/sort/filter (e.g. a fresh signal from the poll).
   const hot = useNewRowHighlight(data && data.items,
@@ -56,7 +59,8 @@ export default function Journal() {
   return (
     <div className="panel">
       <div className="panel-h"><h2>Daily journal</h2>
-        <span className="hint">Every opportunity the radar flagged — and the ones you acted on</span></div>
+        <span className="hint">Every opportunity the radar flagged — and the ones you traded
+          {data.book ? ` (${BOOK[data.book] || data.book})` : ''}</span></div>
       <div className="panel-b">
         <div className="filterbar">
           <Select value={view} onChange={v => { setPage(1); setView(v) }} options={viewOpts} width={160} />
@@ -91,11 +95,15 @@ export default function Journal() {
                       <td className="sym-cell">{(s.symbol || '').split(':').pop().replace('-EQ', '')}</td>
                       <td><span className={'chip via-' + (s.via || 'ORB')}>{s.via || 'ORB'}</span></td>
                       <td><span className={'chip ' + (s.side === 'LONG' ? 'CONFIRMED' : 'WATCH')}>{label(s.side)}</span></td>
-                      <td><Chip state={s.state} prov={s.provisional} /></td>
+                      <td><Chip state={s.state} prov={s.provisional} />
+                        {s.outcome === 'withdrawn' && <span className="chip WATCH" style={{ marginLeft: 6 }}
+                          title="This retest was announced on a live candle and then withdrawn: the official candle did not confirm it.">Retest withdrawn</span>}
+                        {s.outcome === 'retracted' && <span className="chip WATCH" style={{ marginLeft: 6 }}
+                          title="This signal was announced on a live candle and then retracted: the official candle did not confirm it.">Retracted</span>}</td>
                       <td className="num">{s.score}</td>
                       <td className="num">{s.entry || '—'} / {s.stop || '—'} / {s.target || '—'}</td>
                       <td className="num">{s.net_rr || '—'}</td>
-                      <td>{s.acted ? <span className="chip CONFIRMED">traded</span> : <span className="chip">—</span>}</td>
+                      <td>{s.acted ? <span className="chip CONFIRMED" title={`An order on this side filled that day (${BOOK[data.book] || 'this book'}).`}>traded</span> : <span className="chip">—</span>}</td>
                       <td className="num">
                         <div className="row" style={{ gap: 8, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
                           <button className="btn" onClick={() => { track('chart_opened', { source: 'journal' }); setChartFor(s) }}>Chart</button>

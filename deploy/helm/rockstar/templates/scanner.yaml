@@ -56,6 +56,9 @@ spec:
             # stops running it (exactly one instance). Default (flag off) = unchanged, scanner runs it.
             - { name: RADAR_ORDER_ENGINE, value: {{ if .Values.orderEngine.enabled }}"0"{{ else }}"1"{{ end }} }
             # SCANNER_HOST intentionally unset -> runs scanners locally and serves /internal
+            {{- if and .Values.openaiConversions.enabled (not .Values.orderEngine.enabled) }}
+            {{- include "rockstar.openaiEnv" . | nindent 12 }}
+            {{- end }}
             {{- if .Values.tickCapture.enabled }}
             # P1 (Scanner Architecture v2): capture raw ticks to the append-only log on the PVC
             # (/app/data/tickstore). Non-blocking + best-effort — cannot affect the live engine.

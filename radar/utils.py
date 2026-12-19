@@ -89,7 +89,28 @@ _HOLIDAYS = {
     '2026-10-02': 'Mahatma Gandhi Jayanti', '2026-10-20': 'Dussehra',
     '2026-11-10': 'Diwali-Balipratipada', '2026-11-24': 'Prakash Gurpurb Sri Guru Nanak Dev',
     '2026-12-25': 'Christmas',
+    # 2027: NSE has NOT published its official list yet. Only the fixed national holiday is entered; the
+    # year stays out of _HOLIDAY_YEARS_COMPLETE so the gap is shown (pipeline health) and logged daily.
+    '2027-01-26': 'Republic Day',
 }
+# Years whose OFFICIAL NSE list is fully entered above. Add a year here only after loading its list.
+_HOLIDAY_YEARS_COMPLETE = {2026}
+
+
+def holiday_table_complete(year: int) -> bool:
+    """True only when the official NSE holiday list for `year` is loaded. False means a weekday closure in
+    that year may be unknown to the platform (it would start scanners and treat the day as a session)."""
+    return int(year) in _HOLIDAY_YEARS_COMPLETE
+
+
+def holiday_table_gap(day: date | None = None, ahead_days: int = 7) -> int | None:
+    """The first year, among `day` (default today IST) and the next `ahead_days` days, whose official holiday
+    list is not loaded - or None when the calendar is complete for that window."""
+    d = day or now_ist().date()
+    for y in sorted({d.year, (d + timedelta(days=ahead_days)).year}):
+        if not holiday_table_complete(y):
+            return y
+    return None
 
 
 def special_session(day: date | None = None) -> dict | None:
@@ -157,11 +178,21 @@ def read_env(path: Path | None = None) -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('\"').strip("'"))
 
 
-def previous_weekday(day: date) -> date:
+def previous_market_day(day: date) -> date:
+    """The last trading session strictly before `day`: skips weekends AND NSE holidays (a special session
+    such as Muhurat counts as a session)."""
     t = day - timedelta(days=1)
-    while t.weekday() >= 5:
+    for _ in range(30):
+        if is_market_day(t):
+            break
         t -= timedelta(days=1)
     return t
+
+
+def previous_weekday(day: date) -> date:
+    """Kept under its old name: the previous SESSION (it used to step over weekends only, so the day after
+    a holiday pointed at a day with no market)."""
+    return previous_market_day(day)
 
 
 def safe_float(x, default=0.0) -> float:

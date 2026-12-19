@@ -24,6 +24,30 @@ publicBaseUrl: ""       # https://<domain>
 supportBot:
   enabled: true   # vault secrets rockstar-radar-support-telegram-{bot-token,chat-id} created 2026-11-30
 
+# OpenAI Ads Conversions API (server/openai_conversions.py): forwards sign-up, first broker connection, daily broker
+# login and the first paper / first live trade that actually OPENS, server-side. OFF by default. Full steps:
+# docs/OPENAI_CONVERSIONS.md. In short:
+#   1. Create OCI Vault secrets  rockstar-radar-openai-conversions-api-key  and  rockstar-radar-openai-pixel-id
+#      (run deploy/scripts/put-secrets.sh - it prompts with hidden input; never paste them anywhere else).
+#   2. Set enabled=true (validateOnly=true first: OpenAI validates every event and stores nothing).
+#      The env goes ONLY on the pods that emit events: web + the order-engine Deployment (or the scanner, when
+#      orderEngine.enabled=false). Sim-worker never. Flipping enabled or validateOnly changes those pod templates, so
+#      merge + deploy that change OFF-MARKET, with deploy_scanner=true (moves the order engine onto the build that has
+#      the code; a routine deploy keeps it on its pinned image and would only restart it with the new env).
+#   3. Check from a pod: kubectl -n rockstar-radar exec deploy/web -- python -m server.openai_conversions check
+#   4. Set validateOnly=false and deploy again (off-market, same way) to start recording conversions.
+openaiConversions:
+  enabled: false
+  validateOnly: true
+
+# Search-engine site-verification <meta> tags on the app shell (server/main.py). Prefer the DNS TXT route, which
+# needs none of this (docs/SEARCH_INDEXING.md). If you use the meta-tag route, keep the codes OUT of the repo: set
+# the GitHub repo variables SITE_VERIFICATION_GOOGLE / _BING / _YANDEX; the deploy workflow passes them in here.
+siteVerification:
+  google: ""    # google-site-verification
+  bing: ""      # msvalidate.01
+  yandex: ""    # yandex-verification
+
 # Shared Valkey (Redis-compatible) for the cross-pod FYERS rate governor + funds cache (broker_orders).
 # When enabled, commonEnv injects VALKEY_URL into every pod; when disabled (or Valkey unreachable), the
 # broker layer falls back to a per-pod in-process limiter, so trading is never blocked on this cache.

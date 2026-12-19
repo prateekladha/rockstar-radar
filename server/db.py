@@ -60,15 +60,45 @@ class DecimalSafeJSON(TypeDecorator):
         return _decimals_to_float(value)
 
 
+def oracle_connect_args(dsn: str) -> dict:
+    """python-oracledb connect parameters. Without them a dead network path can hang a call for minutes:
+    tcp_connect_timeout (seconds, driver default 20) bounds establishing a connection; expire_time (minutes)
+    turns on TCP keepalive probes so a silently dropped connection is noticed."""
+    return {'dsn': dsn,
+            'tcp_connect_timeout': float(os.environ.get('DB_TCP_CONNECT_TIMEOUT_S') or 10),
+            'expire_time': int(os.environ.get('DB_EXPIRE_TIME_MIN') or 1)}
+
+
+def _oracle_on_connect(dbapi_conn, _record) -> None:
+    """Every new Oracle connection gets a per-ROUND-TRIP limit (python-oracledb Connection.call_timeout, ms;
+    DPI-1067 when hit). Generous on purpose - one round trip of a legitimate long query (a report, a
+    migration) is well under it; it only cuts a call that is hung on a dead network path. The order-engine
+    lease uses a much shorter limit of its own (order_engine._call_timeout). 0 disables."""
+    try:
+        dbapi_conn.call_timeout = int(os.environ.get('DB_CALL_TIMEOUT_MS') or 120000)
+    except Exception:
+        pass
+
+
+def _oracle_on_checkout(dbapi_conn, _record, _proxy) -> None:
+    """Every checkout starts at the normal per-round-trip limit, whatever an earlier user of the pooled
+    connection set (backstop for order_engine._call_timeout, which restores it while still holding it)."""
+    _oracle_on_connect(dbapi_conn, _record)
+
+
 def _build_engine():
     dsn = os.environ.get('DB_DSN')  # Oracle ADB TLS connect string (set on OKE; see deploy/helm)
     if dsn:
         url = URL.create('oracle+oracledb',
                          username=os.environ.get('DB_USER', 'ROCKSTAR_APP'),
                          password=os.environ.get('DB_APP_PASSWORD', ''))
-        return create_engine(url, connect_args={'dsn': dsn}, pool_pre_ping=True,
-                             pool_size=5, max_overflow=5, pool_recycle=1800, future=True,
-                             json_serializer=_json_serializer)
+        eng = create_engine(url, connect_args=oracle_connect_args(dsn), pool_pre_ping=True,
+                            pool_size=5, max_overflow=5, pool_recycle=1800, future=True,
+                            json_serializer=_json_serializer)
+        from sqlalchemy import event
+        event.listen(eng, 'connect', _oracle_on_connect)
+        event.listen(eng, 'checkout', _oracle_on_checkout)
+        return eng
     db_url = os.environ.get('DATABASE_URL', f'sqlite:///{ROOT / "data" / "radar.db"}')
     connect_args = {'check_same_thread': False} if db_url.startswith('sqlite') else {}
     return create_engine(db_url, connect_args=connect_args, pool_pre_ping=True, future=True,
@@ -118,6 +148,8 @@ _ADDED_COLUMNS = {
         'user_fills_absorbed': 'INTEGER',    # one book: user exit fills already reflected in the row (NULL = not counted)
         'fyers_merged': 'INTEGER DEFAULT 0', # one book: FYERS-placed shares were merged into this row
         'past_order_ids': 'TEXT',            # every broker order id ever attached to the row (reports)
+        'booked_order_ids': 'TEXT',          # broker order ids whose fills are already booked on the row
+        'price_flags': 'VARCHAR(16)',        # one book: how the row's entry / outside-exit prices were worked out
         'stop_sent_at': 'TIMESTAMP',
         'target_sent_at': 'TIMESTAMP',
         "order_type": "VARCHAR(8) DEFAULT 'limit'",
@@ -138,6 +170,9 @@ _ADDED_COLUMNS = {
     'alert_configs': {
         'smc_alerts_enabled': 'INTEGER DEFAULT 0',
         'smc_min_score': 'INTEGER DEFAULT 70',
+    },
+    'swing_orders': {
+        'tag': 'VARCHAR(32)',          # the current attempt's FYERS orderTag (NULL = sw<id>)
     },
     'sim_runs': {
         'heartbeat_at': 'TIMESTAMP',   # liveness for the orphaned-run reconciler

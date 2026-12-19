@@ -280,7 +280,10 @@ function DayStory({ symbol }) {
   if (!s) return null
   return (
     <div className="daystory">
-      <div className="ds-h">Today's decisions</div>
+      <div className="ds-h" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+        <span>Today's decisions</span>
+        <a href={'/stock?symbol=' + encodeURIComponent(s.symbol)} style={{ textTransform: 'none', letterSpacing: 0, fontSize: 12 }}>Full story →</a>
+      </div>
       {s.verdicts.length ? s.verdicts.map((v, k) => (
         <div key={k} className="ds-row"><b>{v.strategy} {label(v.side)}:</b> {v.reason}</div>
       )) : <div className="faint" style={{ fontSize: 12 }}>The auto-trader has not judged this stock today.</div>}

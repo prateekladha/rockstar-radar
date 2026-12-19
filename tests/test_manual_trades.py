@@ -6,6 +6,7 @@
   * funds are read on demand only, and an account event (order socket) makes the next read fresh (debounced).
 Against the scriptable fake broker and a real SQLite session, like tests/test_live_e2e.py."""
 import unittest
+from tests.session_clock import in_session, pin_in_session   # Confirm of an ORB ticket: inside the session
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
@@ -35,7 +36,7 @@ class ManualTradesTest(unittest.TestCase):
         self.fy.auto_fill_market = False
         bo._GOVS.clear(); bo._BREAKERS.clear(); bo._FUNDS_CACHE.clear(); bo._PNL_CACHE.clear()
         bo._FUNDS_EVENT_AT.clear()
-        oe._ALERTED.clear(); oe._TRUE_PRICED.clear(); oe._STOP_LEG_REJECTS.clear(); oe._ENTRY_COOLDOWN.clear(); oe._STOP_PLACE_REFUSALS.clear()
+        oe._ALERTED.clear(); oe._TRUE_PRICED.clear(); oe._STOP_LEG_REJECTS.clear(); oe._STOP_REJECT_AT.clear(); oe._STOP_WORKING_SINCE.clear(); oe._SOCKET_OCO.clear(); oe._FLAT_WAITS.clear(); oe._HAND_STOP_ROWS.clear(); oe._ENTRY_COOLDOWN.clear(); oe._STOP_PLACE_REFUSALS.clear()
         oe._EXIT_REFUSED.clear(); oe._OWN_CANCELS.clear(); oe._SWEEP_DIRTY.clear()
         own = Mock(app_id='A', token_enc=b'x')
         self._patches = [
@@ -246,7 +247,8 @@ class ManualTradesTest(unittest.TestCase):
             self.sync()
         self.assertEqual(self.fy.net(X), 0)
 
-    def test_semi_confirm_refuses_and_cancels_a_stock_held_manually(self):
+    @in_session                         # an ORB Confirm after 14:30 is refused by design; this test is about held stock
+    def test_semi_confirm_refuses_and_cancels_a_stock_held_manually(self, _clock):
         import asyncio, json
         from server.routers import trading
         self.fy.manual(Y, BUY, 20, 100.0)
@@ -541,6 +543,19 @@ class ReviewFollowUpTest(ManualTradesTest):
             self.sync(); self.sync()
         r = self.row(o)
         self.assertEqual(r.booked_qty, 5)
+        # Since audit L-A7 (2026-12-18) each part close is priced from the user's own sell fills (2 @ 101, then 3 @ 102)
+        # when they are exactly the shares gone - no longer the last price
+        self.assertAlmostEqual(r.booked_pnl, 2 * 1.0 + 3 * 2.0, places=6)
+        self.assertNotIn('approximate', r.note)
+
+    def test_a_part_close_that_the_fills_cannot_prove_is_priced_approximately_and_says_so(self):
+        o = self.open_app_long(qty=10)
+        with patch('server.notifications.notify_trade_alert'):
+            self.fy.manual(X, BUY, 4, 99.0); self.fy.manual(X, SELL, 4, 99.5)    # a hand round trip on no row
+            self.fy.manual(X, SELL, 2, 101.0); bo._PNL_CACHE.clear()
+            self.sync(); self.sync()
+        r = self.row(o)
+        self.assertEqual(r.booked_qty, 2)
         self.assertIn('approximate', r.note)
 
 

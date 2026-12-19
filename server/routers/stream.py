@@ -65,7 +65,7 @@ def _snapshot(channel: str, user_id: int, params: dict) -> dict:
             return journal(user=u, db=db, day=params.get('day', ''), q=params.get('q', ''),
                            side=params.get('side', ''), view=params.get('view', 'all'),
                            sort=params.get('sort', 'time'), page=int(params.get('page') or 1),
-                           page_size=int(params.get('page_size') or 25))
+                           page_size=int(params.get('page_size') or 25), mode=params.get('mode', ''))
         return {'error': f'unknown channel: {channel}'}
     finally:
         db.close()
