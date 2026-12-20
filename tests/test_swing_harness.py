@@ -77,8 +77,8 @@ class SwingHarness(unittest.TestCase):
         self.prices = {s: {r[0]: (r[1], r[4]) for r in rows} for s, rows in self.bars.items()}
         # ---- the fake broker accounts -----------------------------------------------------------------------------
         tag = uuid.uuid4().hex[:6]                      # own app ids: no shared pacer / breaker with other tests
-        self.app = {'auto': f'APPA{tag}-100', 'semi': f'APPS{tag}-100', 'off': f'APPO{tag}-100',
-                    'man': f'APPM{tag}-100'}
+        self.app = {'auto': f'APPA{tag}-200', 'semi': f'APPS{tag}-200', 'off': f'APPO{tag}-200',
+                    'man': f'APPM{tag}-200'}
         self.fy = {self.app['auto']: FakeFyers(self.prices, 1_000_000, ddpi=True, t1_style='qty_t1'),
                    self.app['semi']: FakeFyers(self.prices, 1_000_000, ddpi=False, t1_style='quantity'),
                    self.app['off']: FakeFyers(self.prices, 1_000_000),

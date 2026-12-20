@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import re
 import time
 import threading
 from collections import deque
@@ -515,12 +516,32 @@ def _tick(p: float, symbol: str | None = None) -> float:
     return float(steps * t)
 
 
+def app_kind(app_id: str | None) -> str | None:
+    """What a FYERS App ID may do, from its type suffix: 'trading' (-200, the only type FYERS accepts orders from) or
+    'data' (any other type: quotes, history, positions - never orders). None when there is no readable suffix.
+    FYERS: fyers.in/api-docs/v3/getting-started/guides/troubleshooting-guide ("Only App Type 200 supports order
+    placement") and .../create-an-app/individual-app."""
+    m = re.search(r'-(\d+)$', (app_id or '').strip())
+    return None if m is None else ('trading' if m.group(1) == '200' else 'data')
+
+
+DATA_APP_ERROR = ('Your FYERS app is data-only and cannot place orders. Connect your FYERS trading app '
+                  '(App ID ending in -200) on the Broker page.')
+
+
+def _refuse_data_app(app_id: str) -> None:
+    """Said here, before anything is sent: FYERS would reject it with a message that does not name the cause."""
+    if app_kind(app_id) == 'data':
+        raise OrderError(DATA_APP_ERROR)
+
+
 def place_live_order(app_id: str, access_token: str, *, symbol: str, side: str, qty: int,
                      entry: float, stop: float | None, target: float | None,
                      order_type: str = 'limit', bracket: bool = True, order_tag: str | None = None) -> str:
     """Place an INTRADAY entry order on FYERS. With bracket=True it also sends FYERS SL/target OFFSETS
     (legacy, unverified on v3). With bracket=False it places a PLAIN entry and the caller manages the
     protective stop/target as separate real orders (B1 — the reliable path). Returns the broker order id."""
+    _refuse_data_app(app_id)
     data = {
         'symbol': symbol,
         'qty': int(qty),
@@ -566,6 +587,7 @@ def place_delivery_order(app_id: str, access_token: str, *, symbol: str, side: s
         raise OrderError(f'bad side {side!r}')
     if int(qty) < 1:
         raise OrderError('quantity must be at least 1')
+    _refuse_data_app(app_id)
     data = {
         'symbol': symbol,
         'qty': int(qty),

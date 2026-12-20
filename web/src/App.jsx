@@ -14,6 +14,7 @@ import Watchlist from './Watchlist.jsx'
 import Trades from './Trades.jsx'
 import AutoTrade from './AutoTrade.jsx'
 import Brokers from './Brokers.jsx'
+import { FyersAppCheck, FyersAppPicker } from './FyersApp.jsx'
 import Alerts from './Alerts.jsx'
 import Insights from './Insights.jsx'
 import Journal from './Journal.jsx'
@@ -270,6 +271,8 @@ function Onboarding({ onDone }) {
   const [platforms, setPlatforms] = useState([])
   const [callback, setCallback] = useState('')
   const [copied, setCopied] = useState(false)
+  const [serverIp, setServerIp] = useState('')
+  const [forLive, setForLive] = useState(false)   // which FYERS app the steps are shown for
   const [b, setB] = useState({ platform: 'fyers', app_id: '', secret: '' })
   const [manual, setManual] = useState(false)
   const [redirect, setRedirect] = useState('')
@@ -281,6 +284,7 @@ function Onboarding({ onDone }) {
     api('/api/brokers').then(d => {
       setPlatforms(d.platforms || [])
       setCallback(d.callback_uri || '')
+      setServerIp(d.server_ip || '')
       const avail = (d.platforms || []).find(p => p.status === 'available')
       if (avail) setB(x => ({ ...x, platform: avail.id }))
     }).catch(() => {})
@@ -323,7 +327,7 @@ function Onboarding({ onDone }) {
 
   return (
     <div className="login">
-      <div className="card" style={{ maxWidth: 440 }}>
+      <div className="card" style={{ maxWidth: step === 1 ? 440 : 560 }}>
         <div className="mark">{step === 1 ? '👋' : '🔗'}</div>
         <h1>{step === 1 ? 'Welcome' : 'Connect your broker'}</h1>
         <p>{step === 1 ? "Let's set up your profile." : 'Connect a broker so the radar can load live market data. You can also do this later.'}</p>
@@ -342,7 +346,9 @@ function Onboarding({ onDone }) {
             <div className="field"><label>Platform</label>
               <Select value={b.platform} onChange={v => setB({ ...b, platform: v })} width={'100%'}
                 options={platforms.map(p => ({ value: p.id, label: p.label, disabled: p.status !== 'available' }))} /></div>
-            <div className="field"><label>App ID</label><input value={b.app_id} onChange={e => setB({ ...b, app_id: e.target.value })} placeholder="e.g. ABCD1234-100" /></div>
+            {isOauth && <FyersAppPicker live={forLive} setLive={setForLive} ip={serverIp} callback={callback} />}
+            <div className="field"><label>App ID</label><input value={b.app_id} onChange={e => setB({ ...b, app_id: e.target.value })} placeholder={forLive ? 'e.g. ABCD1234-200' : 'e.g. ABCD1234-100'} />
+              {isOauth && <FyersAppCheck live={forLive} appId={b.app_id} />}</div>
             <div className="field"><label>Secret</label><input type="password" value={b.secret} onChange={e => setB({ ...b, secret: e.target.value })} autoComplete="off" placeholder="API secret" /></div>
 
             {isOauth && (
@@ -355,7 +361,7 @@ function Onboarding({ onDone }) {
             )}
 
             {!manual ? (
-              callback && (
+              callback && !isOauth && (
                 <div className="field"><label>Redirect URL — add this to your {metaLabel} app</label>
                   <div className="copyfield"><code>{callback}</code>
                     <button type="button" className="btn" onClick={copyCallback}>{copied ? 'Copied' : 'Copy'}</button></div>

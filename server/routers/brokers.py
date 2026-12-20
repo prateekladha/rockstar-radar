@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from datetime import datetime, timezone
 
 from ..auth import current_user, require_user
+from ..broker_orders import app_kind
 from ..broker_tokens import exchange_code
 from ..crypto import decrypt, encrypt
 from ..db import get_db
@@ -31,8 +32,8 @@ router = APIRouter(prefix='/api/brokers', tags=['brokers'])
 # The platform catalog. "available" = integrated now; "coming_soon" = on the roadmap.
 PLATFORMS = [
     {'id': 'fyers', 'label': 'FYERS', 'status': 'available', 'oauth': True,
-     'help': 'Create an API app at myapi.fyers.in, paste its App ID and Secret, then register the '
-             'redirect URL shown below in that app. Click Connect to log in to FYERS.'},
+     'help': 'Set up an API app in the FYERS API dashboard with the redirect URL shown here, then paste its '
+             'App ID and Secret. Live orders need your FYERS trading app; signals and paper trading do not.'},
     # Not fully integrated yet — surfaced as "coming soon" so users don't try to connect it.
     {'id': 'zerodha', 'label': 'Zerodha Kite', 'status': 'coming_soon'},
     {'id': 'upstox', 'label': 'Upstox', 'status': 'coming_soon'},
@@ -53,6 +54,12 @@ def _base_url(request: Request) -> str:
     if env:
         return env
     return str(request.base_url).rstrip('/')
+
+
+def _server_ip() -> str | None:
+    """The address our requests to FYERS come from. FYERS accepts orders only from the static IP registered in the
+    user's trading app, so the user has to enter exactly this one (Helm `brokerEgressIp`, the cluster's NAT address)."""
+    return os.environ.get('BROKER_EGRESS_IP', '').strip() or None
 
 
 def _callback_uri(request: Request) -> str:
@@ -128,12 +135,16 @@ def get_broker(request: Request, user: User = Depends(require_user), db: Session
     return {
         'platforms': PLATFORMS,
         'callback_uri': callback,
+        'server_ip': _server_ip(),
+        'trading_mode': user.trading_mode or 'paper',
+        'is_admin': user.role == 'admin',          # may open the Team page (the Paper / Live switch)
         'active': None if c is None else {
             'platform': c.broker, 'app_id': c.app_id, 'redirect_uri': redirect,
             'status': c.status, 'has_secret': bool(c.secret_enc), 'has_token': bool(c.token_enc),
             'oauth': c.broker in _OAUTH,
             # auto = the broker redirects back to us (we capture silently); otherwise manual hand-off.
             'auto': redirect == callback,
+            'app_kind': app_kind(c.app_id) if c.broker == 'fyers' else None,   # 'trading' | 'data' | None
             # SEBI mandates a fresh login each trading day — fresh_today = logged in today (IST).
             'fresh_today': _token_fresh_today(c),
             'token_refreshed_at': c.token_refreshed_at.isoformat() if c.token_refreshed_at else None,
@@ -215,7 +226,9 @@ async def test_broker(request: Request, user: User = Depends(require_user),
             data = FyersAdapter({}).request('quotes', {'symbols': 'NSE:SBIN-EQ'})
             ok = any(x.get('s') == 'ok' for x in data.get('d', []))
             if ok:
-                return {'ok': True, 'message': 'Live market data is reachable — you are connected.'}
+                more = (' This is a non-trading app: signals and paper trading work, live orders do not.'
+                        if app_kind(c.app_id) == 'data' else '')
+                return {'ok': True, 'message': 'Live market data is reachable — you are connected.' + more}
             return {'ok': False, 'need_login': True,
                     'message': 'Quote check failed — your broker session looks expired. '
                                'Click "Log in for today" to reconnect.'}

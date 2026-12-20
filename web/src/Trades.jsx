@@ -134,6 +134,7 @@ export default function Trades() {
   }
   loadOrdersRef.current = loadOrders
   const [awaitMsg, setAwaitMsg] = useState('')   // stale-ticket / funds / cap errors from confirm
+  const [placedMsg, setPlacedMsg] = useState('') // placed, but with a smaller quantity than the ticket showed
   const loadAwaiting = async () => {
     try {
       const r = await api('/api/orders?' + new URLSearchParams({ status: 'awaiting', mode, page_size: 50 }))
@@ -177,7 +178,12 @@ export default function Trades() {
   const cancel = async (id) => { await api(`/api/orders/${id}/cancel`, { method: 'POST' }); refreshLive(); loadOrders() }
   // Semi mode: the engine prepared these (awaiting); the user fires or drops them.
   const confirmOrder = async (id) => {
-    try { setAwaitMsg(''); await api(`/api/orders/${id}/confirm`, { method: 'POST' }); loadAwaiting(); refreshLive(); loadOrders() }
+    try {
+      setAwaitMsg(''); setPlacedMsg('')
+      const r = await api(`/api/orders/${id}/confirm`, { method: 'POST' })
+      if (r && r.notice) setPlacedMsg(r.notice)
+      loadAwaiting(); refreshLive(); loadOrders()
+    }
     catch (e) { setAwaitMsg(e.message || 'Could not confirm'); loadAwaiting() }
   }
   const skipOrder = async (id) => {
@@ -346,6 +352,11 @@ export default function Trades() {
         </div>
       )}
 
+      {placedMsg && (
+        <div className="banner toast" style={{ marginBottom: 12, display: 'flex', gap: 10, alignItems: 'center' }}>
+          <span style={{ flex: 1, minWidth: 0 }}>{placedMsg}</span>
+          <button className="btn" onClick={() => setPlacedMsg('')}>OK</button>
+        </div>)}
       {awaiting.length > 0 && (
         <div className="panel" style={{ marginBottom: 16 }}>
           <div className="panel-h"><h2>Awaiting your confirmation</h2>
@@ -355,7 +366,8 @@ export default function Trades() {
             <div className="banner warn" style={{ margin: '0 0 12px' }}>
               <b>A ticket marked MKT is sent as a market order.</b> It fills at the price available at that moment (see{' '}
               <b>CMP</b>), which can differ from the <b>Entry</b> shown — and your risk in rupees changes with the fill.
-              To choose your own price, edit <b>Entry</b>: the ticket becomes a <b>limit order (LMT)</b> that Confirm
+              On an <b>SMC</b> ticket you have not edited, Confirm lowers the quantity if needed to keep that risk within
+              your limit. To choose your own price, edit <b>Entry</b>: the ticket becomes a <b>limit order (LMT)</b> that Confirm
               places at FYERS at that price; it fills there or better, or waits in Working orders until it does (cancel
               it there if the trade no longer makes sense). <b>ORB tickets</b> are always <b>LMT</b> at the opening-range
               edge and cannot be switched to a market order: the order waits there for the price to come back; it is

@@ -20,6 +20,11 @@
     "a": "Paper trading follows the real market feed but fills are simulated: no money moves, and brokerage, taxes and slippage are modelled as estimates. The practice simulation plays a synthetic, speeded-up session so you can learn the screens at any time, without a broker; it is always paper. Live trading sends real orders to your own FYERS account. New accounts start in paper; the admin of your team switches a member to live on the Team page. Paper, simulation and live records are kept separate. Paper results are an estimate and usually differ from live fills."
   },
   {
+    "id": "fyers-app",
+    "q": "Which FYERS app do I need for live orders?",
+    "a": "FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have Rockstar Radar's server IP address, shown on the Broker page, set as its primary IP. FYERS registers an IP address to one user only, except for a spouse, dependent parents and dependent children after a signed declaration, so live orders through Rockstar Radar are not possible for every account."
+  },
+  {
     "id": "exec",
     "q": "What are Manual, Semi and Auto?",
     "a": "You choose one per strategy on My settings. Manual: the radar shows signals only and you place any order yourself. Semi: the app prepares the order (quantity, entry and stop-loss) and it waits under \"Awaiting your confirmation\" on the Trades page; nothing is sent until you tap Confirm, and you can Skip it. Auto: the app places the order for you, inside your risk per trade, your limit on open positions, the daily loss limit and the session times. An ORB trade has no target order: it exits at its stop, on an opposite-side signal for the same stock, or at square-off, and the target on an ORB ticket only qualifies the signal through reward-to-risk. SMC stays on Manual unless you choose otherwise."

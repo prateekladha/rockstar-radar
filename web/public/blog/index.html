@@ -138,13 +138,19 @@
     .risk { color:var(--muted); font-size:13.5px; margin-top:22px; }
     .disc { margin-top:10px; }
   </style>
+  <link rel="stylesheet" href="/guides.css" />
 </head>
 <body>
-  <nav class="nav">
-    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
-    <span class="spring"></span>
-    <a class="btn primary" href="/login">Sign in</a>
-  </nav>
+  <header class="site-nav">
+    <a class="site-brand" href="/"><span class="site-mark">⚡</span><b>Rockstar&nbsp;Radar</b><span class="site-sub">NSE intraday</span></a>
+    <span class="site-sp"></span>
+    <a class="site-link" href="/#how">How it works</a>
+    <a class="site-link" href="/#features">Features</a>
+    <a class="site-link" href="/#compare">Why it's different</a>
+    <a class="site-link" href="/#faq">FAQ</a>
+    <a class="site-link on" href="/blog">Guides</a>
+    <a class="site-btn" href="/login">Sign in</a>
+  </header>
   <main>
     <h1>Guides &amp; how-tos</h1>
     <p class="lede">Getting started and trading the NSE intraday with Rockstar Radar.</p>
@@ -158,7 +164,7 @@
     <a class="post" href="/blog/how-to-connect-fyers">
       <span class="tag">Getting started · ~5 min</span>
       <h2>How to connect your FYERS account to Rockstar Radar</h2>
-      <p>Create a FYERS API app, copy the App ID and Secret, set the redirect URL, and log in — a step-by-step guide for first-time users, with troubleshooting and FAQs.</p>
+      <p>Which FYERS app you need (trading or non-trading), the IP address live orders require, the redirect URL and the daily login, with troubleshooting and FAQs.</p>
     </a>
 
     <a class="post" href="/blog/how-the-orb-radar-works">
@@ -200,12 +206,10 @@
     <p class="risk"><strong>Risk note.</strong> Intraday trading can lose money. These guides describe how the
     software works; they are not investment advice and promise no result.</p>
   </main>
-  <footer>
-    <div>⚡ Rockstar Radar · <a href="/">Home</a></div>
-    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
-    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
-    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other
-    company named on this page; their names are trademarks of their owners.</div>
+  <footer class="site-foot">
+    <span class="site-fbrand"><span class="site-mark sm">⚡</span>Rockstar Radar — NSE intraday</span>
+    <span class="site-disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other company named here; their names are trademarks of their owners.</span>
+    <span class="site-flinks"><a href="/blog">Guides</a><a href="/blog/how-to-connect-fyers">Connect FYERS</a><a href="/#faq">FAQ</a></span>
   </footer>
 </body>
 </html>

@@ -77,7 +77,10 @@ for people who want to design their own strategies, or for users of other broker
 - Paper (default for new accounts): real market feed, simulated fills, modelled charges and slippage.
   Results are estimates and usually differ from live.
 - Practice simulation: a synthetic, speeded-up session; no broker needed; always paper.
-- Live: real orders in the user's own FYERS account. A team admin switches a member to live.
+- Live: real orders in the user's own FYERS account. A team admin switches a member to live. It needs the
+  user's FYERS trading app (App ID ending in -200) with Rockstar Radar's server IP registered; a FYERS
+  non-trading app gives data only. FYERS allows an IP for one user (and approved immediate family), so
+  live orders are not possible for every account.
 - Manual / Semi / Auto: chosen per strategy. In Semi, an order (quantity, entry, stop-loss; a target
   only for SMC) waits under "Awaiting your confirmation". Confirm re-checks that the signal still stands
   and that the account limits allow it; in live mode it also checks today's broker login, that price
@@ -137,6 +140,13 @@ session so you can learn the screens at any time, without a broker; it is always
 sends real orders to your own FYERS account. New accounts start in paper; the admin of your team
 switches a member to live on the Team page. Paper, simulation and live records are kept separate.
 Paper results are an estimate and usually differ from live fills.
+
+### Which FYERS app do I need for live orders?
+FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and
+paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have
+Rockstar Radar's server IP address, shown on the Broker page, set as its primary IP. FYERS registers
+an IP address to one user only, except for a spouse, dependent parents and dependent children after
+a signed declaration, so live orders through Rockstar Radar are not possible for every account.
 
 ### What are Manual, Semi and Auto?
 You choose one per strategy on My settings. Manual: the radar shows signals only and you place any

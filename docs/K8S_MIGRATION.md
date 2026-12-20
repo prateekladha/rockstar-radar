@@ -194,7 +194,7 @@ Rockstar **reuses** both — K8s and Oracle ADB are multi-tenant:
 
 ### Facts (this environment)
 - Shared cluster LB IP: **130.210.124.37** → Rockstar test domain **`rockstar.130.210.124.37.sslip.io`**.
-- Scanner egress (whitelist in FYERS): dt-selfcare NAT IP **`130.210.89.65`**.
+- Scanner egress (whitelist in FYERS): dt-selfcare NAT IP **`<NAT egress IP>`**.
 - Node group for the vault grant: **`dt-selfcare-nodes`**; shared compartment: `dt-selfcare`.
 - Capacity: the pool had **one 2-OCPU/16GB node at 87% CPU requests** → **add a 2nd node** before deploy.
 
@@ -210,18 +210,18 @@ the first attempt and creates the 4 Vault secrets (db-dsn now resolves from the 
 2. **`terraform apply`** (this stack): destroys orphaned VCN/NAT, creates Rockstar's Vault secrets + IAM grants.
 3. **Bootstrap DB schema:** `migrate_db.py --bootstrap-user` against `dt-selfcare-adb` (needs its **admin password**).
 4. **`put-secrets.sh`** (encryption key byte-for-byte = prod; Google OAuth).
-5. **Whitelist `130.210.89.65`** in the FYERS app (keep the VM IP too).
+5. **Whitelist `<NAT egress IP>`** in the FYERS app (keep the VM IP too).
 6. **Deploy:** build+push image → OCIR; `helm upgrade --install rockstar deploy/helm/rockstar -n rockstar-radar
    --create-namespace -f deploy/helm/values-shared.yaml` (+ image/oci/email overrides); run `migrate_db.py` to copy data.
 7. **Validate** on `rockstar.130.210.124.37.sslip.io`, then the P6 DNS cutover as before.
 
-**User-only inputs:** FYERS whitelist IP `130.210.89.65`, the prod encryption key, and the `dt-selfcare-adb`
+**User-only inputs:** FYERS whitelist IP `<NAT egress IP>`, the prod encryption key, and the `dt-selfcare-adb`
 admin password (one-time, for the schema bootstrap).
 
 ### Update 2026-12-07: shared platform changes
 - **dt-selfcare's app was retired** (2026-12-06). The shared pieces Rockstar depends on stay: the
   `dt-selfcare-oke` cluster, Traefik, cert-manager, External Secrets, the NAT gateway (scanner egress IP
-  `130.210.89.65` is unchanged, so the FYERS whitelist needs no change) and `dt-selfcare-adb`.
+  `<NAT egress IP>` is unchanged, so the FYERS whitelist needs no change) and `dt-selfcare-adb`.
 - **`dt-selfcare-adb` now hosts two app schemas:** `ROCKSTAR_APP` and `AIDLC_APP` (aidlc moved off its own
   `aidlc-adb`). Rockstar's daily activity also keeps the Always-Free ADB from auto-stopping.
 - **Nodes move to Always-Free Ampere A1 (arm64).** A free A1 pool (2 OCPU / 12 GB) joined the cluster;

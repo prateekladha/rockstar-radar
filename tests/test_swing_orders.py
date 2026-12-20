@@ -1104,7 +1104,7 @@ class CncPayloadTest(unittest.TestCase):
                 sent.append(data)
                 return {'s': 'ok', 'id': '2512150001'}
         with patch.object(bo, '_model', return_value=Fy()):
-            oid = bo.place_delivery_order('APPX-100', 'tok', symbol='NSE:INFY-EQ', side='SELL', qty=3, order_tag='sw7')
+            oid = bo.place_delivery_order('APPX-200', 'tok', symbol='NSE:INFY-EQ', side='SELL', qty=3, order_tag='sw7')
         self.assertEqual(oid, '2512150001')
         self.assertEqual(sent[0], {'symbol': 'NSE:INFY-EQ', 'qty': 3, 'type': 2, 'side': -1, 'productType': 'CNC',
                                    'limitPrice': 0, 'stopPrice': 0, 'validity': 'DAY', 'disclosedQty': 0,
@@ -1116,10 +1116,10 @@ class CncPayloadTest(unittest.TestCase):
                 raise ConnectionError('reset')
         with patch.object(bo, '_model', return_value=Boom()):
             with self.assertRaises(bo.BrokerUncertain):
-                bo.place_delivery_order('APPX-101', 'tok', symbol='NSE:INFY-EQ', side='BUY', qty=1)
+                bo.place_delivery_order('APPY-200', 'tok', symbol='NSE:INFY-EQ', side='BUY', qty=1)
         self.assertEqual(len(sent), 2)                                            # sent once, never resent
         with self.assertRaises(bo.OrderError):
-            bo.place_delivery_order('APPX-102', 'tok', symbol='NSE:INFY-EQ', side='LONG', qty=1)
+            bo.place_delivery_order('APPZ-200', 'tok', symbol='NSE:INFY-EQ', side='LONG', qty=1)
 
 
 if __name__ == '__main__':

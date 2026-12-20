@@ -50,6 +50,23 @@ class PublicContentTest(unittest.TestCase):
                 except ValueError as e:                       # pragma: no cover - the failure message
                     self.fail(f'{page.name}: invalid JSON-LD: {e}')
 
+    def test_every_guide_has_the_same_header_and_footer(self):
+        seen = {'header': set(), 'footer': set()}
+        for page in sorted(BLOG.glob('*.html')):
+            html = page.read_text(encoding='utf-8')
+            self.assertIn('href="/guides.css"', html, page.name)
+            for tag, found in seen.items():
+                blocks = re.findall(rf'<{tag}\b.*?</{tag}>', html, re.S)
+                self.assertEqual(len(blocks), 1, f'{page.name}: one <{tag}>')
+                found.add(blocks[0])
+        self.assertEqual({k: len(v) for k, v in seen.items()}, {'header': 1, 'footer': 1})
+        # ... and it is the home page's: the same section links, all of which exist there
+        landing = (WEB / 'src' / 'Landing.jsx').read_text(encoding='utf-8')
+        for ref, label in re.findall(r'class="site-link[^"]*" href="([^"]+)">([^<]+)<', next(iter(seen['header']))):
+            self.assertIn(f'>{label}</a>', landing)
+            if '#' in ref:
+                self.assertIn(f'id="{ref.split("#")[1]}"', landing)
+
     def test_landing_faq_and_its_json_ld_are_the_same(self):
         faq = json.loads((WEB / 'src' / 'faq.json').read_text(encoding='utf-8'))
         self.assertEqual(len({f['id'] for f in faq}), len(faq), 'duplicate FAQ id')

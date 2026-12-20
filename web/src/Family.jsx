@@ -11,6 +11,7 @@ export default function Family() {
   const [email, setEmail] = useState('')
   const [role, setRole] = useState('trader')
   const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
   const load = async () => setData(await api('/api/family'))
   useEffect(() => { load() }, [])
   if (!data) return <div className="empty">Loading…</div>
@@ -20,13 +21,14 @@ export default function Family() {
     catch (e) { setMsg(e.message) }
   }
   const setMember = async (id, body) => {
+    setErr('')
     try {
       await api('/api/family/member/' + id, { method: 'PATCH', body })
       if (body.trading_mode) track('team_trading_mode_changed', { mode: body.trading_mode })
       if (body.role) track('team_role_changed', { role: body.role })
       load()
     }
-    catch (e) { setMsg(e.message) }
+    catch (e) { setErr(e.message) }
   }
   const changeRole = (id, r) => setMember(id, { role: r })
   const remove = async (id) => {
@@ -39,6 +41,7 @@ export default function Family() {
       <div className="panel-h"><h2>{data.household}</h2><span className="hint">{data.members.length} member(s) · one setup for the whole family/firm</span></div>
       <div className="panel-b">
         {msg && <div className="banner ok">{msg}</div>}
+        {err && <div className="banner err">{err}</div>}
         <div className="tbl-wrap" style={{ maxHeight: 'none', marginBottom: 18 }}>
           <table>
             <thead><tr><th>Member</th><th>Role</th><th>Trading</th><th>Status</th><th></th></tr></thead>

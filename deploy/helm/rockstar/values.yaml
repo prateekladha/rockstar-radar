@@ -40,6 +40,11 @@ openaiConversions:
   enabled: false
   validateOnly: true
 
+# The cluster's outgoing (NAT) IP. FYERS takes orders only from the static IP registered in a user's trading app, so the
+# Broker page shows signed-in users this one. The deploy workflow sets it from the GitHub secret BROKER_EGRESS_IP (the
+# repo and its action logs are public: keep the address out of both); empty hides it.
+brokerEgressIp: ""
+
 # Search-engine site-verification <meta> tags on the app shell (server/main.py). Prefer the DNS TXT route, which
 # needs none of this (docs/SEARCH_INDEXING.md). If you use the meta-tag route, keep the codes OUT of the repo: set
 # the GitHub repo variables SITE_VERIFICATION_GOOGLE / _BING / _YANDEX; the deploy workflow passes them in here.

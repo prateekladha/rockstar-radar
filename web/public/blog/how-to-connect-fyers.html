@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#0a0e16" />
 
   <title>How to connect your FYERS account to Rockstar Radar — Step-by-Step Guide</title>
-  <meta name="description" content="A first-timer's step-by-step guide to connecting your FYERS broker account to Rockstar Radar: create a FYERS API app at myapi.fyers.in, copy the App ID and Secret, set the redirect URL, and log in — in about 5 minutes. Includes the daily login, troubleshooting and FAQs." />
-  <meta name="keywords" content="connect FYERS API, FYERS App ID Secret, myapi.fyers.in, FYERS redirect URL, FYERS Rockstar Radar setup, NSE intraday broker API, FYERS OAuth login, intraday trading India" />
+  <meta name="description" content="A first-timer's step-by-step guide to connecting your FYERS broker account to Rockstar Radar: which FYERS app to create (trading or non-trading), the IP address live orders need, the redirect URL, the App ID and Secret, and the daily login. Includes troubleshooting and FAQs." />
+  <meta name="keywords" content="connect FYERS API, FYERS trading app, FYERS non-trading app, FYERS static IP, FYERS App ID Secret, FYERS redirect URL, FYERS Rockstar Radar setup, NSE intraday broker API, FYERS OAuth login, intraday trading India" />
   <meta name="author" content="Rockstar Radar" />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://intraday.live/blog/how-to-connect-fyers" />
@@ -39,13 +39,13 @@
       { "@type": "HowToSupply", "name": "A Rockstar Radar account (sign in with Google)" }
     ],
     "tool": [
-      { "@type": "HowToTool", "name": "FYERS API dashboard (myapi.fyers.in)" }
+      { "@type": "HowToTool", "name": "FYERS API dashboard" }
     ],
     "step": [
       {
         "@type": "HowToStep",
         "name": "Create a FYERS API app",
-        "text": "Sign in at myapi.fyers.in, open Create App, give it any name, and choose app type Web. This gives you an App ID and a Secret ID.",
+        "text": "In the FYERS API dashboard, create a non-trading app for signals and paper trading. For live orders, activate the Algo Trading App instead, with Rockstar Radar's server IP address (shown on the Broker page) as its primary IP. Either gives you an App ID and a Secret.",
         "url": "https://intraday.live/blog/how-to-connect-fyers#step-1"
       },
       {
@@ -102,7 +102,15 @@
         "name": "Is a paid FYERS API plan required?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "No. Creating an API app at myapi.fyers.in and using it for market data and your own orders is included with a FYERS account at no extra charge."
+          "text": "No. Creating an API app in the FYERS dashboard and using it for market data and your own orders is included with a FYERS account at no extra charge."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Which FYERS app do I need for live orders?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have Rockstar Radar's server IP address, shown on the Broker page, set as its primary IP. FYERS registers an IP address to one user only, except for a spouse, dependent parents and dependent children after a signed declaration, so live orders through Rockstar Radar are not possible for every account."
         }
       },
       {
@@ -213,13 +221,19 @@
     .disc { margin-top: 10px; }
     @media (max-width: 520px) { h1 { font-size: 26px; } main { padding-bottom: 48px; } }
   </style>
+  <link rel="stylesheet" href="/guides.css" />
 </head>
 <body>
-  <nav class="nav">
-    <a class="brand" href="/"><span class="mark">⚡</span><div>Rockstar&nbsp;Radar<small>NSE intraday</small></div></a>
-    <span class="spring"></span>
-    <a class="btn primary" href="/login">Sign in</a>
-  </nav>
+  <header class="site-nav">
+    <a class="site-brand" href="/"><span class="site-mark">⚡</span><b>Rockstar&nbsp;Radar</b><span class="site-sub">NSE intraday</span></a>
+    <span class="site-sp"></span>
+    <a class="site-link" href="/#how">How it works</a>
+    <a class="site-link" href="/#features">Features</a>
+    <a class="site-link" href="/#compare">Why it's different</a>
+    <a class="site-link" href="/#faq">FAQ</a>
+    <a class="site-link on" href="/blog">Guides</a>
+    <a class="site-btn" href="/login">Sign in</a>
+  </header>
 
   <main>
     <div class="crumbs"><a href="/">Home</a> › <a href="/blog">Blog</a> › Connect FYERS</div>
@@ -241,9 +255,33 @@
         (<a href="/login">sign in with Google</a> — it's free). That's it. No paid API add-on is required.
       </div>
 
+      <h2 id="which-app">First: which FYERS app do you need?</h2>
+      <p>FYERS has two kinds of API app, and only one of them may place orders.</p>
+      <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th></th><th>Non-trading app</th><th>Trading app</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Use it for</strong></td><td>Signals, paper trading, the journal</td><td>Everything, including live orders</td></tr>
+          <tr><td><strong>Can place orders</strong></td><td>No</td><td>Yes</td></tr>
+          <tr><td><strong>IP address needed</strong></td><td>No</td><td>Yes: Rockstar Radar's server address</td></tr>
+          <tr><td><strong>How many you can have</strong></td><td>Several</td><td>One per FYERS user</td></tr>
+          <tr><td><strong>App ID ends in</strong></td><td>Another number, such as <code>-100</code></td><td><code>-200</code></td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p>New users should start with a non-trading app and paper mode. You can connect the trading app later.</p>
+      <div class="callout warn">
+        <strong>Live orders are not possible for every account.</strong> Orders leave from Rockstar Radar's server, so its
+        address has to be registered in your trading app. FYERS registers an address to one user only. The exception is
+        a spouse, dependent parents and dependent children, after a signed
+        <a href="https://support.fyers.in/portal/en/kb/articles/how-to-enable-a-common-static-ip-address-for-family-members-retail-algo-regulations" target="_blank" rel="noopener nofollow">family declaration</a>.
+        If FYERS says the address is already in use, live orders will not work for you. Signals and paper trading are not
+        affected.
+      </div>
+
       <h2>The 5 steps at a glance</h2>
       <ol>
-        <li>Create a FYERS API app at <code>myapi.fyers.in</code></li>
+        <li>Create or activate your FYERS app in the API dashboard</li>
         <li>Set the redirect URL to <code>https://intraday.live/api/brokers/callback</code></li>
         <li>Paste the App ID &amp; Secret into Rockstar Radar → Broker</li>
         <li>Click <strong>Connect</strong> and log in on the FYERS page</li>
@@ -253,12 +291,22 @@
       <h2>Step-by-step</h2>
       <ol class="steps">
         <li id="step-1">
-          <h3>Create a FYERS API app</h3>
-          <p>Go to <a href="https://myapi.fyers.in/" target="_blank" rel="noopener nofollow">myapi.fyers.in</a>
-          and sign in with your FYERS credentials. Open <strong>Create App</strong>, give it any name
-          (e.g. <em>Rockstar Radar</em>), and choose app type <strong>Web</strong>. FYERS then issues two
-          values you'll use in a moment: an <strong>App ID</strong> (also called Client ID) and a
-          <strong>Secret ID</strong>.</p>
+          <h3>Create or activate your FYERS app</h3>
+          <p>Open the <a href="https://fyers.in/web/api-dashboard/user-apps" target="_blank" rel="noopener nofollow">FYERS API dashboard</a>
+          and sign in. (On FYERS Web: More → Trading tools → API Dashboard.)</p>
+          <p><strong>For signals and paper trading:</strong> click <strong>Create non-trading app</strong>, give it a name,
+          add the redirect URL from step 2, accept the terms and click <strong>Create</strong>.</p>
+          <p><strong>For live orders:</strong> under <strong>My apps</strong>, open the <strong>Algo Trading App</strong>.</p>
+          <ul>
+            <li><strong>Primary IP address:</strong> enter the address shown on Rockstar Radar's <strong>Broker</strong> page
+            when you choose "Live orders too". It is our server's address, not your own internet address. FYERS lets
+            you change it only once in 7 days, so check it before saving. The secondary IP can stay empty.</li>
+            <li><strong>Redirect URL:</strong> the one in step 2.</li>
+            <li><strong>Permissions:</strong> check that Order Placement is included.</li>
+            <li>Accept the terms and click <strong>Activate</strong>.</li>
+          </ul>
+          <p>FYERS then shows the two values you need: an <strong>App ID</strong> and a <strong>Secret</strong>. An older app
+          ending in <code>-100</code> cannot place orders; use the new App ID of the trading app.</p>
         </li>
         <li id="step-2">
           <h3>Set the redirect URL</h3>
@@ -310,8 +358,23 @@
           </tr>
           <tr>
             <td>"The broker rejected the login. Check your Secret."</td>
-            <td>Re-copy the <strong>Secret ID</strong> from <code>myapi.fyers.in</code> (no stray spaces),
+            <td>Re-copy the <strong>Secret</strong> from the FYERS API dashboard (no stray spaces),
             paste it again, and retry. The App ID and Secret must be from the same FYERS app.</td>
+          </tr>
+          <tr>
+            <td>"Your FYERS app is a non-trading (data-only) app"</td>
+            <td>Live orders need the trading app. Activate it in the FYERS API dashboard (step 1), then paste its new App ID,
+            ending in <code>-200</code>, and Secret on the Broker page and connect again.</td>
+          </tr>
+          <tr>
+            <td>Signals work, but FYERS rejects every live order</td>
+            <td>Check that the App ID ends in <code>-200</code> and that the app's primary IP is exactly the address shown on
+            the Broker page.</td>
+          </tr>
+          <tr>
+            <td>FYERS says the IP address is already mapped, or will not let you change it</td>
+            <td>An address can belong to one FYERS user (or approved immediate family) and can be changed once in 7 days. If
+            ours is already taken, live orders through Rockstar Radar are not possible on your account.</td>
           </tr>
           <tr>
             <td>Feed says "warming up" or shows no data</td>
@@ -338,7 +401,11 @@
       </details>
       <details>
         <summary>Is a paid FYERS API plan required?</summary>
-        <p>No. Creating an API app at myapi.fyers.in and using it for market data and your own orders is included with a FYERS account at no extra charge.</p>
+        <p>No. Creating an API app in the FYERS dashboard and using it for market data and your own orders is included with a FYERS account at no extra charge.</p>
+      </details>
+      <details>
+        <summary>Which FYERS app do I need for live orders?</summary>
+        <p>FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have Rockstar Radar's server IP address, shown on the Broker page, set as its primary IP. FYERS registers an IP address to one user only, except for a spouse, dependent parents and dependent children after a signed declaration, so live orders through Rockstar Radar are not possible for every account.</p>
       </details>
       <details>
         <summary>Will Rockstar Radar place trades on its own?</summary>
@@ -365,12 +432,10 @@
     </article>
   </main>
 
-  <footer>
-    <div>⚡ Rockstar Radar · <a href="/blog">More guides</a> · <a href="/">Home</a></div>
-    <div class="disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment
-    advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are
-    responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS; FYERS is a
-    trademark of its respective owner.</div>
+  <footer class="site-foot">
+    <span class="site-fbrand"><span class="site-mark sm">⚡</span>Rockstar Radar — NSE intraday</span>
+    <span class="site-disc">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised. You are responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other company named here; their names are trademarks of their owners.</span>
+    <span class="site-flinks"><a href="/blog">Guides</a><a href="/blog/how-to-connect-fyers">Connect FYERS</a><a href="/#faq">FAQ</a></span>
   </footer>
 </body>
 </html>

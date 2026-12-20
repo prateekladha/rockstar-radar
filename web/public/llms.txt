@@ -22,6 +22,9 @@ Last updated: 2026-12-17. A longer version of this file is at https://intraday.l
   their own strategies in it.
 - It CAN place real orders on its own, but only if the user sets a strategy to Auto and their account
   is in live mode. The default for a new account is paper mode (no money moves).
+- Live orders need the user's FYERS trading app (App ID ending in -200) with Rockstar Radar's server IP
+  registered. FYERS allows an IP for one user (and approved immediate family), so live orders are not
+  possible for every account. Signals and paper trading need only a FYERS non-trading (data) app.
 - Users remain responsible for every order in their own broker account.
 
 ## What it does

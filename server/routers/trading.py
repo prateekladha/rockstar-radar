@@ -419,16 +419,16 @@ async def close_order(oid: int, request: Request, user: User = Depends(require_u
     return o.public()
 
 
-def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, token: str):
-    """A SEMI ticket may be confirmed long after it was prepared, so re-check it against NOW before firing
-    real money: (a) the stop/target must still be on the right side of the current price — otherwise the
-    signal is stale (the broker stop would be instantly in-the-money or rejected); (b) the order must still
-    fit the broker's live margin AND the user's max_broker_capital_pct cap. Returns an error JSONResponse
-    to block the fire (the user can Skip), or None to proceed."""
-    from ..order_engine import _fy_symbol, _price_map
-    from ..broker_orders import OrderError, fetch_funds, fetch_order_margin
-    cmp_ = _price_map(db, user).get(_bare(o.symbol))
-    if cmp_:   # only when we have a live price; otherwise let the broker's own checks be the guard
+_READ = object()             # "read the price yourself"; None means it was read and there is none
+
+
+def _confirm_stale_error(db: Session, user: User, o: Order, px=_READ):
+    """The stop / target must still be on the right side of the current price at Confirm - otherwise the signal is
+    stale (a live broker stop would be instantly in-the-money or rejected; a paper one would book at once). No live
+    price: no verdict here (live: the broker's own checks are the guard). Returns an error JSONResponse, or None."""
+    from ..order_engine import _price_map
+    cmp_ = _price_map(db, user).get(_bare(o.symbol)) if px is _READ else px
+    if cmp_:
         stale = ((o.side == 'LONG' and o.stop is not None and o.stop >= cmp_) or
                  (o.side == 'SHORT' and o.stop is not None and o.stop <= cmp_))
         if stale:
@@ -439,9 +439,24 @@ def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, tok
         if past_target:
             return JSONResponse({'error': 'Stale signal — price is already past the target. Skip it.'},
                                 status_code=409)
+    return None
+
+
+def _revalidate_live_confirm(db: Session, user: User, o: Order, app_id: str, token: str, qty: int | None = None):
+    """A SEMI ticket may be confirmed long after it was prepared, so re-check it against NOW before firing
+    real money: (a) the stop/target must still be on the right side of the current price — otherwise the
+    signal is stale (the broker stop would be instantly in-the-money or rejected); (b) the order must still
+    fit the broker's live margin AND the user's max_broker_capital_pct cap (`qty`: the quantity that will be
+    sent, when Confirm has reduced it). Returns an error JSONResponse to block the fire (the user can Skip), or None
+    to proceed."""
+    from ..order_engine import _fy_symbol
+    from ..broker_orders import OrderError, fetch_funds, fetch_order_margin
+    stale = _confirm_stale_error(db, user, o)
+    if stale is not None:
+        return stale
     try:
         funds = fetch_funds(app_id, token)
-        m = fetch_order_margin(app_id, token, symbol=_fy_symbol(o.symbol), qty=o.qty, side=o.side)
+        m = fetch_order_margin(app_id, token, symbol=_fy_symbol(o.symbol), qty=qty or o.qty, side=o.side)
     except OrderError as e:
         return JSONResponse({'error': f'Could not verify funds/margin with the broker: {e}'}, status_code=400)
     need, avail = m['margin_total'], m['margin_avail']
@@ -488,16 +503,33 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
         devices, a retry) wins; the rest see zero rows changed and must not place anything."""
         # The [CONFIRMED] mark is written BY the claim (same UPDATE): from the moment the row is the owner's, the
         # engine's replace-don't-stack never touches it (order_engine._orb_replaceable).
-        n = (db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting')
-             .update({'status': 'pending', 'exit_sent_at': datetime.utcnow(),
-                      'note': _with_mark(note_before, _CONFIRMED_MARK)}, synchronize_session=False))
+        q = db.query(Order).filter(Order.id == o.id, Order.status == 'awaiting')
+        vals = {'status': 'pending', 'exit_sent_at': datetime.utcnow(),
+                'note': _with_mark(note_before, _CONFIRMED_MARK)}
+        if fit:
+            # The quantity reduced to the risk limit is written BY the claim, and only over the quantity that was
+            # checked: an edit made meanwhile changes zero rows here and is never overwritten.
+            q = q.filter(Order.qty == checked[0])
+            vals.update(qty=fit['qty'], note=_with_mark(
+                (note_before or '') + f" [qty {checked[0]} -> {fit['qty']} to stay within the risk limit]",
+                _CONFIRMED_MARK))
+            if margin_before and checked[0]:
+                vals['margin_used'] = round(margin_before * fit['qty'] / checked[0], 2)
+        n = q.update(vals, synchronize_session=False)
         db.commit()
         db.refresh(o)
-        if n == 1 and (o.qty, o.stop, o.entry, o.order_type) != checked:
+        if n == 0 and fit and o.status == 'awaiting':
+            lost['edited'] = True            # still waiting, so no other Confirm won: its quantity was changed
+            return False
+        if n == 1 and (o.qty, o.stop, o.entry, o.order_type) != (fit.get('qty', checked[0]), *checked[1:]):
             # The quantity or stop was edited (another tab / the other pod) after this request read and validated the
-            # ticket. Nothing is fired on values nobody checked: the ticket goes back to awaiting.
+            # ticket. Nothing is fired on values nobody checked: the ticket goes back to awaiting - WITH the mark of an
+            # edited ticket, which the claim has just written over: without it the next Confirm would treat the
+            # owner's own figures as the engine's.
             db.query(Order).filter(Order.id == o.id, Order.status == 'pending', Order.broker_order_id.is_(None)) \
-                .update({'status': 'awaiting', 'exit_sent_at': None, 'note': note_before}, synchronize_session=False)
+                .update({'status': 'awaiting', 'exit_sent_at': None, 'note': _with_mark(note_before, ' ' + _EDITED),
+                         **handed_back()},
+                        synchronize_session=False)
             db.commit()
             db.refresh(o)
             lost['edited'] = True
@@ -508,12 +540,46 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
             full = _over_position_limit()
             if full:
                 db.query(Order).filter(Order.id == o.id, Order.status == 'pending', Order.broker_order_id.is_(None)) \
-                    .update({'status': 'awaiting', 'exit_sent_at': None, 'note': note_before}, synchronize_session=False)
+                    .update({'status': 'awaiting', 'exit_sent_at': None, 'note': note_before, **handed_back()},
+                        synchronize_session=False)
                 db.commit()
                 db.refresh(o)
                 lost['full'] = full
                 return False
         return n == 1
+
+    def handed_back() -> dict:
+        """A ticket returned to awaiting gets back the quantity (and its margin figure) Confirm had reduced."""
+        return {'qty': checked[0], 'margin_used': margin_before} if fit else {}
+
+    def _sized(last: bool = False):
+        """SMC: stop / target still on the right sides, and the risk at THIS moment's price within the limit - reducing
+        the quantity in `fit` when that is what it takes (only ever down). `last`: the measurement right before the
+        claim - the net reward:risk is checked on that same price, and a price that was there a moment ago but cannot
+        be read now refuses (the plan price would be the wrong one to measure from). One price read for all of it.
+        Returns an error reply, or None."""
+        from radar.utils import load_config as _lc3
+        from ..order_engine import _smc_rr_now_why
+        try:
+            px = _price_map(db, user).get(_bare(o.symbol))
+        except Exception:
+            px = None
+        if last and not px and seen.get('px'):
+            return JSONResponse({'error': 'Not placed: the live price could not be read just now. Try again in a '
+                                 'moment.'}, status_code=409)
+        seen['px'] = px
+        now = {}
+        err = _confirm_stale_error(db, user, o, px) or _confirm_risk_error(db, user, o, now, px)
+        if err is None and last and px and (o.order_type or 'market') != 'limit':
+            c3 = _lc3()
+            if bool(c3.get('smc_recheck_rr_at_placement', True)):
+                why_rr = _smc_rr_now_why(o.side, px, o.stop, o.target, c3,
+                                         check_rr=bool(_sd.get('smc_enforce_min_rr', c3.get('smc_enforce_min_rr', True))))
+                if why_rr:
+                    return JSONResponse({'error': f"Not placed: {why_rr.rstrip('.')}."}, status_code=409)
+        if err is None and now and now['qty'] < fit.get('qty', checked[0]):
+            fit.update(now)
+        return err
 
     def _over_position_limit():
         """The account gate's 'max concurrent positions' message when this book's confirmed / working / open
@@ -530,8 +596,17 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
         return f'max concurrent positions ({n_max})' if held > n_max else None
 
     checked = (o.qty, o.stop, o.entry, o.order_type)   # what every check below is made on
-    lost = {}
-    note_before = o.note
+    lost, seen = {}, {}
+    fit = {}                                           # {qty, ref}: an SMC ticket reduced to the risk limit
+    note_before, margin_before = o.note, o.margin_used
+
+    def _reply() -> dict:
+        out = o.public()
+        if fit:
+            out['notice'] = (f"{_bare(o.symbol)}: quantity reduced from {checked[0]} to {fit['qty']}. At "
+                             f"{round(fit['ref'], 2)} the full quantity would have risked more than your limit of "
+                             f"₹{round(fit['limit']):,} per SMC trade.")
+        return out
 
     def already():
         # the reply when the claim is lost
@@ -618,10 +693,18 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
         if not (app_id and token):
             return JSONResponse({'error': 'Log in to your broker for today to fire this live order.',
                                  'need_login': True}, status_code=403)
-        err = _revalidate_live_confirm(db, user, o, app_id, token) or _confirm_risk_error(db, user, o)
+        if o.source == 'auto_smc':           # sized first, so funds and margin are asked for what will be sent
+            err = (_sized()
+                   or _revalidate_live_confirm(db, user, o, app_id, token, **({'qty': fit['qty']} if fit else {})))
+        else:
+            err = _revalidate_live_confirm(db, user, o, app_id, token) or _confirm_risk_error(db, user, o)
         if err is not None:          # stale ticket / funds / cap / the risk of an edited ticket at this moment's price
             return err
         gone = _signal_gone()
+        if gone is None and o.source == 'auto_smc':
+            # Measured once more, right before the claim: the calls above can take seconds and the price moves
+            # meanwhile. (The margin was asked for a quantity at least this large.)
+            gone = _sized(last=True)
         if gone is not None:
             return gone
         if not _claim():
@@ -636,21 +719,36 @@ async def confirm_order(oid: int, user: User = Depends(require_user), db: Sessio
             # No reply: the order may exist. Stay pending; the engine matches it by tag or releases it.
             o.note = _with_mark(o.note, ' [LIVE UNCONFIRMED]')
             db.commit()
-            return o.public()
+            return _reply()
         except OrderError as e:
             o.status = 'awaiting'            # definitely not placed: hand the ticket back for another try
             o.note = note_before
+            for k, v in handed_back().items():
+                setattr(o, k, v)
             db.commit()
             return JSONResponse({'error': 'Broker rejected the order: ' + str(e)}, status_code=400)
     else:
+        if o.source == 'auto_smc':
+            # Paper mirrors live for an SMC ticket (owner 2026-12-19): the same price checks the live branch makes
+            # before the broker is asked - stale stop / target, and the risk at the live price (O1) - with the same
+            # replies; the ticket stays awaiting. (Funds / margin are broker-side and have no paper counterpart.)
+            if not o.stop:
+                return JSONResponse({'error': 'An SMC ticket needs a protective stop.'}, status_code=400)
+            err = _sized()
+            if err is not None:
+                return err
         gone = _signal_gone()
+        if gone is None and o.source == 'auto_smc':
+            # Measured once more, right before the claim: the calls above can take seconds and the price moves
+            # meanwhile. (The margin was asked for a quantity at least this large.)
+            gone = _sized(last=True)
         if gone is not None:
             return gone
         if not _claim():
             return already()
     o.note = _with_mark(o.note, _CONFIRMED_MARK)
     db.commit()
-    return o.public()
+    return _reply()
 
 
 @router.post('/orders/{oid}/skip')
@@ -878,12 +976,18 @@ def _risk_limit(db: Session, user: User, o: Order):
         return None, risk_pct, None
 
 
-def _confirm_risk_error(db: Session, user: User, o: Order):
-    """The risk ceiling AT CONFIRM for a live ticket the user has edited. Edit-time checks measure against the price
+def _confirm_risk_error(db: Session, user: User, o: Order, fit: dict | None = None, px=_READ):
+    """The risk ceiling AT CONFIRM for a live ticket the user has edited (and for any paper SMC ticket, which mirrors
+    live). Edit-time checks measure against the price
     of that moment; a market order fills at the price of THIS moment. So, whatever was edited and in whatever order,
     what is about to be sent is measured once more: a market ticket from the current price (its entry when there is
     no live price), a limit ticket from its limit price. An untouched SMC ticket (a MARKET entry sized from its plan
-    price) is measured the same way (final review O1); other untouched engine tickets are not affected."""
+    price) is measured the same way (final review O1); other untouched engine tickets are not affected.
+
+    `fit` (owner 2026-12-20): an untouched SMC ticket is sized right up to the limit, so any move away from the stop
+    put it over and Confirm was refused. Given a dict, such a ticket is not refused: {qty, ref, limit} is filled in
+    with the largest quantity that stays within the limit at this price, and Confirm sends that. It only ever goes
+    down, and a ticket the owner has edited keeps its own quantity (refused as before)."""
     smc = o.source == 'auto_smc' and (o.order_type or 'market') != 'limit'
     if (_EDITED not in (o.note or '') and not smc) or o.stop is None:
         return None
@@ -891,7 +995,7 @@ def _confirm_risk_error(db: Session, user: User, o: Order):
     ref = o.entry
     if (o.order_type or 'market') != 'limit':
         try:
-            cmp_ = _price_map(db, user).get(_bare(o.symbol))
+            cmp_ = _price_map(db, user).get(_bare(o.symbol)) if px is _READ else px
         except Exception:
             cmp_ = None
         if not cmp_ and smc and _EDITED not in (o.note or ''):
@@ -913,6 +1017,14 @@ def _confirm_risk_error(db: Session, user: User, o: Order):
                              'fired. Try again in a moment.'}, status_code=409)
     risk = abs(ref - o.stop) * int(o.qty or 0)
     if risk > limit + 1e-6:
+        if fit is not None and smc and _EDITED not in (o.note or ''):
+            per = abs(ref - o.stop)
+            qty = int((limit + 1e-6) / per)
+            while qty > 0 and per * qty > limit + 1e-6:
+                qty -= 1                     # float rounding can never leave it one share over
+            if qty >= 1:
+                fit.update(qty=qty, ref=ref, limit=limit)
+                return None
         return JSONResponse({'error': f'Not placed: at {round(ref, 2)} this ticket would risk ₹{round(risk):,} — over '
                              f'your limit of ₹{round(limit):,}. Lower the quantity or tighten the stop, then confirm '
                              'again.'}, status_code=400)

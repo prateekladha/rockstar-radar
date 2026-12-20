@@ -30,6 +30,9 @@ spec:
             {{- include "rockstar.openaiEnv" . | nindent 12 }}
             {{- end }}
             - { name: RADAR_ORDER_ENGINE, value: "0" } # the scanner pod runs the order engine
+            {{- with .Values.brokerEgressIp }}
+            - { name: BROKER_EGRESS_IP, value: {{ . | quote }} }   # shown on the Broker page for the FYERS trading app
+            {{- end }}
             - { name: SCANNER_HOST, value: "scanner" } # proxy radar/SMC state to the scanner Service
             - { name: HOST, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }

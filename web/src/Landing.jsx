@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { track } from './analytics.js'
 import FAQ from './faq.json'   // the same text as the FAQPage JSON-LD in web/index.html (tests/test_public_content.py)
@@ -12,7 +12,7 @@ const GUIDES = [
   ['semi-auto-vs-auto-trading', 'Manual, Semi and Auto', 'What each mode does, the Confirm flow, and what the app will and will not do.'],
   ['managing-trades-placed-in-fyers', 'Trades you place in FYERS', 'Two-way sync: what happens when it is on and when it is off.'],
   ['rockstar-radar-vs-alternatives', 'Rockstar Radar and other tools', 'A neutral, sourced look at how it differs from other Indian trading tools.'],
-  ['how-to-connect-fyers', 'Connect your FYERS account', 'Create the FYERS API app, set the redirect URL and log in — about five minutes.'],
+  ['how-to-connect-fyers', 'Connect your FYERS account', 'Which FYERS app you need, the IP address live orders require, the redirect URL and the daily login.'],
 ]
 
 // ---- live radar mock rows ----
@@ -64,6 +64,11 @@ function Cell({ v }) {
 export default function Landing() {
   const nav = useNavigate()
   const cta = (which) => { track('landing_cta_clicked', { cta: which }); nav('/login') }
+  // The guides link to sections of this page (/#faq ...): it is drawn after the browser has looked for them.
+  useEffect(() => {
+    const id = window.location.hash.slice(1)
+    if (id) document.getElementById(id)?.scrollIntoView()
+  }, [])
   return (
     <div className="rr-land">
       <style>{CSS}</style>
@@ -327,9 +332,7 @@ export default function Landing() {
 
       <footer className="rr-footer">
         <span className="rr-fbrand"><span className="rr-mark sm">⚡</span>Rockstar Radar — NSE intraday</span>
-        <span className="rr-dim">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment advice,
-          and not a SEBI-registered investment adviser or research analyst. No returns are promised; figures in the
-          screens pictured on this page are sample data. You are responsible for every order in your broker account.</span>
+        <span className="rr-dim">Intraday trading is risky and can lose money. Rockstar Radar is a software tool, not investment advice, and not a SEBI-registered investment adviser or research analyst. No returns are promised; figures in the screens pictured on this page are sample data. You are responsible for every order in your broker account. Rockstar Radar is not affiliated with FYERS or any other company named here; their names are trademarks of their owners.</span>
         <span className="rr-flinks">
           <a href="/blog" onClick={() => track('blog_link_clicked', { source: 'landing_footer', slug: 'index' })}>Guides</a>
           <a href="/blog/how-to-connect-fyers" onClick={() => track('blog_link_clicked', { source: 'landing_footer', slug: 'how-to-connect-fyers' })}>Connect FYERS</a>

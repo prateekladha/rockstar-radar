@@ -91,6 +91,20 @@ async def set_member(mid: int, request: Request, user: User = Depends(require_us
         if m.role == 'admin' and role != 'admin' and admins <= 1:
             return JSONResponse({'error': 'The account must keep at least one admin.'}, status_code=400)
         m.role = role
+    if b.get('trading_mode') == 'live' and (m.trading_mode or 'paper') != 'live':
+        # Live orders can only leave through a FYERS TRADING app. Switching on live with a data-only app would show a
+        # live account whose every order FYERS refuses.
+        from ..broker_orders import app_kind
+        c = (db.query(BrokerConnection).filter_by(user_id=m.id, broker='fyers')
+             .order_by(BrokerConnection.updated_at.desc()).first())
+        who = 'You have' if m.id == user.id else 'This member has'
+        if c is None or not c.app_id:
+            return JSONResponse({'error': f'{who} not connected FYERS yet. Connect a FYERS trading app on the Broker '
+                                 'page first, then switch to Live.'}, status_code=409)
+        if app_kind(c.app_id) == 'data':
+            return JSONResponse({'error': f'{who} connected a non-trading (data-only) FYERS app, which cannot place '
+                                 'orders. Connect the FYERS trading app (App ID ending in -200) on the Broker page '
+                                 'first, then switch to Live.'}, status_code=409)
     if 'trading_mode' in b:
         m.trading_mode = 'live' if b.get('trading_mode') == 'live' else 'paper'
     if 'auto_paper_trade' in b:

@@ -724,7 +724,10 @@ class NeverWeakerThanTheOldRuleTest(unittest.TestCase):
                 if left <= 0:
                     break
             return val / qty                                     # the average fill price
-        now = datetime.utcnow() - timedelta(minutes=5)
+        # "5 minutes ago", but never across IST midnight: these are TODAY's trades, also when the suite runs at 00:02.
+        utc = datetime.utcnow()
+        ist = utc + timedelta(hours=5, minutes=30)
+        now = max(utc - timedelta(minutes=5), utc - (ist - ist.replace(hour=0, minute=0, second=0, microsecond=0)))
         for i, sym in enumerate(self.SYMS):
             price[sym] = round(rng.uniform(80, 120), 2)
             oid = i + 1

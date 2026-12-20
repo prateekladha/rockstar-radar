@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api } from './api.js'
 import { Select } from './ui.jsx'
+import { FyersAppCheck, FyersAppPicker } from './FyersApp.jsx'
 import { track, markPending, takePending } from './analytics.js'
 
 const ERRORS = {
@@ -24,6 +25,7 @@ export default function Brokers() {
   const [copied, setCopied] = useState(false)
   // Manual ("existing app") flow state
   const [manual, setManual] = useState(false)
+  const [forLive, setForLive] = useState(false)    // which FYERS app the steps are shown for
   const [redirect, setRedirect] = useState('')     // the user's own registered redirect URL
   const [pasted, setPasted] = useState('')         // the URL they were redirected to
   const [linkOpened, setLinkOpened] = useState(false)
@@ -33,6 +35,7 @@ export default function Brokers() {
     const d = await api('/api/brokers'); setData(d)
     if (d.active) {
       setPlatform(d.active.platform); setAppId(d.active.app_id || '')
+      setForLive(d.active.app_kind === 'trading' || d.trading_mode === 'live')
       if (!d.active.auto) { setManual(true); setRedirect(d.active.redirect_uri || '') }
     } else { setPlatform((d.platforms.find(p => p.status === 'available') || {}).id || '') }
     return d
@@ -116,8 +119,10 @@ export default function Brokers() {
             <Select value={platform} onChange={setPlatform} width={'100%'} options={data.platforms.map(p => ({
               value: p.id, label: p.label + (p.status !== 'available' ? ' · coming soon' : ''), disabled: p.status !== 'available' }))} />
           </div>
+          {platform === 'fyers' && <FyersAppPicker live={forLive} setLive={setForLive} ip={data.server_ip} callback={data.callback_uri} teamLink={data.is_admin} />}
           <div className="field"><label>App ID</label>
-            <input value={appId} onChange={e => setAppId(e.target.value)} placeholder="e.g. ABCD1234-100" /></div>
+            <input value={appId} onChange={e => setAppId(e.target.value)} placeholder={forLive ? 'e.g. ABCD1234-200' : 'e.g. ABCD1234-100'} />
+            {platform === 'fyers' && <FyersAppCheck live={forLive} appId={appId} />}</div>
           <div className="field"><label>Secret {data.active?.has_secret ? '· saved, leave blank to keep' : ''}</label>
             <input type="password" value={secret} onChange={e => setSecret(e.target.value)} autoComplete="off" placeholder="API secret" /></div>
 
@@ -132,7 +137,7 @@ export default function Brokers() {
             </div>
           )}
 
-          {!manual ? (
+          {!manual && platform === 'fyers' ? null : !manual ? (
             <div className="field"><label>Redirect URL — add this to your {meta.label || 'broker'} app</label>
               <div className="copyfield">
                 <code>{data.callback_uri}</code>
@@ -174,6 +179,14 @@ export default function Brokers() {
             <>
               <div className="kv"><span className="k">Platform</span><span>{(data.platforms.find(p => p.id === data.active.platform) || {}).label}</span></div>
               <div className="kv"><span className="k">Credentials</span><span className={'chip ' + (data.active.has_secret ? 'CONFIRMED' : 'NONE')}>{data.active.has_secret ? 'saved' : 'missing'}</span></div>
+              {data.active.app_kind && <div className="kv"><span className="k">FYERS app type</span>
+                <span className={'chip ' + (data.active.app_kind === 'trading' ? 'CONFIRMED' : 'WATCH')}>{data.active.app_kind === 'trading' ? 'trading' : 'data only'}</span></div>}
+              {data.active.app_kind === 'data' && (
+                <div className={data.trading_mode === 'live' ? 'banner err' : 'hint'} style={{ margin: '10px 0' }}>
+                  {data.trading_mode === 'live'
+                    ? <><b>Your account is set to Live, but this app cannot place orders.</b> Connect your FYERS trading app.</>
+                    : <>Signals and paper trading work with this app. Live orders need your FYERS trading app.</>}
+                </div>)}
               <div className="kv"><span className="k">Connect mode</span><span className="chip">{data.active.auto ? 'automatic' : 'existing app'}</span></div>
               <div className="kv"><span className="k">Today's login</span>
                 <span className={'chip ' + (data.active.fresh_today ? 'CONFIRMED' : 'WATCH')}>{data.active.fresh_today ? 'done' : 'needed'}</span></div>

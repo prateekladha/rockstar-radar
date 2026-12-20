@@ -131,6 +131,7 @@ jobs:
             --set oci.compartmentId="${{ vars.OCI_COMPARTMENT_ID }}" \
             --set domain="${{ vars.DOMAIN }}" --set publicBaseUrl="https://${{ vars.DOMAIN }}" \
             --set letsencryptEmail="${{ secrets.LETSENCRYPT_EMAIL }}" \
+            --set-string brokerEgressIp="${{ secrets.BROKER_EGRESS_IP }}" \
             --set-string siteVerification.google="${{ vars.SITE_VERIFICATION_GOOGLE }}" \
             --set-string siteVerification.bing="${{ vars.SITE_VERIFICATION_BING }}" \
             --set-string siteVerification.yandex="${{ vars.SITE_VERIFICATION_YANDEX }}" \
