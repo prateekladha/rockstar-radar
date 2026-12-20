@@ -34,6 +34,9 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment:            # GitHub records each deploy of a commit (success / failure); Sliploop reads it
+      name: production
+      url: https://intraday.live
     env:
       REGISTRY: ${{ vars.OCIR_REGISTRY }}
       SHA: ${{ github.sha }}
