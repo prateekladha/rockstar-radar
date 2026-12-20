@@ -144,7 +144,7 @@ Paper results are an estimate and usually differ from live fills.
 ### Which FYERS app do I need for live orders?
 FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and
 paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have
-Rockstar Radar's server IP address, shown on the Broker page, set as its primary IP. FYERS registers
+Rockstar Radar's server IP address (ask the administrator for it) set as its primary IP. FYERS registers
 an IP address to one user only, except for a spouse, dependent parents and dependent children after
 a signed declaration, so live orders through Rockstar Radar are not possible for every account.
 

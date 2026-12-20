@@ -36,7 +36,7 @@ function Steps({ live, ip, callback, teamLink }) {
       <ol className="fysteps">
         <li>Open the {dash}. Under <b>My apps</b>, open the <b>Algo Trading App</b>. FYERS gives each user one.</li>
         <li><b>Primary IP address</b>: enter our server's address. Orders are sent from it, not from your computer.
-          {ip ? <CopyField value={ip} /> : <div className="hint">Ask the administrator for this address.</div>}
+          {ip ? <CopyField value={ip} /> : <div className="hint">Ask the Rockstar Radar administrator for this address before you start.</div>}
           <div className="hint" style={{ marginTop: 6 }}>Check it before you save: FYERS lets you change it only once in 7 days. The secondary IP can stay empty.</div></li>
         <li><b>Redirect URL</b>:<CopyField value={callback} /></li>
         <li>Check that <b>Order Placement</b> is in the app's permissions, accept the terms and click <b>Activate</b>.</li>

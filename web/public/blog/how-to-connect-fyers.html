@@ -45,7 +45,7 @@
       {
         "@type": "HowToStep",
         "name": "Create a FYERS API app",
-        "text": "In the FYERS API dashboard, create a non-trading app for signals and paper trading. For live orders, activate the Algo Trading App instead, with Rockstar Radar's server IP address (shown on the Broker page) as its primary IP. Either gives you an App ID and a Secret.",
+        "text": "In the FYERS API dashboard, create a non-trading app for signals and paper trading. For live orders, activate the Algo Trading App instead, with Rockstar Radar's server IP address (ask the administrator for it) as its primary IP. Either gives you an App ID and a Secret.",
         "url": "https://intraday.live/blog/how-to-connect-fyers#step-1"
       },
       {
@@ -110,7 +110,7 @@
         "name": "Which FYERS app do I need for live orders?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have Rockstar Radar's server IP address, shown on the Broker page, set as its primary IP. FYERS registers an IP address to one user only, except for a spouse, dependent parents and dependent children after a signed declaration, so live orders through Rockstar Radar are not possible for every account."
+          "text": "FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have Rockstar Radar's server IP address (ask the administrator for it) set as its primary IP. FYERS registers an IP address to one user only, except for a spouse, dependent parents and dependent children after a signed declaration, so live orders through Rockstar Radar are not possible for every account."
         }
       },
       {
@@ -298,8 +298,7 @@
           add the redirect URL from step 2, accept the terms and click <strong>Create</strong>.</p>
           <p><strong>For live orders:</strong> under <strong>My apps</strong>, open the <strong>Algo Trading App</strong>.</p>
           <ul>
-            <li><strong>Primary IP address:</strong> enter the address shown on Rockstar Radar's <strong>Broker</strong> page
-            when you choose "Live orders too". It is our server's address, not your own internet address. FYERS lets
+            <li><strong>Primary IP address:</strong> ask the Rockstar Radar administrator for this address before you start. It is our server's address, not your own internet address. FYERS lets
             you change it only once in 7 days, so check it before saving. The secondary IP can stay empty.</li>
             <li><strong>Redirect URL:</strong> the one in step 2.</li>
             <li><strong>Permissions:</strong> check that Order Placement is included.</li>
@@ -368,8 +367,8 @@
           </tr>
           <tr>
             <td>Signals work, but FYERS rejects every live order</td>
-            <td>Check that the App ID ends in <code>-200</code> and that the app's primary IP is exactly the address shown on
-            the Broker page.</td>
+            <td>Check that the App ID ends in <code>-200</code> and that the app's primary IP is exactly the address the
+            administrator gave you.</td>
           </tr>
           <tr>
             <td>FYERS says the IP address is already mapped, or will not let you change it</td>
@@ -405,7 +404,7 @@
       </details>
       <details>
         <summary>Which FYERS app do I need for live orders?</summary>
-        <p>FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have Rockstar Radar's server IP address, shown on the Broker page, set as its primary IP. FYERS registers an IP address to one user only, except for a spouse, dependent parents and dependent children after a signed declaration, so live orders through Rockstar Radar are not possible for every account.</p>
+        <p>FYERS has two kinds of API app. A non-trading app gives market data and is enough for signals and paper trading. Live orders need your FYERS trading app: its App ID ends in -200, and it must have Rockstar Radar's server IP address (ask the administrator for it) set as its primary IP. FYERS registers an IP address to one user only, except for a spouse, dependent parents and dependent children after a signed declaration, so live orders through Rockstar Radar are not possible for every account.</p>
       </details>
       <details>
         <summary>Will Rockstar Radar place trades on its own?</summary>
