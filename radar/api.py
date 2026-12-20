@@ -185,6 +185,11 @@ def auth_callback(request: Request):
 
 
 # ---------------------------------------------------------------- JSON API
+@app.get('/api/ping')
+def ping():
+    return {'ok': True, 'service': 'rockstar-radar'}
+
+
 @app.get('/api/status')
 def status():
     return {'connection': control.connection_status(), 'scanner': control.scanner_status()}
