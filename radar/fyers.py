@@ -327,7 +327,12 @@ class FyersAdapter:
                              daily_volume=int(msg.get('vol_traded_today') or 0),
                              avg_trade_price=safe_float(msg.get('avg_trade_price')),
                              bid_price=safe_float(msg.get('bid_price')),
-                             ask_price=safe_float(msg.get('ask_price'))))
+                             ask_price=safe_float(msg.get('ask_price')),
+                             bid_size=safe_float(msg.get('bid_size')),
+                             ask_size=safe_float(msg.get('ask_size')),
+                             total_buy_qty=safe_float(msg.get('tot_buy_qty')),
+                             total_sell_qty=safe_float(msg.get('tot_sell_qty')),
+                             last_qty=safe_float(msg.get('last_traded_qty'))))
             except (KeyError, ValueError, TypeError) as e:
                 on_health(f'Ignored invalid tick: {e}')
 

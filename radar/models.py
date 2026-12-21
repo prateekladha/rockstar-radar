@@ -57,6 +57,11 @@ class Tick:
     avg_trade_price: float = 0
     bid_price: float = 0
     ask_price: float = 0
+    bid_size: float = 0              # shares waiting at the best bid / ask, and in the whole book (research only: flow.py)
+    ask_size: float = 0
+    total_buy_qty: float = 0
+    total_sell_qty: float = 0
+    last_qty: float = 0              # size of the last trade
 
 
 @dataclass

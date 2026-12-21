@@ -1339,6 +1339,15 @@ def start_live(config: dict, selection_path: Path, port: int):
         except Exception as e:
             print(f'[tickstore] capture init failed (non-critical): {type(e).__name__}: {e}')
             _tick_log = None
+    # Buying / selling pressure for research, in its own small file; nothing in the platform reads it (radar/flow.py).
+    _flow_log = None
+    if _tick_log is not None and os.environ.get('RADAR_FLOW_CAPTURE', '1') == '1':
+        try:
+            from .flow import FlowRecorder
+            _flow_log = FlowRecorder(_ts_dir, os.environ.get('RADAR_SCANNER_ID') or 'main')
+            print('[flow] order-flow capture ON')
+        except Exception as e:
+            print(f'[flow] capture init failed (non-critical): {type(e).__name__}: {e}')
 
     def rollup_loop():
         # Durable OFF-NODE archive: ship the day's tick log to the object store periodically + once after
@@ -1353,10 +1362,13 @@ def start_live(config: dict, selection_path: Path, port: int):
             return
         day = str(engine.session)
         every = max(60, int(os.environ.get('RADAR_TICK_ROLLUP_MINUTES') or 30) * 60)
-        close_t = market_dt(engine.session, config.get('new_signals_stop', '15:00')) + timedelta(minutes=30)
+        close_t = min(market_dt(engine.session, config.get('new_signals_stop', '15:00')) + timedelta(minutes=30),
+                      market_dt(engine.session, '15:30'))
         done = False
         while now_ist().date() == engine.session and not done:
-            time.sleep(every)
+            # The last copy of the day at 15:32: the scanners are stopped at 15:40, before the next half-hour turn.
+            left = (close_t + timedelta(minutes=2) - now_ist()).total_seconds()
+            time.sleep(min(every, left) if left > 0 else 60)       # (past it: only after a failed copy, tried again)
             try:
                 n = _tick_log.roll_up(day, store)
                 print(f'[tickstore] archived {day}: {n} bytes')
@@ -1364,6 +1376,14 @@ def start_live(config: dict, selection_path: Path, port: int):
                     done = True
             except Exception as e:
                 print(f'[tickstore] roll_up failed (non-critical): {type(e).__name__}: {e}')
+            if _flow_log is not None:
+                try:
+                    if now_ist() > close_t:
+                        _flow_log.flush(final=True)
+                    print(f'[flow] archived {day}: {_flow_log.archive(day, store)} bytes, rows {_flow_log.rows}, '
+                          f'dropped {_flow_log.dropped}, skipped {_flow_log.skipped}, errors {_flow_log.errors}')
+                except Exception as e:
+                    print(f'[flow] archive failed (non-critical): {type(e).__name__}: {e}')
 
     def on_tick(t):
         engine.update_tick(t)      # intrabar WATCH/READY/BREAKOUT_PENDING early warning
@@ -1371,6 +1391,8 @@ def start_live(config: dict, selection_path: Path, port: int):
         builder.add_tick(t)        # roll completed bars -> provisional confirmation
         if _tick_log is not None:
             _tick_log.append(t)    # v2 P1: best-effort, non-blocking capture (never blocks the feed)
+        if _flow_log is not None:
+            _flow_log.append(t)    # research only, last in line: queues and returns
 
     # FYERS WebSocket can run in a background SDK-owned thread.
     def run_socket():
