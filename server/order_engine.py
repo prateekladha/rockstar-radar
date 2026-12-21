@@ -3214,6 +3214,57 @@ def _alert(db: Session, user: User, o, kind: str, text: str) -> None:
         pass
 
 
+_RISK_ALERTED: dict = {}         # order id -> (rupees at risk when the owner was last told, _mono() then, back within the limit since?)
+_RISK_CHECKED: dict = {}         # user id -> _mono() of the last look
+_RISK_CHECK_SECONDS = 20
+_RISK_OVER = 1.2                 # told from 20% over the limit (rounding, a fill a little off the entry: no noise) ...
+_RISK_MORE = 1.25                # ... again when it has grown by another 25%, or came back after being within the limit
+_RISK_AGAIN_SECONDS = 900        # (coming back: at most every 15 minutes, for a risk hovering around the line)
+
+
+def _alert_over_risk(db: Session, user: User) -> int:
+    """Tell the owner when an open position can lose clearly more than their risk-per-trade limit, whoever placed or
+    enlarged it (2026-12-21: 340 BHARTIARTL, partly added in FYERS, risked 6 times a normal trade; two such trades were
+    the whole loss of the week). A message only: nothing is closed, resized or refused. Returns the messages sent."""
+    if _mono() - _RISK_CHECKED.get(user.id, -1e9) < _RISK_CHECK_SECONDS:
+        return 0
+    _RISK_CHECKED[user.id] = _mono()
+    rows = db.query(Order).filter(Order.user_id == user.id, Order.mode == 'live', Order.sim == 0,
+                                  Order.status == 'open').all()
+    limits: dict = {}
+    sent = 0
+    for o in rows:
+        left = _remaining(o)
+        if left <= 0 or o.exit_order_id or o.stop is None or o.fill_price is None:
+            continue
+        per = (float(o.fill_price) - float(o.stop)) * (1 if o.side == 'LONG' else -1)
+        kind = 'smc' if o.source == 'auto_smc' else ''
+        if kind not in limits:
+            from .routers.trading import _risk_limit
+            limits[kind] = _risk_limit(db, user, o)[0]
+        limit = limits[kind]
+        if not limit:                                    # no rule set, or it cannot be worked out now
+            continue
+        risk = per * left
+        if risk <= limit * _RISK_OVER:                   # fine, or fine again (also a stop moved into profit)
+            if o.id in _RISK_ALERTED:
+                _RISK_ALERTED[o.id] = (*_RISK_ALERTED[o.id][:2], True)
+            continue
+        told, at, back = _RISK_ALERTED.get(o.id, (0, 0, False))
+        # Much bigger than last told: always said at once. Otherwise only when it had been within the limit in between.
+        if risk < told * _RISK_MORE and not (back and _mono() - at >= _RISK_AGAIN_SECONDS):
+            continue
+        _RISK_ALERTED[o.id] = (risk, _mono(), False)
+        keep = int(limit / per)
+        from types import SimpleNamespace
+        _alert(db, user, SimpleNamespace(id=f'{o.id}-{_mono():.3f}'), 'over_risk',
+               f'{watchpins.bare(o.symbol)}: this trade can lose about ₹{risk:,.0f} if its stop is hit ({left} shares, stop '
+               f'{float(o.stop):g}). Your limit for one trade is ₹{limit:,.0f}.'
+               + (f' With this stop, {keep} shares would be within it.' if keep >= 1 else ''))
+        sent += 1
+    return sent
+
+
 def _live_creds(db: Session, user: User):
     """(app_id, token) for the user's own broker when today's login is valid, else (None, None)."""
     try:
@@ -6692,4 +6743,14 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
         except Exception as e:                     # never a reason to stop managing what is already held
             db.rollback()
             print(f'[order-engine] one-book sync skipped for user {user.id}: {type(e).__name__}: {e}')
+    uid = user.id                                  # (read now: after a failure even this would touch the session)
+    db.commit()                                    # the pass's work is saved before the check below
+    try:
+        _alert_over_risk(db, user)
+    except Exception as e:                         # a message: never a reason to stop syncing
+        print(f'[order-engine] over-risk check skipped for user {uid}: {type(e).__name__}')
+    finally:
+        # It only reads. Always given back clean: a database drop inside it (also one its helpers swallowed) must not
+        # break the rest of the engine's pass.
+        db.rollback()
     return changed

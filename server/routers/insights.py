@@ -337,3 +337,16 @@ def strategy_review(user: User = Depends(require_user), db: Session = Depends(ge
         'exit_reasons': exits,
         'smc_score_buckets': score_bucket_report(samples),
     }
+
+
+@router.get('/api/insights/lessons')
+def lessons(user: User = Depends(require_user), db: Session = Depends(get_db), mode: str = ''):
+    """What the user's own closed trades say, in plain sentences (server/lessons.py). Same trades as the page: paper,
+    live and practice are never mixed."""
+    from .. import lessons as _lessons
+    q = db.query(Order).filter_by(user_id=user.id, status='closed').filter(Order.sim == (1 if user.sim_enabled else 0))
+    if not user.sim_enabled:
+        mode = mode if mode in ('paper', 'live') else 'paper'
+        q = q.filter(Order.mode == mode)
+    closed = [o for o in q.order_by(Order.id).all() if o.exit_price is not None]
+    return _lessons.build(_lessons.rows_from(db, user, closed, mode))

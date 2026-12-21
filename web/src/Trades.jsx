@@ -73,6 +73,19 @@ function TicketEntryCell({ o, onSaved, live }) {
     </td>)
 }
 
+// What we have learned, on the row itself: how often such a target is really reached, a trade that is too big, and what a
+// finished trade teaches. Facts only; nothing is refused or changed by it.
+const REACH_TIP = 'Measured on a year of prices: how often a stock moved this far before the stop, by 3 pm, from this time of day, given its normal daily range. The rest are not all full losses: some hit the stop, others reach neither level by 3 pm. R:R only compares two distances; this says how often it happens.'
+function Learned({ o, from }) {
+  const big = o.too_big, r = o.reach, said = o.learned || []
+  if (!big && !r && !said.length) return null
+  return (
+    <div style={{ fontSize: 11.5, fontWeight: 400, lineHeight: 1.35, marginTop: 2, whiteSpace: 'normal', width: 112 }}>
+      {r && <div className="dim" title={REACH_TIP}>{r.what === 'target' ? 'Reaches target' : 'Gains what it risks'}: <b>{r.n < 1 ? 'less than 1' : r.n} in 100</b>{from}</div>}
+      {big && <div className="down" title="What it loses if the stop is hit, against your limit for one trade">Too big: can lose ₹{big.risk.toLocaleString('en-IN')} (limit ₹{big.limit.toLocaleString('en-IN')})</div>}
+      {said.length > 0 && <div className="faint">{said.join(' · ')}</div>}
+    </div>)
+}
 function NowRisk({ o, live }) {
   const n = nowRisk(o)
   if (!n) return <span className="faint">—</span>
@@ -106,6 +119,7 @@ export default function Trades() {
   // Self-updating via SSE push (/api/stream?channel=trades): running P&L and auto fills/closes show up on
   // their own. applySnap renders one consolidated {pnl, positions, working} snapshot.
   const applySnap = (snap) => {
+    if (!snap || snap.error) return            // a failed refresh: keep what is shown, the next one comes in seconds
     // (the kept figure remembers which SESSION it is for: it must never be shown for another one)
     if (snap.pnl) { setPnl(snap.pnl); if (snap.pnl.broker_pnl) setLastBroker({ ...snap.pnl.broker_pnl, _session: snap.pnl.session_day }) }
     const items = (snap.positions && snap.positions.items) || []
@@ -394,7 +408,7 @@ export default function Trades() {
                 <th className="num" title="What the trade would look like if it filled at the current price: rupees at risk down to the stop, and reward-to-risk up to the target. The ticket's own figures are for a fill at Entry.">If confirmed now</th><th></th></tr></thead>
               <tbody>
                 {awaiting.map(o => <tr key={o.id}>
-                  <td className="sym-cell">{bare(o.symbol)}</td><td><SourceTag src={o.source} /></td>
+                  <td className="sym-cell">{bare(o.symbol)}<Learned o={o} from={o.order_type === 'limit' ? ' (if it fills)' : ''} /></td><td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <EditLevelCell o={o} field="qty" onSaved={onTargetSaved} />
                   <TicketEntryCell o={o} onSaved={onTargetSaved} live={mode === 'live'} />
@@ -427,7 +441,7 @@ export default function Trades() {
                 <th className="num">CMP</th><th className="num">Stop</th><th className="num">Target</th><th>Mode</th><th></th></tr></thead>
               <tbody>
                 {working.map(o => o.readonly ? (
-                  <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
+                  <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}<Learned o={o} from=" (if it fills)" /></td>
                     <td><SourceTag src="fyers" /></td>
                     <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                     {can(o, 'qty') ? <EditLevelCell key="qty" o={o} field="qty" base={fy(o)} onSaved={onTargetSaved} /> : <td className="num">{o.qty}</td>}
@@ -448,7 +462,7 @@ export default function Trades() {
                       <button className="btn" onClick={() => setChartFor(o)}>Chart</button>
                       {o.editable && <button className="btn" disabled={cancelling === o.id} onClick={() => cancelFyers(o)}>{cancelling === o.id ? 'Cancelling…' : 'Cancel'}</button>}</div></td></tr>
                 ) : (
-                  <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
+                  <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}<Learned o={o} from=" (if it fills)" /></td>
                     <td><SourceTag src={o.source} /></td>
                     <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                     <EditLevelCell o={o} field="qty" onSaved={onTargetSaved} />
@@ -480,7 +494,7 @@ export default function Trades() {
               <th className="num">LTP</th><th className="num">Stop</th><th className="num">Target</th><th className="num">Running P&L</th><th></th></tr></thead>
             <tbody>
               {positions.length ? positions.map(o => (
-                <tr key={o.id} className={hotPos.has(o.id) ? 'row-new' : undefined}><td className="sym-cell">{bare(o.symbol)}</td>
+                <tr key={o.id} className={hotPos.has(o.id) ? 'row-new' : undefined}><td className="sym-cell">{bare(o.symbol)}<Learned o={o} from=" from here" /></td>
                   <td><SourceTag src={o.source} />{o.source !== 'fyers' && (o.note || '').includes('FYERS-PLACED QTY') &&
                     <span title="Includes shares you added in the FYERS app; the stop and target cover all of them"
                       style={{ marginLeft: 4, fontSize: 10, fontWeight: 700, color: '#c39bff' }}>+FYERS</span>}</td>
@@ -532,7 +546,7 @@ export default function Trades() {
               {orders.items.map(o => (
                 <tr key={o.id} className={hotOrders.has(o.id) ? 'row-new' : undefined}><td className="dim">{fmtDateTime(o.created_at)}</td>
                   <td className="dim">{o.closed_at ? fmtDateTime(o.closed_at) : '—'}</td>
-                  <td className="sym-cell">{bare(o.symbol)}</td>
+                  <td className="sym-cell">{bare(o.symbol)}<Learned o={o} /></td>
                   <td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td>

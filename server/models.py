@@ -291,6 +291,7 @@ class Order(Base):
             'working': self.status == 'pending', 'source': self.source,
             'pnl': self.pnl, 'result_r': self.result_r, 'unrealized': unreal, 'note': self.note,
             'ltp': last_price,   # live price (open positions) so the UI can show it next to entry
+            'booked_qty': self.booked_qty or 0,   # shares already closed (a part close): `qty` stays the full size
             'charges_est': charges_est, 'net_est': net_est,
             'gross_pnl': self.gross_pnl, 'charges': self.charges, 'exit_reason': self.exit_reason, 'closing': bool(self.exit_order_id),
         }
@@ -499,7 +500,7 @@ class DecisionLog(Base):
     """One row per decision on a ticket or position, with the market/engine context of that moment - what the
     engine offered, what the owner did with it (confirm, skip, edit, a manual order, a FYERS trade the platform
     took over) and how it ended (fill, exit). PURE RECORDING: written by server/decision_log.py, read only by the
-    export (GET /api/decision-log) and the daily study; nothing in the engine or the UI reads it.
+    export (GET /api/decision-log), the daily study and the lessons on the pages (first stops); no trading decision reads it.
 
     Deliberately NO foreign keys: a log row is written from its own short session, sometimes for an order the
     writer's transaction has only just committed - a constraint could only ever make a log write wait or fail."""

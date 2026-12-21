@@ -15,6 +15,7 @@ function ChartToggle({ v, set }) {
 export default function Insights() {
   const [s, setS] = useState(null)
   const [rev, setRev] = useState(null)
+  const [les, setLes] = useState(null)
   const [pnlKind, setPnlKind] = useState('bar')
   const [err, setErr] = useState('')
   const [tries, setTries] = useState(0)
@@ -24,6 +25,7 @@ export default function Insights() {
     api('/api/insights?mode=' + mode).then(setS).catch(e => setErr((e && e.message) || 'The server did not answer.'))
   }, [mode, tries])
   useEffect(() => { setRev(null); api('/api/insights/strategy-review?mode=' + mode).then(setRev).catch(() => {}) }, [mode, tries])
+  useEffect(() => { setLes(null); api('/api/insights/lessons?mode=' + mode).then(setLes).catch(() => {}) }, [mode, tries])
   if (err && !s) return (
     <div className="empty" role="alert"><div className="big">Could not load Insights</div>
       {err} <div style={{ marginTop: 12 }}><button className="btn" onClick={() => setTries(tries + 1)}>Try again</button></div></div>)
@@ -100,6 +102,18 @@ export default function Insights() {
         making twice your risk is +2R. <strong>Expectancy</strong> is the average R you earn per
         trade — positive means your system has an edge, independent of position size.
       </div>
+
+      {les?.lines?.length > 0 && (
+        <div className="panel" style={{ marginBottom: 16 }}>
+          <div className="panel-h"><h2>What your trades say</h2>
+            <span className="hint">{les.trades} closed trade{les.trades === 1 ? '' : 's'} · after {s.live_view ? 'estimated ' : ''}charges</span></div>
+          <div className="panel-b">
+            {les.lines.map(l => (
+              <div key={l.key} style={{ padding: '9px 0', borderBottom: '1px solid var(--border)', lineHeight: 1.5 }}>
+                <b>{l.title}</b>{l.few && <span className="faint" style={{ fontSize: 11.5 }} title="Fewer than 30 trades to compare. It can still be chance."> · early sign, not proof</span>}
+                <div className="dim">{l.text}</div></div>))}
+          </div>
+        </div>)}
 
       <div className="panel" style={{ marginBottom: 16 }}>
         <div className="panel-h"><h2>Daily P&L</h2><span className="hint">{s.sim ? 'practice ₹ per session' : fy ? "net ₹ per ended trading day · FYERS's figures where read" : 'realised ₹ per ended trading day'}</span>

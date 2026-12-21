@@ -1334,7 +1334,19 @@ def list_orders(user: User = Depends(require_user), db: Session = Depends(get_db
         query = query.filter(Order.side == side.upper())
     query = apply_sort(query, sort, _ORDERS_SORT, 'time')
     total, items = _paginate(query, page, page_size)
-    return {'items': [o.public() for o in items], 'total': total, 'page': page, 'page_size': page_size}
+    if status == 'awaiting':
+        from ..order_engine import _price_map
+        rows = _ticket_items(db, user, items, _price_map(db, user), mode)
+    else:
+        from .. import lessons
+        rows = lessons.on_history(db, user, items, [o.public() for o in items], mode)
+    return {'items': rows, 'total': total, 'page': page, 'page_size': page_size}
+
+
+def _ticket_items(db: Session, user: User, tickets: list, pm: dict, mode: str) -> list:
+    """Tickets waiting for Confirm, each with how often such a target is really reached and whether it is too big."""
+    from ..lessons import on_rows
+    return on_rows(db, user, [o.public(last_price=pm.get(_bare(o.symbol))) for o in tickets], 'awaiting', mode)
 
 
 @router.get('/positions')
@@ -1345,7 +1357,8 @@ def positions(user: User = Depends(require_user), db: Session = Depends(get_db),
     pm = _price_map(db, user)
     open_orders = (_scope(db.query(Order).filter_by(user_id=user.id, status='open'), user, mode)
                    .order_by(Order.created_at.desc()).all())
-    items = [o.public(last_price=pm.get(_bare(o.symbol))) for o in open_orders]
+    from ..lessons import on_rows
+    items = on_rows(db, user, [o.public(last_price=pm.get(_bare(o.symbol))) for o in open_orders], 'open', mode)
     running = round(sum((i['unrealized'] or 0) for i in items), 2)
     return {'items': items, 'total': len(items), 'running_pnl': running}
 
@@ -1357,7 +1370,8 @@ def working_orders(user: User = Depends(require_user), db: Session = Depends(get
             .order_by(Order.created_at.desc()).all())
     from ..order_engine import _price_map
     pm = _price_map(db, user)   # live CMP so the UI can show price vs entry on an unfilled order
-    items = [o.public(last_price=pm.get(_bare(o.symbol))) for o in rows] + _fyers_working(db, user, mode, pm)
+    from ..lessons import on_rows
+    items = on_rows(db, user, [o.public(last_price=pm.get(_bare(o.symbol))) for o in rows] + _fyers_working(db, user, mode, pm), 'working', mode)
     return {'items': items, 'total': len(items)}
 
 
@@ -1407,12 +1421,16 @@ def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
     # Semi tickets waiting for Confirm ride the same push, so a new one appears without a page refresh.
     waits = (_scope(db.query(Order).filter_by(user_id=user.id, status='awaiting'), user, mode)
              .order_by(Order.created_at.desc()).limit(50).all())
+    # Everything the page needs first; the hints last, so that nothing going wrong in them can touch the figures.
     pos = [o.public(last_price=pm.get(_bare(o.symbol))) for o in opens]
     wrk = [o.public(last_price=pm.get(_bare(o.symbol))) for o in pend] + _fyers_working(db, user, mode, pm)
-    return {'pnl': compute_pnl(db, user, mode), 'awaiting': {'items': [o.public(last_price=pm.get(_bare(o.symbol))) for o in waits],
-                                                             'total': len(waits)},
-            'positions': {'items': pos, 'total': len(pos),
-                          'running_pnl': round(sum((i['unrealized'] or 0) for i in pos), 2)},
+    tickets = [o.public(last_price=pm.get(_bare(o.symbol))) for o in waits]
+    pnl = compute_pnl(db, user, mode)
+    running = round(sum((i['unrealized'] or 0) for i in pos), 2)
+    from ..lessons import on_rows
+    pos, wrk, tickets = (on_rows(db, user, rows, kind, mode) for rows, kind in ((pos, 'open'), (wrk, 'working'), (tickets, 'awaiting')))
+    return {'pnl': pnl, 'awaiting': {'items': tickets, 'total': len(tickets)},
+            'positions': {'items': pos, 'total': len(pos), 'running_pnl': running},
             'working': {'items': wrk, 'total': len(wrk)}}
 
 
