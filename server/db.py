@@ -86,6 +86,21 @@ def _oracle_on_checkout(dbapi_conn, _record, _proxy) -> None:
     _oracle_on_connect(dbapi_conn, _record)
 
 
+def _dead_connection_is_replaced(eng) -> None:
+    """The pool pings a connection before handing it out and replaces a dead one - but only when the driver reports it
+    as a database error. python-oracledb's ping on a connection the server dropped raises a bare OSError
+    (BrokenPipeError, production 2026-12-21 11:33: five page loads failed), which the pool lets through. Answer
+    "dead" instead, so the pool opens a fresh connection and the request goes on."""
+    ping = eng.dialect.do_ping
+
+    def do_ping(dbapi_connection):
+        try:
+            return ping(dbapi_connection)
+        except OSError:
+            return False
+    eng.dialect.do_ping = do_ping
+
+
 def _build_engine():
     dsn = os.environ.get('DB_DSN')  # Oracle ADB TLS connect string (set on OKE; see deploy/helm)
     if dsn:
@@ -98,6 +113,7 @@ def _build_engine():
         from sqlalchemy import event
         event.listen(eng, 'connect', _oracle_on_connect)
         event.listen(eng, 'checkout', _oracle_on_checkout)
+        _dead_connection_is_replaced(eng)
         return eng
     db_url = os.environ.get('DATABASE_URL', f'sqlite:///{ROOT / "data" / "radar.db"}')
     connect_args = {'check_same_thread': False} if db_url.startswith('sqlite') else {}

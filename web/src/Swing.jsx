@@ -83,13 +83,14 @@ function MySwing() {
     try { setAdopt((await api('/api/swing/adoptable')).trades) } catch (e) { setMsg('Error: ' + e.message) }
   }
   const doAdopt = async (t) => {
-    setMsg('')
+    if (busy) return                                   // a double tap must not send it twice
+    setBusy('adopt'); setMsg('')
     try {
       await api('/api/swing/adopt', { method: 'POST', body: { symbol: t.symbol, side: t.side } })
       setMsg(`${t.side === 'BUY' ? 'Buy' : 'Sell'} of ${t.qty} ${bare(t.symbol)} now counts as swing.`)
-      await loadAdopt()
+      setAdopt(a => (a || []).filter(x => !(x.symbol === t.symbol && x.side === t.side)))
     } catch (e) { setMsg('Error: ' + e.message) }
-    finally { load() }
+    finally { setBusy(null); load() }
   }
   const settle = async (o, filled) => {
     setBusy(o.id); setMsg('')
@@ -152,7 +153,7 @@ function MySwing() {
           <button className="btn" onClick={loadAdopt}>Check today’s FYERS trades</button>
           {adopt && (adopt.length === 0 ? <span className="dim"> Nothing to adopt today.</span>
             : <ul style={{ margin: '8px 0 0' }}>{adopt.map(t => <li key={t.symbol + t.side}>{t.side} {t.qty} {bare(t.symbol)} @ {px2(t.avg)}{' '}
-                <button className="btn primary" onClick={() => doAdopt(t)}>Count as swing</button></li>)}</ul>)}</div>}
+                <button className="btn primary" disabled={!!busy} onClick={() => doAdopt(t)}>{busy === 'adopt' ? 'Saving…' : 'Count as swing'}</button></li>)}</ul>)}</div>}
         <Holdings rows={m.holdings} title="Holdings" hint={live ? '(live, from filled orders placed by this app)' : '(paper)'} />
         <Holdings rows={m.other_holdings} title={`Earlier ${m.other_mode} holdings`} hint="(from before the account mode changed; not traded by the current mode)" />
         {m.awaiting > 0 && <div className="banner warn" style={{ margin: '16px 0 0' }} role="status">

@@ -3431,13 +3431,13 @@ def _resolve_entry(o: Order, info: dict) -> bool:
     """Advance a PENDING live entry from its order-book record. A cancelled order that had already
     part-filled becomes an OPEN position of the filled size (it is real and needs a stop)."""
     st, fq = info.get('status'), int(info.get('filled_qty') or 0)
-    if st == 'filled' or (st == 'cancelled' and fq > 0):
-        if st == 'cancelled' and fq < int(o.qty or 0):
+    if st == 'filled' or (st in ('cancelled', 'rejected') and fq > 0):    # what filled is held, however the rest ended
+        if st != 'filled' and fq < int(o.qty or 0):
             if o.margin_used and o.qty:
                 o.margin_used = round(o.margin_used * fq / o.qty, 2)
             o.note = ((o.note or '') + f' [PART FILL {fq}/{o.qty}]')[:255]
             o.qty = fq
-        elif st == 'filled' and fq > 0 and fq != int(o.qty or 0):
+        elif fq > 0 and fq != int(o.qty or 0):
             # FYERS filled a different size than the row says (a size change that reached FYERS but was not saved
             # here, or the reverse). What is HELD is what FYERS filled: the row follows, so the stop is sized to it.
             if o.margin_used and o.qty:
@@ -4344,6 +4344,7 @@ def _mirror_manual_working(user_id, book: dict, legs: set, held: dict | None = N
                       'stop_price': v.get('stop_price') if typ in (3, 4) else None,
                       'type': {1: 'limit', 2: 'market', 3: 'stop', 4: 'stop-limit'}.get(typ, str(typ)),
                       'status': 'pending', 'mode': 'live', 'source': 'fyers', 'readonly': True,
+                      'product': str(v.get('product') or 'INTRADAY').upper(),
                       'kind': 'exit' if is_exit else 'entry'})
     try:
         from .broker_orders import set_manual_working
@@ -4573,6 +4574,52 @@ def _clamp_stop(sym: str, side: str, stop: float, ltp):
     return stop, False
 
 
+def _planned_levels(db: Session, user: User, book: dict, sym: str, side: str, qty: int, cost, ref: float) -> tuple:
+    """(stop, target, saved stop NOT used) - the levels the owner set in the app for the FYERS entry order(s) that ARE the `qty` shares being adopted.
+    An earlier order in the stock - its position long closed - must never lend its levels to this one, so they are used
+    only when it is certain which orders these shares came from:
+      * the user's entry-side fills in the stock today, less the orders earlier rows were made from, add up to exactly
+        these shares; or
+      * exactly one such order filled this many shares at this lot's proven price (`cost`).
+    Otherwise the newest order's saved stop is used when it is nearer the price than the default stop at `ref` (the
+    quantity was allowed on the strength of it, so the risk must never end up larger), and no target. Several orders in one lot: the stop nearest the price - counting the
+    default for an order without one, as the app showed it - and the newest order's target."""
+    from .models import FyersOrderPlan
+    buy = 1 if side == 'LONG' else -1
+    taken = {str(b) for (b,) in db.query(Order.broker_order_id).filter(
+        Order.user_id == user.id, Order.mode == 'live', Order.broker_order_id.isnot(None)).all()}
+    fills = [(str(bid), int(v.get('filled_qty') or 0), float(v.get('traded_price') or 0)) for bid, v in book.items()
+             if str(bid) not in taken and watchpins.bare(str(v.get('symbol') or '')) == sym and int(v.get('filled_qty') or 0)
+             and int(v.get('side') or 0) == buy and not _app_tagged(v.get('tag'))
+             and str(v.get('product') or 'INTRADAY').upper() == 'INTRADAY']
+    if not fills:
+        return None, None, None
+    sure = True
+    if sum(f for _, f, _ in fills) != int(qty):
+        match = [x for x in fills if cost is not None and x[1] == int(qty) and abs(x[2] - float(cost)) <= 0.011]
+        sure = len(match) == 1
+        fills = match if sure else [max(fills, key=lambda x: (len(x[0]), x[0]))]
+    try:
+        plans = {p.broker_order_id: p for p in db.query(FyersOrderPlan).filter(
+            FyersOrderPlan.user_id == user.id, FyersOrderPlan.broker_order_id.in_([x[0] for x in fills])).all()}
+    except Exception as e:                               # never a reason to leave a position without its default stop
+        print(f'[order-engine] planned stop not read for user {user.id}: {type(e).__name__}')
+        return None, None, None
+    if not sure:
+        mine = plans[fills[0][0]].stop if fills[0][0] in plans else None
+        if not mine:
+            return None, None, None
+        std = _default_stop(db, sym, side, ref)[0]
+        nearer = std < mine < ref if side == 'LONG' else std > mine > ref
+        return (mine, None, None) if nearer else (None, None, mine)
+    stops = [plans[b].stop for b, _, _ in fills if b in plans and plans[b].stop]
+    if stops and len(stops) < len(fills):
+        stops += [_default_stop(db, sym, side, px)[0] for b, _, px in fills if px and not (b in plans and plans[b].stop)]
+    newest = max(fills, key=lambda x: (len(x[0]), x[0]))[0]
+    return ((max(stops) if side == 'LONG' else min(stops)) if stops else None,
+            plans[newest].target if newest in plans else None, None)
+
+
 def _adopt_position(db: Session, user: User, sym: str, side: str, qty: int, avg, book: dict, legs: set,
                     ltp=None, app_id=None, token=None) -> int:
     """A position opened in FYERS becomes a platform row (source 'fyers'). The user's own exit orders become its legs
@@ -4622,6 +4669,17 @@ def _adopt_position(db: Session, user: User, sym: str, side: str, qty: int, avg,
     else:
         left += targets
     how = clamped = None
+    plan_stop, plan_target, unused = _planned_levels(db, user, book, sym, side, int(qty), cost,
+                                                     float(last) if (approx and last) else float(avg))
+    if plan_target and not o.target and not targets and not _stop_side_marketable(side, plan_target, last or avg):
+        o.target, o.target_locked = plan_target, 1       # set by the owner in the app while the order was waiting
+    basis = float(last) if (approx and last) else float(avg)
+    if plan_stop and ((plan_stop >= basis) if side == 'LONG' else (plan_stop <= basis)):
+        unused, plan_stop = plan_stop, None              # the order was re-priced past it in FYERS: no longer a stop
+    if not o.stop and plan_stop:
+        o.stop_order_id = None
+        o.stop, clamped = _clamp_stop(sym, side, plan_stop, ltp)
+        how = 'the stop you set in the app'
     if not o.stop:
         o.stop_order_id = None
         # From the true entry; with only an approximate entry, from the LAST PRICE (a day average can sit far from
@@ -4633,10 +4691,14 @@ def _adopt_position(db: Session, user: User, sym: str, side: str, qty: int, avg,
     db.flush()
     o.user_fills_absorbed = _user_exit_fills(book, o, _open_legs(db, user.id))   # so far: all in its quantity
     if how:
-        _note_once(o, 'DEFAULT STOP', f': {o.stop:g} ({how}{"; moved beyond the last price" if clamped else ""})')
-    extra = (f' It had no stop of its own in FYERS, so a stop at {o.stop:g} ({how}) is being placed.' if how
+        _note_once(o, 'YOUR STOP' if plan_stop else 'DEFAULT STOP', f': {o.stop:g} ({how}{"; moved beyond the last price" if clamped else ""})')
+    extra = (f' A stop at {o.stop:g} ({how}) is being placed.' if how and plan_stop
+             else f' It had no stop of its own in FYERS, so a stop at {o.stop:g} ({how}) is being placed.' if how
              else f' Your FYERS stop at {o.stop:g} is now its stop: the platform manages it from here (its size '
                   f'follows the position; change its price in FYERS or the app).')
+    if unused and how:
+        extra += (f' The stop you had set in the app ({unused:g}) was NOT used: it was on the wrong side of the entry, or your '
+                  f'trades in this stock today could not be told apart. Change the stop on the position if you want another level.')
     if clamped:
         extra += f' (The price had already passed the default level, so the stop is set just beyond {float(ltp):g}.)'
     if left:
@@ -4918,6 +4980,47 @@ def _adopt_broker_prices(o: Order, book: dict) -> int:
             o.target = broker
             o.target_locked = 1                        # the user's price: the dynamic target must not move it
             _note_once(o, 'TARGET CHANGED IN FYERS', f' to {broker:g}')
+        changed = 1
+    return changed
+
+
+def _adopt_entry_edit(o: Order, info: dict) -> int:
+    """The user changed the quantity or limit price of a WORKING entry order in the FYERS app: the row follows, so the
+    app shows what will really be bought (owner 2026-12-21: 100 raised to 200 in FYERS still showed 100). As for the
+    protective legs, a difference counts only when two consecutive passes read the same broker value - one book read
+    taken just before an edit made in our own app must not undo it. Returns 1 if changed."""
+    from .broker_orders import _tick
+    bid = str(o.broker_order_id)
+    changed = 0
+    if info.get('status') != 'pending':
+        for f in ('entry_qty', 'entry_price'):
+            _PRICE_SEEN.pop((bid, f), None)
+        return 0
+    try:
+        qty = int(info.get('qty') or 0)
+        price = float(info.get('limit_price') or 0) if info.get('type') == 1 else 0.0
+    except (TypeError, ValueError):
+        return 0
+    limit = (o.order_type or 'limit') == 'limit'
+    for field, broker, same in (
+            ('entry_qty', qty, qty == int(o.qty or 0)),
+            ('entry_price', price, o.entry is not None and abs(price - _tick(float(o.entry), _fy_symbol(o.symbol))) < 1e-6)):
+        key = (bid, field)
+        if broker <= 0 or same or (field == 'entry_price' and not limit):
+            _PRICE_SEEN.pop(key, None)
+            continue
+        if _PRICE_SEEN.get(key) != broker:
+            _PRICE_SEEN[key] = broker                  # first sighting: confirm on the next pass
+            continue
+        _PRICE_SEEN.pop(key, None)
+        if field == 'entry_qty':
+            if o.margin_used and o.qty:
+                o.margin_used = round(o.margin_used * broker / o.qty, 2)
+            _note_once(o, 'QTY CHANGED IN FYERS', f' {o.qty} to {broker}')
+            o.qty = broker
+        else:
+            _note_once(o, 'ENTRY CHANGED IN FYERS', f' to {broker:g}')
+            o.entry = broker
         changed = 1
     return changed
 
@@ -5574,18 +5677,33 @@ def _sync_open(db: Session, user: User, app_id, token, o: Order, book: dict, get
         # unprotected position): cancel them, book what they filled, close the remainder.
         positions = get_net()
         net = (positions or {}).get(watchpins.bare(o.symbol)) if positions is not None else None
-        flat_now = net is not None and int(net.get('net_qty') or 0) == 0      # LISTED at 0 - an empty reply is not
-        if not flat_now:
+        # (less an open cover / bracket order's shares: a separate position, never this row's. The order book and this
+        # read are not the same moment, so nothing is done until a second pass in a row agrees.)
+        nq_f = int((net or {}).get('net_qty') or 0) - _cover_order_net(book, watchpins.bare(o.symbol))
+        flat_now = net is not None and nq_f == 0             # LISTED at 0 - an empty reply is not
+        # The account is net the OTHER way (our leg and the user's own exit order together closed more than was held):
+        # a stop left working here would add to that reversed position (review 2026-12-21).
+        reversed_now = net is not None and bool(nq_f) and (nq_f > 0) != (o.side == 'LONG')
+        if not (flat_now or reversed_now):
             _FLAT_SEEN.pop(o.id, None)
         elif not _FLAT_SEEN.get(o.id):
             _FLAT_SEEN[o.id] = 1                         # first flat read: cancel nothing until the next one agrees
         else:
             _FLAT_SEEN.pop(o.id, None)
             for attr in ('stop_order_id', 'target_order_id'):
-                if getattr(o, attr):
-                    cancel(getattr(o, attr))
+                bid = getattr(o, attr)
+                if bid:
+                    cancel(bid)
                     _drop_leg(o, attr, book)
+                    setattr(o, attr, bid)            # stays on the closed row: a cancel that failed is retried by its sweep
             px, quality = _flat_exit_price(db, o, net, book)
+            if reversed_now:
+                mark_closed(o, px, note=f'Closed at broker: exit orders filled more than was held (account now net {nq_f}).'
+                            + _flat_note(quality), reason='manual')
+                _alert(db, user, o, 'reversed', f'{watchpins.bare(o.symbol)}: exit orders together closed more than this '
+                       f'{o.side} position held. FYERS now shows {nq_f:+d} shares - a position the other way. The old stop '
+                       f'and target are being cancelled. Check it in the FYERS app now.')
+                return 1
             mark_closed(o, px, note='Closed at broker (position flat) after a part fill of its exit orders.'
                         + _flat_note(quality), reason='manual')
             return 1
@@ -5946,7 +6064,8 @@ def _orb_replaceable(old, side, entry, stop):
     if old is None or old.side != side:
         return None
     sig = _orb_sig(old)
-    if sig is None or '[EDITED]' in (old.note or '') or '[CONFIRMED' in (old.note or ''):
+    if sig is None or '[EDITED]' in (old.note or '') or '[CONFIRMED' in (old.note or '') \
+            or 'CHANGED IN FYERS' in (old.note or ''):
         return None                                      # the owner acted on it (edited / confirmed): theirs
     se, ss = sig
     same = lambda a, b: abs(float(a or 0) - float(b or 0)) <= 1e-6
@@ -6518,13 +6637,18 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
             if _resolve_entry(o, info):
                 changed += 1
                 db.commit()
-            elif 0 < fq < int(o.qty or 0) and _age(o.exit_sent_at or o.created_at) >= _PARTIAL_ENTRY_WAIT_SECONDS:
+            elif 0 < fq < max(int(info.get('qty') or 0), int(o.qty or 0)) \
+                    and _age(o.exit_sent_at or o.created_at) >= _PARTIAL_ENTRY_WAIT_SECONDS:
+                # (the larger of FYERS's size and the row's: the user may have raised it there, or lowered it to
+                # what had already filled - either way what is held must get its stop now)
                 # Part-filled and stuck: cancel the rest. The next pass sees it cancelled-with-fills and
                 # turns the filled part into a protected open position.
                 try:
                     cancel_live_order(own.app_id, token, o.broker_order_id)
                 except OrderError:
                     pass
+            elif not fq:
+                changed += _adopt_entry_edit(o, info)
         if o.status == 'open':
             if o.user_fills_absorbed is None and _row_book(o):
                 _absorbed(db, o, book)                  # count the user's exit fills already reflected (first sight)

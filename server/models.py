@@ -520,6 +520,17 @@ class DecisionLog(Base):
     __table_args__ = (Index('ix_decision_log_user_day', 'user_id', 'day'),)
 
 
+class FyersOrderPlan(Base):
+    """The stop / target the owner set in this app for one of their UNFILLED entry orders placed in FYERS (which holds
+    neither on such an order). Read once, when the filled order is adopted (order_engine._adopt_position)."""
+    __tablename__ = 'fyers_order_plans'
+    user_id = Column(Integer, ForeignKey('users.id'), primary_key=True)
+    broker_order_id = Column(String(64), primary_key=True)      # (per user: two logins can share one FYERS account)
+    stop = Column(Float)
+    target = Column(Float)
+    created_at = Column(DateTime, default=_now)
+
+
 class SwingBars(Base):
     """Daily bars for one symbol, kept for the swing (multi-day) momentum list. `bars` is a JSON list of
     [day, open, high, low, close, volume] rows, oldest first (about a year)."""

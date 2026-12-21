@@ -93,6 +93,8 @@ app.include_router(alerts.router)
 app.include_router(insights.router)
 app.include_router(family.router)
 app.include_router(trading.router)
+from .routers import fyers_orders as fyers_orders_router   # noqa: E402
+app.include_router(fyers_orders_router.router)   # change / cancel the owner's own waiting orders placed in FYERS
 from .routers import decision_log as decision_log_router   # noqa: E402
 app.include_router(decision_log_router.router)   # GET /api/decision-log (read-only export)
 app.include_router(watchlist.router)

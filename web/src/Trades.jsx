@@ -175,7 +175,21 @@ export default function Trades() {
     setClosingAll(false); refreshLive(); loadOrders()
   }
   const onTargetSaved = () => { refreshLive(); loadOrders() }
-  const cancel = async (id) => { await api(`/api/orders/${id}/cancel`, { method: 'POST' }); refreshLive(); loadOrders() }
+  const cancel = async (id) => {
+    setWorkMsg('')
+    try { await api(`/api/orders/${id}/cancel`, { method: 'POST' }) } catch (e) { setWorkMsg(e.message || 'Could not cancel') }
+    finally { refreshLive(); loadOrders() }
+  }
+  // Orders placed in the FYERS app: changed and cancelled at FYERS through their own endpoint.
+  const fy = (o) => '/api/fyers-orders/' + o.broker_order_id
+  const can = (o, f) => (o.editable || []).includes(f)
+  const [cancelling, setCancelling] = useState(null)
+  const [workMsg, setWorkMsg] = useState('')
+  const cancelFyers = async (o) => {
+    setCancelling(o.id); setWorkMsg('')
+    try { await api(fy(o) + '/cancel', { method: 'POST' }) } catch (e) { setWorkMsg(e.message || 'Could not cancel') }
+    finally { setCancelling(null); refreshLive(); loadOrders() }
+  }
   // Semi mode: the engine prepared these (awaiting); the user fires or drops them.
   const confirmOrder = async (id) => {
     try {
@@ -398,10 +412,15 @@ export default function Trades() {
           </div>
         </div>
       )}
+      {workMsg && (
+        <div className="banner err" role="alert" style={{ marginBottom: 12, display: 'flex', gap: 10, alignItems: 'center' }}>
+          <span style={{ flex: 1, minWidth: 0 }}>{workMsg}</span>
+          <button className="btn" onClick={() => setWorkMsg('')}>OK</button>
+        </div>)}
       {working.length > 0 && (
         <div className="panel" style={{ marginBottom: 16 }}>
           <div className="panel-h"><h2>Working orders</h2>
-            <span className="hint">Not filled yet — waiting for your entry. Cancel any time.</span></div>
+            <span className="hint">Not filled yet. Change (✎) or cancel any time; changes go straight to FYERS on live orders.</span></div>
           <div className="tbl-wrap" style={{ maxHeight: 'none' }}>
             <table>
               <thead><tr><th>Symbol</th><th>Via</th><th>Side</th><th className="num">Qty</th><th className="num">Entry</th>
@@ -411,17 +430,23 @@ export default function Trades() {
                   <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
                     <td><SourceTag src="fyers" /></td>
                     <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
-                    <td className="num">{o.qty}</td>
-                    <td className="num">{o.entry != null && o.entry !== 0 ? fmt(o.entry) : o.type}</td>
+                    {can(o, 'qty') ? <EditLevelCell key="qty" o={o} field="qty" base={fy(o)} onSaved={onTargetSaved} /> : <td className="num">{o.qty}</td>}
+                    {can(o, 'entry') ? <EditLevelCell key="entry" o={o} field="entry" base={fy(o)} onSaved={onTargetSaved} />
+                      : can(o, 'trigger') && o.kind !== 'exit' ? <EditLevelCell key="trigger" o={o} field="trigger" base={fy(o)} onSaved={onTargetSaved} />
+                      : <td className="num">{o.entry != null && o.entry !== 0 ? fmt(o.entry) : o.type}</td>}
                     <td className="num">{o.ltp != null ? fmt(o.ltp) : '—'}</td>
-                    <td className="num">{o.stop_price ? fmt(o.stop_price) : '—'}</td>
-                    <td className="num">—</td>
+                    {can(o, 'stop') ? <EditLevelCell key="stop" o={o} field="stop" base={fy(o)} onSaved={onTargetSaved}
+                        hint={o.stop_auto ? 'The stop the platform will place when this order fills. Change it with ✎.' : undefined} />
+                      : can(o, 'trigger') && o.kind === 'exit' ? <EditLevelCell key="trigger" o={o} field="trigger" base={fy(o)} onSaved={onTargetSaved} />
+                      : <td className="num">—</td>}
+                    {can(o, 'target') ? <EditLevelCell key="target" o={o} field="target" base={fy(o)} onSaved={onTargetSaved} /> : <td className="num">—</td>}
                     <td><span className="chip WATCH" title={o.kind === 'exit'
-                      ? 'Your own exit order in the FYERS app for a position the platform manages. Change or cancel it there; the platform\'s stop and target cover only what it does not.'
-                      : 'Placed in the FYERS app. Change or cancel it there; once it fills, the platform manages the position.'}>
+                      ? 'Your own exit order, placed in the FYERS app, for a position the platform manages. The platform\'s stop and target cover only what it does not.'
+                      : 'Placed in the FYERS app. Once it fills, the platform manages the position with the stop and target shown here.'}>
                       {o.kind === 'exit' ? 'FYERS exit order' : 'Placed in FYERS'}</span></td>
                     <td className="num"><div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
-                      <button className="btn" onClick={() => setChartFor(o)}>Chart</button></div></td></tr>
+                      <button className="btn" onClick={() => setChartFor(o)}>Chart</button>
+                      {o.editable && <button className="btn" disabled={cancelling === o.id} onClick={() => cancelFyers(o)}>{cancelling === o.id ? 'Cancelling…' : 'Cancel'}</button>}</div></td></tr>
                 ) : (
                   <tr key={o.id}><td className="sym-cell">{bare(o.symbol)}</td>
                     <td><SourceTag src={o.source} /></td>
@@ -483,7 +508,7 @@ export default function Trades() {
           <Select value={f.status} onChange={v => { setPage(1); setF({ ...f, status: v }) }} options={[
             { value: '', label: 'All statuses' }, { value: 'pending', label: 'Working' },
             { value: 'open', label: 'Open' }, { value: 'closed', label: 'Closed' },
-            { value: 'cancelled', label: 'Cancelled' }]} />
+            { value: 'cancelled', label: 'Cancelled' }, { value: 'rejected', label: 'Rejected' }]} />
           <Select value={sort} onChange={v => { setPage(1); setSort(v) }} width={170} options={[
             { value: 'time', label: 'Placed (newest)' }, { value: 'time_asc', label: 'Placed (oldest)' },
             { value: 'exit', label: 'Exit (newest)' }, { value: 'exit_asc', label: 'Exit (oldest)' },
@@ -524,6 +549,7 @@ export default function Trades() {
                     : <td className={'num ' + (o.pnl >= 0 ? 'up' : 'down')}>{o.pnl != null ? money(o.pnl) : '—'}</td>}
                   <td className={'num ' + ((o.result_r || 0) >= 0 ? 'up' : 'down')}>{o.result_r != null ? o.result_r + 'R' : '—'}</td></tr>
               ))}
+              {!orders.items.length && <tr><td colSpan="14"><div className="empty">{f.q || f.side || f.status ? 'No orders match these filters.' : 'No orders yet.'}</div></td></tr>}
             </tbody>
           </table>
         </div>
@@ -539,7 +565,7 @@ export default function Trades() {
 
 // Editable level cell on an open position — a dedicated CTA to CHANGE the stop or the target (separate
 // from Close, which exits at CMP). Saving POSTs the new value; the auto-exit then uses it.
-function EditLevelCell({ o, field, onSaved }) {
+function EditLevelCell({ o, field, onSaved, base, hint }) {
   const isQty = field === 'qty'
   const [editing, setEditing] = useState(false)
   const [val, setVal] = useState(o[field] != null ? String(o[field]) : '')
@@ -547,7 +573,7 @@ function EditLevelCell({ o, field, onSaved }) {
   const show = (v) => (v == null ? '—' : (isQty ? v : fmt(v)))
   const save = async () => {
     try {
-      await api(`/api/orders/${o.id}/${field}`, { method: 'POST',
+      await api(`${base || '/api/orders/' + o.id}/${field}`, { method: 'POST',
         body: { [field]: isQty ? Math.round(Number(val)) : Number(val) } })
       setErr(''); setEditing(false); onSaved && onSaved()
     } catch (e) { setErr(e.message || 'Error') }
@@ -555,7 +581,7 @@ function EditLevelCell({ o, field, onSaved }) {
   if (!editing) {
     return (
       <td className="num">
-        <span>{show(o[field])}</span>{' '}
+        <span title={hint} className={hint ? 'dim' : undefined}>{show(o[field])}</span>{' '}
         <button className="btn" title={'Change ' + field} style={{ padding: '2px 6px', fontSize: 11 }}
           onClick={() => { setVal(o[field] != null ? String(o[field]) : ''); setEditing(true) }}>✎</button>
       </td>

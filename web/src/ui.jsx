@@ -24,7 +24,7 @@ export const Chip = ({ state, prov, children }) => (
 // Fully-styled dropdown (custom menu so options are themed, unlike native <select>).
 export function Select({ value, onChange, options, placeholder = 'Select', width, disabled = false }) {
   const [open, setOpen] = useState(false)
-  const [rect, setRect] = useState(null)
+  const [pos, setPos] = useState(null)
   const ref = useRef(null)
   const menuRef = useRef(null)
 
@@ -36,7 +36,10 @@ export function Select({ value, onChange, options, placeholder = 'Select', width
       if (menuRef.current && menuRef.current.contains(e.target)) return
       setOpen(false)
     }
-    const onScroll = () => setOpen(false)
+    const onScroll = (e) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return   // scrolling the list itself
+      setOpen(false)
+    }
     document.addEventListener('mousedown', close, true)
     window.addEventListener('resize', onScroll)
     window.addEventListener('scroll', onScroll, true)
@@ -48,8 +51,17 @@ export function Select({ value, onChange, options, placeholder = 'Select', width
   }, [open])
 
   useLayoutEffect(() => {
-    if (open && ref.current) setRect(ref.current.getBoundingClientRect())
-  }, [open])
+    if (!open) { setPos(null); return }
+    if (!ref.current || !menuRef.current) return
+    // Below the button when the whole list fits there; otherwise on the side with more room, scrolling if still too tall.
+    const r = ref.current.getBoundingClientRect(), GAP = 6, EDGE = 8
+    const need = Math.min(menuRef.current.scrollHeight + 2, 260)
+    const below = window.innerHeight - r.bottom - GAP - EDGE, above = r.top - GAP - EDGE
+    const up = below < need && above > below
+    const left = Math.max(EDGE, Math.min(r.left, window.innerWidth - Math.max(menuRef.current.offsetWidth, r.width) - EDGE))
+    setPos({ left, minWidth: r.width, maxHeight: Math.max(80, Math.min(260, up ? above : below)),
+      ...(up ? { top: 'auto', bottom: window.innerHeight - r.top + GAP } : { top: r.bottom + GAP }) })
+  }, [open, options.length])
 
   const cur = options.find(o => String(o.value) === String(value))
   return (
@@ -59,10 +71,10 @@ export function Select({ value, onChange, options, placeholder = 'Select', width
         <span className={cur ? '' : 'faint'}>{cur ? cur.label : placeholder}</span>
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6l4 4 4-4" /></svg>
       </button>
-      {open && !disabled && rect && createPortal(
+      {open && !disabled && createPortal(
         // Rendered to <body> with fixed positioning so it never gets clipped by table/modal overflow.
         <div className="sel-menu" ref={menuRef} style={{
-          position: 'fixed', top: rect.bottom + 6, left: rect.left, minWidth: rect.width, zIndex: 9999 }}>
+          position: 'fixed', boxSizing: 'border-box', zIndex: 9999, ...(pos || { top: 0, left: 0, minWidth: 0, visibility: 'hidden' }) }}>
           {options.map(o => (
             <button type="button" key={o.value} disabled={o.disabled}
               className={'sel-opt' + (String(o.value) === String(value) ? ' active' : '')}

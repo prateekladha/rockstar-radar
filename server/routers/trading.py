@@ -1296,6 +1296,12 @@ async def cancel_order(oid: int, user: User = Depends(require_user), db: Session
             info = fetch_orderbook(app_id, token).get(o.broker_order_id)
         except OrderError:
             info = None
+        db.refresh(o)      # the engine may have changed the row (size, status) during the FYERS calls above
+        if o.status != 'pending':
+            if o.status == 'open':
+                return JSONResponse({'error': f'The order had already filled ({o.qty} shares). It is now an '
+                                     'open position; use Close to exit it.'}, status_code=409)
+            return o.public()
         if info and _resolve_entry(o, info):
             db.commit()
             if o.status == 'open':
@@ -1351,13 +1357,13 @@ def working_orders(user: User = Depends(require_user), db: Session = Depends(get
             .order_by(Order.created_at.desc()).all())
     from ..order_engine import _price_map
     pm = _price_map(db, user)   # live CMP so the UI can show price vs entry on an unfilled order
-    items = [o.public(last_price=pm.get(_bare(o.symbol))) for o in rows] + _fyers_working(user, mode, pm)
+    items = [o.public(last_price=pm.get(_bare(o.symbol))) for o in rows] + _fyers_working(db, user, mode, pm)
     return {'items': items, 'total': len(items)}
 
 
-def _fyers_working(user: User, mode: str, pm: dict) -> list:
+def _fyers_working(db: Session, user: User, mode: str, pm: dict) -> list:
     """One book (2026-12-16): the user's own unfilled intraday orders placed directly in FYERS, as the engine last
-    saw them - read-only rows (no edit/cancel here; they become positions once filled). Live book only."""
+    saw them (no row of ours until they fill; changed through /api/fyers-orders). Live book only."""
     if user.sim_enabled or getattr(user, 'trading_mode', 'paper') != 'live' or (mode and mode != 'live'):
         return []
     try:
@@ -1365,7 +1371,8 @@ def _fyers_working(user: User, mode: str, pm: dict) -> list:
         from ..order_engine import _one_book
         if not _one_book(user):
             return []
-        return [{**i, 'ltp': pm.get(_bare(i.get('symbol') or ''))} for i in manual_working(user.id)]
+        from .fyers_orders import working_items
+        return [{**i, 'ltp': pm.get(_bare(i.get('symbol') or ''))} for i in working_items(db, user, manual_working(user.id))]
     except Exception:
         return []
 
@@ -1401,7 +1408,7 @@ def trades_snapshot(db: Session, user: User, mode: str = '') -> dict:
     waits = (_scope(db.query(Order).filter_by(user_id=user.id, status='awaiting'), user, mode)
              .order_by(Order.created_at.desc()).limit(50).all())
     pos = [o.public(last_price=pm.get(_bare(o.symbol))) for o in opens]
-    wrk = [o.public(last_price=pm.get(_bare(o.symbol))) for o in pend] + _fyers_working(user, mode, pm)
+    wrk = [o.public(last_price=pm.get(_bare(o.symbol))) for o in pend] + _fyers_working(db, user, mode, pm)
     return {'pnl': compute_pnl(db, user, mode), 'awaiting': {'items': [o.public(last_price=pm.get(_bare(o.symbol))) for o in waits],
                                                              'total': len(waits)},
             'positions': {'items': pos, 'total': len(pos),
