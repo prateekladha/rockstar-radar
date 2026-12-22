@@ -85,13 +85,13 @@ const call = (side) => side === 'SHORT' ? 'SELL' : 'BUY'
 const pct = (v) => (v > 0 ? '+' : '') + v.toFixed(2) + '%'
 function modelLines(m, o) {
   const t = m.today
-  const today = t ? `Model today (testing): ${call(t.side)}${t.sure ? '' : ' (low confidence)'}` : null
+  const today = t ? `Model today (testing${t.side_test ? ', weak side' : ''}): ${call(t.side)}${t.sure ? '' : ' (low confidence)'}` : null
   const which = o.source === 'auto' ? [['ORB', m.orb]] : o.source === 'auto_smc' ? [['SMC', m.smc]] : [['ORB', m.orb], ['SMC', m.smc]]
   const sig = which.filter(([, x]) => x && x.n).map(([n, x]) => `${n} on this stock: ${x.won} won, ${x.n - x.won} lost (${rs(x.net)})`)
   const g = o.side === 'SHORT' ? m.gap_up : m.gap_down, base = o.side === 'SHORT' ? m.base?.faded : m.base?.rose
   const gap = g && g.n ? (o.side === 'SHORT' ? 'Opens 1%+ up → falls by 3 pm: ' : 'Opens 1%+ down → rises by 3 pm: ')
     + (g.n < 20 ? `too few days to say (${g.n})` : `${Math.round(100 * (o.side === 'SHORT' ? g.faded : g.rose) / g.n)}% of days (usual ${base}%)`) : null
-  const pick = m.pick ? `Model's last call: ${dayLabel(m.pick.day)} ${call(m.pick.side)} → ${pct(m.pick.net_pct)}` : null
+  const pick = m.pick ? `Model's last call${m.pick.side_test ? ' (weak side)' : ''}: ${dayLabel(m.pick.day)} ${call(m.pick.side)} → ${pct(m.pick.net_pct)}` : null
   return { today, sig, gap, pick }
 }
 function modelTip(m) {

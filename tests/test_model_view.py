@@ -75,12 +75,15 @@ class ModelViewTest(unittest.TestCase):
         db = session()
         db.add(ModelView(name='today', data=json.dumps({'day': '2026-12-23', 'at': '09:20:05', 'sure': False,
                                                          'picks': [{'stock': 'SBIN', 'side': 'SHORT', 'rank': 1},
-                                                                   {'stock': 'NEWCO', 'side': 'SHORT', 'rank': 2}]}))); db.commit()
+                                                                   {'stock': 'NEWCO', 'side': 'SHORT', 'rank': 2},
+                                                                   {'stock': 'BUYCO', 'side': 'LONG', 'rank': 1, 'side_test': True}]}))); db.commit()
         with patch.object(model_view, '_today_ist', return_value='2026-12-23'):
             model_view.clear_cache()
             self.assertEqual(model_view.card(db, 'NSE:SBIN-EQ')['today'], {'stock': 'SBIN', 'side': 'SHORT', 'rank': 1, 'sure': False, 'at': '09:20:05'})
             self.assertEqual(model_view.card(db, 'NSE:NEWCO-EQ')['today']['rank'], 2)    # picked, though it has no evening card
             self.assertNotIn('today', model_view.card(db, 'NSE:TCS-EQ') or {})
+            self.assertEqual(model_view.card(db, 'NSE:BUYCO-EQ')['today']['side'], 'LONG')   # the BUY side test passes through as it is
+            self.assertTrue(model_view.card(db, 'NSE:BUYCO-EQ')['today']['side_test'])
         with patch.object(model_view, '_today_ist', return_value='2026-12-24'):          # yesterday's picks are not today's
             model_view.clear_cache()
             self.assertNotIn('today', model_view.card(db, 'NSE:SBIN-EQ'))
