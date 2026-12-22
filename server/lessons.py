@@ -87,12 +87,27 @@ def _first_stops(db, orders: list) -> dict:
     return out
 
 
+def known_limit(db, user, order):
+    """The owner's rupees per trade for the pages: today's, or - before the morning balance is read (at night, no login
+    yet) - worked out from the last balance on record, so a lesson never vanishes overnight. Display only: Confirm, the
+    engine and the over-risk message keep using today's true figure."""
+    from .models import AccountDay
+    from .routers.trading import _risk_limit
+    limit, pct, _ = _risk_limit(db, user, order)
+    if limit is not None or not pct:
+        return limit
+    last = (db.query(AccountDay.intraday).filter(AccountDay.user_id == user.id, AccountDay.intraday > 0,
+                                                 AccountDay.mode == (getattr(user, 'trading_mode', None) or 'paper'))
+            .order_by(AccountDay.day.desc()).first())
+    return float(last[0]) * float(pct) / 100 if last else None
+
+
 def rows_from(db, user, orders: list, mode: str = '') -> list:
     """The trades as `build` wants them. The limit is the owner's limit TODAY (earlier ones are not kept), and only when
     the page shows the account they are trading on; shares added in FYERS count in full, at the first stop."""
     from radar.utils import IST
     from . import charges
-    from .routers.trading import _risk_limit, net_pnl
+    from .routers.trading import net_pnl
     rates = charges.config_rates()
     limits: dict = {}
     practice = bool(user.sim_enabled)
@@ -103,7 +118,7 @@ def rows_from(db, user, orders: list, mode: str = '') -> list:
     for o in orders:
         kind = o.source == 'auto_smc'
         if kind not in limits:
-            limits[kind] = _risk_limit(db, user, o)[0]
+            limits[kind] = known_limit(db, user, o)
         entry, stop = o.fill_price if o.fill_price is not None else o.entry, o.init_stop if o.init_stop is not None else first.get(o.id)
         per = (float(entry) - float(stop)) * (1 if o.side == 'LONG' else -1) if entry is not None and stop is not None else 0
         at = o.filled_at or o.created_at
@@ -125,11 +140,10 @@ def _limit(db, user, source):
     """The owner's rupees per trade for this kind of trade, read at most once a minute (the page refreshes every few s)."""
     import time
     from types import SimpleNamespace
-    from .routers.trading import _risk_limit
     key = (user.id, source == 'auto_smc')
     got = _LIMITS.get(key)
     if got is None or time.monotonic() - got[0] > _LIMIT_SECONDS:
-        got = _LIMITS[key] = (time.monotonic(), _risk_limit(db, user, SimpleNamespace(source=source or 'manual'))[0])
+        got = _LIMITS[key] = (time.monotonic(), known_limit(db, user, SimpleNamespace(source=source or 'manual')))
     return got[1]
 
 

@@ -157,6 +157,21 @@ class OnTheRowsTest(unittest.TestCase):
         self.u.sim_enabled = True
         self.assertNotIn('reach', lessons.on_rows(self.db, self.u, [{'side': 'LONG', 'entry': 101.0, 'stop': 99.0, 'qty': 7}], 'working', 'live')[0])
 
+    def test_at_night_the_last_known_balance_is_used(self):
+        from types import SimpleNamespace as N
+        from server.models import AccountDay
+        for day, mode, money in (('2026-12-18', 'live', 80000.0), ('2026-12-21', 'live', 100000.0), ('2026-12-21', 'paper', 9e6), ('2026-12-22', 'live', 0.0)):
+            self.db.add(AccountDay(user_id=self.u.id, day=day, mode=mode, intraday=money))
+        self.db.add(AccountDay(user_id=99, day='2026-12-22', mode='live', intraday=5e6)); self.db.commit()
+        o = N(source='manual')
+        with patch.object(trading, '_risk_limit', return_value=(None, 1.5, None)):
+            self.assertEqual(lessons.known_limit(self.db, self.u, o), 1500.0)
+            self.add(qty=600); self.assertEqual(trading.trades_snapshot(self.db, self.u, 'live')['positions']['items'][0]['too_big'], {'risk': 3000, 'limit': 1500})
+        with patch.object(trading, '_risk_limit', return_value=(None, 0.0, None)):       # no rule set: no limit
+            self.assertIsNone(lessons.known_limit(self.db, self.u, o))
+        with patch.object(trading, '_risk_limit', return_value=(2000.0, 1.5, None)):     # today's figure always wins
+            self.assertEqual(lessons.known_limit(self.db, self.u, o), 2000.0)
+
     def test_history_rows(self):
         at = datetime(2026, 12, 21, 3, 50)
         self.add(status='closed', exit_price=95.0, init_stop=95.0, qty=300, filled_at=at, pnl=-1500.0, fyers_merged=1)
