@@ -129,3 +129,20 @@ class StreamSnapshotTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StreamHoldsNoDatabaseConnectionTest(unittest.TestCase):
+    """2026-12-22: each open page's stream kept a database connection for as long as the page was open."""
+    def test_the_sign_in_check_gives_its_connection_back(self):
+        from unittest.mock import MagicMock, patch
+        from fastapi import HTTPException
+        db = MagicMock()
+        with patch.object(stream, 'SessionLocal', return_value=db), patch('server.auth.current_user', return_value=MagicMock(id=7)):
+            self.assertEqual(stream._signed_in_user_id(MagicMock()), 7)
+        db.close.assert_called_once()
+        db = MagicMock()
+        with patch.object(stream, 'SessionLocal', return_value=db), patch('server.auth.current_user', return_value=None):
+            with self.assertRaises(HTTPException) as e:
+                stream._signed_in_user_id(MagicMock())
+        self.assertEqual(e.exception.status_code, 401)
+        db.close.assert_called_once()

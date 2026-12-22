@@ -409,3 +409,32 @@ class StandbyAlertTest(unittest.TestCase):
     def test_the_alert_never_raises(self):
         with patch.object(oe, '_send_owner_alert', side_effect=RuntimeError('telegram down')):
             oe._alert_standby('x', now_mono=5.0)
+
+
+class LeaseOnAFreshConnectionTest(unittest.TestCase):
+    """2026-12-22: the lease was lost four times when a pooled Oracle connection had died silently; a fresh one took 0.1 s."""
+    def test_oracle_gets_its_own_engine_without_a_pool_and_sqlite_keeps_its_bind(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sqlalchemy.pool import NullPool
+        from server import order_engine as oe
+        lite = SimpleNamespace(dialect=SimpleNamespace(name='sqlite'))
+        self.assertIs(oe._lease_bind(lite), lite)
+        oe._LEASE_ENGINE.clear()
+        made = []
+        with patch('sqlalchemy.create_engine', side_effect=lambda url, **k: made.append((url, k)) or SimpleNamespace(k=k)), \
+                patch.dict('os.environ', {'DB_DSN': '(description=(address=(host=x)))'}):
+            ora = SimpleNamespace(dialect=SimpleNamespace(name='oracle'), url='oracle+oracledb://u:p@')
+            a, b = oe._lease_bind(ora), oe._lease_bind(ora)
+        self.assertIs(a, b)
+        self.assertEqual(len(made), 1)
+        self.assertIs(made[0][1]['poolclass'], NullPool)
+        self.assertEqual(made[0][1]['connect_args']['dsn'], '(description=(address=(host=x)))')
+
+    def test_a_failure_says_why(self):
+        from unittest.mock import MagicMock
+        from server import order_engine as oe
+        db = MagicMock(); db.get_bind.return_value.dialect.name = 'sqlite'; db.get_bind.return_value.connect.side_effect = OSError('Broken pipe')
+        self.assertEqual(oe._lease_status(db, 'h'), 'error')
+        self.assertIn('OSError: Broken pipe', oe._LEASE_LAST_ERROR[0])
+

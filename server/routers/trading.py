@@ -1550,7 +1550,10 @@ def compute_pnl(db: Session, user: User, mode: str = '') -> dict:
     # LIVE view: the page is about the current SESSION - the last trading day until the next one opens - so after
     # midnight, before the open and at weekends it still shows the session that just traded (owner, 2026-12-18).
     # Paper / practice are unchanged: the calendar day.
-    live_view = (not sim_ctx) and mode == 'live' and getattr(user, 'trading_mode', 'paper') == 'live'
+    # The ACTUAL view shows the real account - FYERS's own figures - whatever mode the account trades in right now. (It used
+    # to also need the account to be in Live: switched to Paper, the Actual page fell back to the app's own estimate and the
+    # history looked thousands of rupees different from FYERS - owner, 2026-12-22.)
+    live_view = (not sim_ctx) and mode == 'live'
     sday = today
     if live_view:
         try:

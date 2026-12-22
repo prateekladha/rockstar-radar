@@ -2914,6 +2914,28 @@ def _hold_lease(db: Session, holder: str, name: str = 'order-engine', ttl: int =
     return _lease_status(db, holder, name, ttl) == 'held'
 
 
+_LEASE_ENGINE: dict = {}                  # database URL -> an engine without a pool, for the lease only
+_LEASE_LAST_ERROR = ['']                  # why the last lease attempt failed (for the log line)
+
+
+def _lease_bind(bind):
+    """On Oracle the lease is taken on a NEW connection every time, never one from the pool. An idle pooled connection
+    can be dropped by the network without either side noticing; the next statement on it then waits its full time limit
+    before failing (production 2026-12-22: the lease was lost four times that way, while a fresh connection opened in
+    0.1 s). One connect every 10 s is cheap. SQLite (tests, dev) keeps its own bind: its database lives in that engine."""
+    if bind.dialect.name != 'oracle':
+        return bind
+    key = str(bind.url)
+    if key not in _LEASE_ENGINE:
+        import os
+        from sqlalchemy import create_engine
+        from sqlalchemy.pool import NullPool
+        from .db import oracle_connect_args
+        _LEASE_ENGINE[key] = create_engine(bind.url, poolclass=NullPool,
+                                           connect_args=oracle_connect_args(os.environ.get('DB_DSN', '')))
+    return _LEASE_ENGINE[key]
+
+
 def _lease_status(db: Session, holder: str, name: str = 'order-engine', ttl: int = _LEASE_TTL_SECONDS) -> str:
     """'held' when THIS process is the one order engine allowed to act. A single database row is the lock:
     it is taken (or renewed) only by its current holder, or by anyone once it has expired (by more than
@@ -2930,7 +2952,7 @@ def _lease_status(db: Session, holder: str, name: str = 'order-engine', ttl: int
     try:
         # Its OWN connection, held for the whole attempt: the short round-trip limit is set and restored while
         # it is checked out, so it can never reach another thread through the pool (`db` only gives the bind).
-        with db.get_bind().connect() as conn:
+        with _lease_bind(db.get_bind()).connect() as conn:
             with _call_timeout(getattr(conn.connection, 'driver_connection', None), _LEASE_CALL_TIMEOUT_MS):
                 with conn.begin():
                     n = conn.execute(update(t).where(t.c.name == name, or_(t.c.holder == holder, t.c.expires_at < stale))
@@ -2941,7 +2963,8 @@ def _lease_status(db: Session, holder: str, name: str = 'order-engine', ttl: int
         return 'held' if n == 1 else 'lost'
     except IntegrityError:
         return 'lost'       # lost the race to insert the row: the other engine holds it
-    except Exception:
+    except Exception as e:
+        _LEASE_LAST_ERROR[0] = f'{type(e).__name__}: {str(e)[:80]}'
         return 'error'
 
 
@@ -3014,7 +3037,7 @@ async def run_order_engine() -> None:
         was = state['leader']
         leader, close, reopen = _lease_decision(was, status, since)
         if status == 'error':
-            print(f'[order-engine] lease renewal failed ({holder}); '
+            print(f'[order-engine] lease renewal failed ({holder}; {_LEASE_LAST_ERROR[0] or "no answer in time"}); '
                   + ('still within the lease deadline' if leader else 'treating the lease as lost'))
         state['leader'] = leader
         if leader:

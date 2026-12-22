@@ -19,7 +19,6 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
 from .. import scanners
-from ..auth import require_user
 from ..db import SessionLocal
 from ..models import User
 from .trading import trades_snapshot
@@ -71,12 +70,27 @@ def _snapshot(channel: str, user_id: int, params: dict) -> dict:
         db.close()
 
 
+def _signed_in_user_id(request: Request) -> int:
+    """The signed-in user's id, on a database session closed straight away. A stream stays open as long as the page does:
+    with require_user (Depends(get_db)) every open page kept one database connection for its whole life (found
+    2026-12-22), and the web pod may hold only a few - several open tabs or phones would have used them all."""
+    from fastapi import HTTPException
+    from ..auth import current_user
+    db = SessionLocal()
+    try:
+        user = current_user(request, db)
+        if user is None:
+            raise HTTPException(status_code=401, detail='Not authenticated')
+        return user.id
+    finally:
+        db.close()
+
+
 @router.get('/stream')
 async def stream(request: Request, channel: str = Query('trades'),
-                 user: User = Depends(require_user)) -> StreamingResponse:
+                 user_id: int = Depends(_signed_in_user_id)) -> StreamingResponse:
     """SSE stream for a channel (trades/radar/smc/pipeline/alerts/sim/journal). Pushes a JSON snapshot on change;
     comment keepalive otherwise. All extra query params (mode, and Journal's filters) flow to _snapshot."""
-    user_id = user.id          # capture before the request session closes; the loop opens its own
     params = {k: v for k, v in request.query_params.items() if k != 'channel'}
 
     async def gen():

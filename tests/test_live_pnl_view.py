@@ -70,6 +70,13 @@ class AppFiguresForTodayTest(unittest.TestCase):
         self.assertLess(bars['2026-12-16']['pnl'], -200.0)                            # yesterday's loss, less charges
         self.assertEqual((out['app_today_gross'], out['live_view']), (550.0, True))
 
+    def test_the_actual_view_shows_fyers_even_while_the_account_trades_on_paper(self):
+        # 2026-12-22: switched to Paper, the Actual page fell back to the app's estimate (17 Dec -6,840 instead of FYERS's -318)
+        self.user.trading_mode = 'paper'; self.db.commit()
+        self.assertTrue(self.pnl(15, 50)['live_view'])
+        with patch('radar.utils.now_ist', return_value=datetime(2026, 12, 17, 15, 50, tzinfo=IST)), patch('server.order_engine._price_map', return_value={}):
+            self.assertFalse(trading.compute_pnl(self.db, self.user, 'paper')['live_view'])
+
     def test_the_payload_says_whether_fyers_has_been_logged_in_to_today(self):
         with patch('server.fyers_pnl.broker_state', return_value='no_login'):
             self.assertEqual(self.pnl(9, 5)['broker'], 'no_login')
@@ -106,7 +113,7 @@ class PageReadsFyersWhenItHasNoFigureTest(unittest.TestCase):
         self.user = User(email='l@x', name='L', trading_mode='live', household_id=1)
         self.db.add(self.user); self.db.commit()
 
-    def _pnl(self, cached):
+    def _pnl(self, cached, mode='live'):
         from unittest.mock import Mock, patch
         from server import fyers_pnl as fp
         from server.routers import trading
@@ -116,7 +123,7 @@ class PageReadsFyersWhenItHasNoFigureTest(unittest.TestCase):
                 patch('server.broker_orders.broker_pnl_cached', return_value=cached), \
                 patch.object(trading, '_capital_today', return_value=None), \
                 patch('server.order_engine._price_map', return_value={}):
-            trading.compute_pnl(self.db, self.user, 'live')
+            trading.compute_pnl(self.db, self.user, mode)
         return warm
 
     def test_no_figure_cached_starts_one_read(self):
@@ -126,9 +133,11 @@ class PageReadsFyersWhenItHasNoFigureTest(unittest.TestCase):
         self._pnl({'eq_total': 996.3, 'eq_realized': 996.3, 'eq_unrealized': 0.0,
                    'as_of': '2026-12-17T17:55:00'}).assert_not_called()
 
-    def test_a_paper_view_never_reads(self):
-        self.user.trading_mode = 'paper'; self.db.commit()
-        self._pnl(None).assert_not_called()
+    def test_the_paper_tab_never_reads_but_the_actual_tab_does_even_for_a_paper_account(self):
+        self._pnl(None, 'paper').assert_not_called()
+        self.user.trading_mode = 'paper'; self.db.commit()                    # 2026-12-22: the Actual tab is the real account
+        self._pnl(None, 'live').assert_called_once()
+        self._pnl(None, 'paper').assert_not_called()
 
 
 class CurrentSessionTest(unittest.TestCase):

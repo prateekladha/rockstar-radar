@@ -30,6 +30,10 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             {{- include "rockstar.commonEnv" . | nindent 12 }}
+            # database connections this pod may hold (server/db.py _pool): the whole app stays within the
+            # Always Free limit of 30 - web 4 pods x 4, scanner 4, order engine 3 + 1 lease check, sim-worker 2 = 26
+            - { name: DB_POOL_SIZE, value: "1" }
+            - { name: DB_MAX_OVERFLOW, value: "1" }
             - { name: RADAR_SIM_WORKER, value: "1" }     # start the sim claim/run loop
             - { name: RADAR_SCHED, value: "0" }          # not the scheduler/supervisor (scanner owns it)
             - { name: RADAR_ORDER_ENGINE, value: "0" }   # not the paper order engine

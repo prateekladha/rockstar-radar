@@ -101,6 +101,17 @@ def _dead_connection_is_replaced(eng) -> None:
     eng.dialect.do_ping = do_ping
 
 
+def _pool(name: str, default: int) -> int:
+    """Connections this process may hold (the Helm chart sets it per Deployment). The Always Free database takes at most 30
+    sessions in all; with every process at the default 5 + 5 a busy moment (web scaled out during a deploy) could ask for
+    far more, and the database then refuses new ones. The chart's figures keep the whole app at 26 or fewer."""
+    import os
+    try:
+        return max(0, int(os.environ.get(name) or default))
+    except ValueError:
+        return default
+
+
 def _build_engine():
     dsn = os.environ.get('DB_DSN')  # Oracle ADB TLS connect string (set on OKE; see deploy/helm)
     if dsn:
@@ -108,7 +119,8 @@ def _build_engine():
                          username=os.environ.get('DB_USER', 'ROCKSTAR_APP'),
                          password=os.environ.get('DB_APP_PASSWORD', ''))
         eng = create_engine(url, connect_args=oracle_connect_args(dsn), pool_pre_ping=True,
-                            pool_size=5, max_overflow=5, pool_recycle=1800, future=True,
+                            pool_size=_pool('DB_POOL_SIZE', 5), max_overflow=_pool('DB_MAX_OVERFLOW', 5),
+                            pool_recycle=1800, future=True,
                             json_serializer=_json_serializer)
         from sqlalchemy import event
         event.listen(eng, 'connect', _oracle_on_connect)
