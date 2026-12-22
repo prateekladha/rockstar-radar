@@ -156,13 +156,15 @@ def _clean(db) -> None:
 
 
 def on_rows(db, user, items: list, kind: str, mode: str = '') -> list:
-    """`_on_rows`, or the plain rows when anything at all goes wrong: a hint never costs the page its figures."""
+    """`_on_rows`, or the plain rows when anything at all goes wrong: a hint never costs the page its figures. Then the
+    model's card for each stock (server/model_view.py)."""
+    from . import model_view
     try:
-        return _on_rows(db, user, items, kind, mode)
+        items = _on_rows(db, user, items, kind, mode)
     except Exception as e:
         print(f'[lessons] row hints skipped: {type(e).__name__}')
         _clean(db)
-        return items
+    return model_view.attach(db, items)
 
 
 def _on_rows(db, user, items: list, kind: str, mode: str = '') -> list:
@@ -203,7 +205,7 @@ def on_history(db, user, orders: list, items: list, mode: str = '') -> list:
     except Exception as e:
         print(f'[lessons] history hints skipped: {type(e).__name__}')
         _clean(db)
-        return items
+        facts = {}
     out = []
     for i in items:
         r = facts.get(i['id'])
@@ -216,4 +218,5 @@ def on_history(db, user, orders: list, items: list, mode: str = '') -> list:
             if r['who'] == 'both':
                 said.append('Enlarged by you')
         out.append({**i, 'learned': said} if said else i)
-    return out
+    from . import model_view
+    return model_view.attach(db, out)

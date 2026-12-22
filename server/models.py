@@ -550,6 +550,15 @@ class SwingState(Base):
     data = Column(Text)
 
 
+class ModelView(Base):
+    """The private model's evening reading of each stock (server/model_view.py), written by its own job, one JSON document
+    per name ('latest'). Display only: no trading decision reads it."""
+    __tablename__ = 'model_view'
+    name = Column(String(40), primary_key=True)
+    updated_at = Column(DateTime, default=_now)
+    data = Column(Text)
+
+
 class SwingOrder(Base):
     """One user's swing (multi-day, DELIVERY) order, generated from a model-portfolio rebalance
     (server/swing_orders.py). Deliberately NOT the intraday `orders` table: rows there are squared off at

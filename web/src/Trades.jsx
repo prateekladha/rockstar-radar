@@ -76,14 +76,59 @@ function TicketEntryCell({ o, onSaved, live }) {
 // What we have learned, on the row itself: how often such a target is really reached, a trade that is too big, and what a
 // finished trade teaches. Facts only; nothing is refused or changed by it.
 const REACH_TIP = 'Measured on a year of prices: how often a stock moved this far before the stop, by 3 pm, from this time of day, given its normal daily range. The rest are not all full losses: some hit the stop, others reach neither level by 3 pm. R:R only compares two distances; this says how often it happens.'
-function Learned({ o, from }) {
-  const big = o.too_big, r = o.reach, said = o.learned || []
-  if (!big && !r && !said.length) return null
+// Our model's card for the stock (server/model_view.py), in plain sentences: its pick at 9:20 today, what the app's own ORB/SMC
+// signals on the stock really made, how the stock behaved after a 1% opening jump over five years, and its latest pick. The model
+// is on a no-orders test: information, not a tip; nothing is allowed, refused or sized by it.
+const rs = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + '₹' + Math.abs(Math.round(v)).toLocaleString('en-IN')
+const dayLabel = (d) => d ? new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : ''
+const call = (side) => side === 'SHORT' ? 'SELL' : 'BUY'
+const pct = (v) => (v > 0 ? '+' : '') + v.toFixed(2) + '%'
+function modelLines(m, o) {
+  const t = m.today
+  const today = t ? `Model today (testing): ${call(t.side)}${t.sure ? '' : ' (low confidence)'}` : null
+  const which = o.source === 'auto' ? [['ORB', m.orb]] : o.source === 'auto_smc' ? [['SMC', m.smc]] : [['ORB', m.orb], ['SMC', m.smc]]
+  const sig = which.filter(([, x]) => x && x.n).map(([n, x]) => `${n} on this stock: ${x.won} won, ${x.n - x.won} lost (${rs(x.net)})`)
+  const g = o.side === 'SHORT' ? m.gap_up : m.gap_down, base = o.side === 'SHORT' ? m.base?.faded : m.base?.rose
+  const gap = g && g.n ? (o.side === 'SHORT' ? 'Opens 1%+ up → falls by 3 pm: ' : 'Opens 1%+ down → rises by 3 pm: ')
+    + (g.n < 20 ? `too few days to say (${g.n})` : `${Math.round(100 * (o.side === 'SHORT' ? g.faded : g.rose) / g.n)}% of days (usual ${base}%)`) : null
+  const pick = m.pick ? `Model's last call: ${dayLabel(m.pick.day)} ${call(m.pick.side)} → ${pct(m.pick.net_pct)}` : null
+  return { today, sig, gap, pick }
+}
+function modelTip(m) {
+  const t = m.test || {}
+  return `Our model learned from prices up to ${dayLabel(m.as_of)}. It is on day ${t.days ?? 0} of a ${t.of ?? 60}-day test with no orders`
+    + ` (so far ${(t.avg ?? 0).toFixed(2)}% a day on the ${t.confident_days ?? 0} days it was sure). Until it passes, treat this as information, not a tip.`
+    + `\n\nThe app's signals are counted since ${dayLabel(m.since)}, each at ₹2,000 risk, after charges.`
+    + (m.gap_up?.n ? `\nOver 5 years: ${m.gap_up.n} days it opened 1%+ higher, ended below the 9:20 price on ${m.gap_up.faded}.` : '')
+    + (m.gap_down?.n ? `\nOver 5 years: ${m.gap_down.n} days it opened 1%+ lower, ended above the 9:20 price on ${m.gap_down.rose}.` : '')
+}
+function ModelCard({ m, o }) {
+  // One line on the row (the most useful one); a tap opens the rest, another tap closes it.
+  const [open, setOpen] = useState(false)
+  const { today, sig, gap, pick } = modelLines(m, o)
+  const lines = [today, ...sig, pick, gap].filter(Boolean)
+  if (!lines.length) return null
+  const [first, ...rest] = lines
+  const toggle = (e) => { e.stopPropagation(); if (rest.length) setOpen(v => !v) }
   return (
-    <div style={{ fontSize: 11.5, fontWeight: 400, lineHeight: 1.35, marginTop: 2, whiteSpace: 'normal', width: 112 }}>
+    <div title={modelTip(m)} onClick={toggle} role={rest.length ? 'button' : undefined} aria-expanded={rest.length ? open : undefined}
+      style={{ marginTop: 4, borderLeft: '2px solid var(--border)', paddingLeft: 6, cursor: rest.length ? 'pointer' : undefined }}>
+      <div style={today && first === today ? { color: 'var(--accent-2)', fontWeight: 600 } : undefined} className={today && first === today ? undefined : 'dim'}>
+        {first}{rest.length > 0 && <span className="faint" style={{ fontWeight: 400 }}> {open ? '▴ less' : `▾ ${rest.length} more`}</span>}
+      </div>
+      {open && rest.map(x => <div key={x} className="dim">{x}</div>)}
+      {open && <div className="faint">Model is being tested · not a tip</div>}
+    </div>)
+}
+function Learned({ o, from }) {
+  const big = o.too_big, r = o.reach, said = o.learned || [], m = o.model
+  if (!big && !r && !said.length && !m) return null
+  return (
+    <div style={{ fontSize: 11.5, fontWeight: 400, lineHeight: 1.35, marginTop: 2, whiteSpace: 'normal', width: m ? 176 : 112 }}>
       {r && <div className="dim" title={REACH_TIP}>{r.what === 'target' ? 'Reaches target' : 'Gains what it risks'}: <b>{r.n < 1 ? 'less than 1' : r.n} in 100</b>{from}</div>}
       {big && <div className="down" title="What it loses if the stop is hit, against your limit for one trade">Too big: can lose ₹{big.risk.toLocaleString('en-IN')} (limit ₹{big.limit.toLocaleString('en-IN')})</div>}
       {said.length > 0 && <div className="faint">{said.join(' · ')}</div>}
+      {m && <ModelCard m={m} o={o} />}
     </div>)
 }
 function NowRisk({ o, live }) {

@@ -1,0 +1,91 @@
+"""The model's card on the Trades rows: the right stock, every row kind, display only, and never a reason for a page to fail."""
+import json
+import unittest
+from unittest.mock import patch
+from datetime import datetime
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from server import lessons, model_view
+from server.models import Base, ModelView, Order, User
+
+DOC = {'as_of': '2026-12-22', 'since': '2026-11-26', 'test': {'days': 1, 'of': 60, 'confident_days': 0, 'avg': 0.0},
+       'base': {'faded': 54, 'rose': 51},
+       'stocks': {'SBIN': {'orb': {'n': 4, 'won': 1, 'net': -1230}, 'gap_up': {'n': 212, 'faded': 123},
+                           'pick': {'day': '2026-12-22', 'side': 'SHORT', 'net_pct': 0.3}}}}
+
+
+def session(doc=DOC):
+    eng = create_engine('sqlite://'); Base.metadata.create_all(eng); db = sessionmaker(bind=eng, future=True)()
+    if doc is not None:
+        db.add(ModelView(name='latest', data=doc if isinstance(doc, str) else json.dumps(doc))); db.commit()
+    model_view.clear_cache()
+    return db
+
+
+class ModelViewTest(unittest.TestCase):
+    def tearDown(self):
+        model_view.clear_cache()
+
+    def test_the_card_of_the_rows_stock_with_the_shared_facts(self):
+        db = session()
+        c = model_view.card(db, 'NSE:SBIN-EQ')
+        self.assertEqual(c['orb'], {'n': 4, 'won': 1, 'net': -1230})
+        self.assertEqual((c['as_of'], c['since'], c['test']['of'], c['base']['faded']), ('2026-12-22', '2026-11-26', 60, 54))
+        self.assertIsNone(model_view.card(db, 'NSE:TCS-EQ'))          # a stock the model does not know: no card, no guess
+
+    def test_no_document_or_a_broken_one_shows_nothing(self):
+        for doc in (None, 'not json', {'as_of': 'x'}, {'stocks': []}):
+            db = session(doc)
+            self.assertIsNone(model_view.card(db, 'SBIN'), doc)
+            self.assertEqual(model_view.attach(db, [{'symbol': 'NSE:SBIN-EQ'}]), [{'symbol': 'NSE:SBIN-EQ'}])
+
+    def test_a_failing_read_keeps_the_rows(self):
+        db = session()
+        db.get = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('db down'))
+        rows = [{'symbol': 'NSE:SBIN-EQ', 'qty': 5}]
+        self.assertEqual(model_view.attach(db, rows), rows)
+
+    def test_every_row_kind_carries_it_and_nothing_else_changes(self):
+        db = session()
+        u = User(email='u@x', name='U', trading_mode='paper', household_id=1); db.add(u); db.commit()
+        rows = [{'symbol': 'NSE:SBIN-EQ', 'side': 'SHORT', 'qty': 10, 'kind': 'exit'}, {'symbol': 'NSE:TCS-EQ', 'kind': 'exit'}]
+        for kind in ('awaiting', 'working', 'open'):
+            out = lessons.on_rows(db, u, [dict(r) for r in rows], kind, 'paper')
+            self.assertEqual(out[0]['model']['orb']['n'], 4, kind)
+            self.assertNotIn('model', out[1])
+            self.assertEqual({k: v for k, v in out[0].items() if k != 'model'}, rows[0])
+        at = datetime(2026, 12, 22, 4, 0)
+        o = Order(user_id=u.id, symbol='NSE:SBIN-EQ', side='SHORT', qty=10, entry=100.0, fill_price=100.0, stop=101.0, exit_price=99.0,
+                  status='closed', mode='paper', sim=0, source='auto', filled_at=at, created_at=at, pnl=10.0)
+        db.add(o); db.commit()
+        out = lessons.on_history(db, u, [o], [o.public()], 'paper')
+        self.assertEqual(out[0]['model']['pick']['side'], 'SHORT')
+
+    def test_the_document_is_read_once_per_few_minutes(self):
+        db = session()
+        model_view.card(db, 'SBIN')
+        row = db.get(ModelView, 'latest'); row.data = json.dumps({**DOC, 'stocks': {}}); db.commit()
+        self.assertIsNotNone(model_view.card(db, 'SBIN'))               # cached
+        model_view.clear_cache()
+        self.assertIsNone(model_view.card(db, 'SBIN'))
+
+    def test_the_morning_pick_shows_only_on_its_own_day(self):
+        db = session()
+        db.add(ModelView(name='today', data=json.dumps({'day': '2026-12-23', 'at': '09:20:05', 'sure': False,
+                                                         'picks': [{'stock': 'SBIN', 'side': 'SHORT', 'rank': 1},
+                                                                   {'stock': 'NEWCO', 'side': 'SHORT', 'rank': 2}]}))); db.commit()
+        with patch.object(model_view, '_today_ist', return_value='2026-12-23'):
+            model_view.clear_cache()
+            self.assertEqual(model_view.card(db, 'NSE:SBIN-EQ')['today'], {'stock': 'SBIN', 'side': 'SHORT', 'rank': 1, 'sure': False, 'at': '09:20:05'})
+            self.assertEqual(model_view.card(db, 'NSE:NEWCO-EQ')['today']['rank'], 2)    # picked, though it has no evening card
+            self.assertNotIn('today', model_view.card(db, 'NSE:TCS-EQ') or {})
+        with patch.object(model_view, '_today_ist', return_value='2026-12-24'):          # yesterday's picks are not today's
+            model_view.clear_cache()
+            self.assertNotIn('today', model_view.card(db, 'NSE:SBIN-EQ'))
+            self.assertIsNone(model_view.card(db, 'NSE:NEWCO-EQ'))
+
+
+if __name__ == '__main__':
+    unittest.main()
