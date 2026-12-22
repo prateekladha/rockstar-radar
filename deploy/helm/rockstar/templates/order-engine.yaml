@@ -10,7 +10,8 @@ EXACTLY ONE engine acts at any time, and that is guaranteed by the DB engine lea
 
 What it buys: a scanner crash or eviction no longer stops trading, and broker order sync keeps running
 while the scanner is down. What it does NOT buy: a deliberate deploy_scanner=true run still rolls BOTH
-(the workflow moves both images together), because order-engine code has always needed an off-market roll.
+(the workflow moves both images together). The engine ALONE rolls with orderEngine.deploy=true (workflow input
+deploy_order_engine): the scanner is left untouched, so that may run in market hours, outside the open / close windows.
 
 The image is PINNED like the scanner's (orderEngine.imageTag, set by the deploy workflow), so a routine
 web deploy never restarts trading.
@@ -91,7 +92,7 @@ template:
 {{- $render := false }}
 {{- $replicas := 1 }}
 {{- if .Values.orderEngine.enabled }}
-{{-   if or .Values.scanner.deployScanner (not $oe) (not $keep) }}
+{{-   if or .Values.scanner.deployScanner .Values.orderEngine.deploy (not $oe) (not $keep) }}
 {{-     $render = true }}
 {{-   end }}
 {{-   if eq (toString .Values.resourceQuota.limitsMemory) "4Gi" }}

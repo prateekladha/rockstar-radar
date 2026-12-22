@@ -363,10 +363,13 @@ export default function Trades() {
           </>)
       })()}
       {pnl.capital && (
-        <div className="capbar" title="Margin is what the broker blocks for an order. Only orders placed through the app are counted here: positions you opened in the FYERS app use margin too, but the app has no figure for them. A new auto trade is opened only if its margin fits in the free amount. Positions are counted the way the auto-trader counts them for your limit: its open, working and waiting orders, plus positions you hold in the FYERS app.">
+        <div className="capbar" title="Margin is what the broker blocks for an order. The first figure is FYERS's own free balance, read at most once a minute: it counts every position, also the ones you opened in the FYERS app. The app's own orders are shown beside it. Each new order is also checked against FYERS's margin when it is sent. Positions are counted the way the auto-trader counts them for your limit: its open, working and waiting orders, plus positions you hold in the FYERS app.">
           <div className="capbar-top">
-            <span><b>{money(pnl.capital.free)}</b> free for new trades today <span className="muted">(intraday capital less margin on app-placed orders)</span></span>
-            <span className="muted">{money(pnl.capital.used)} margin on app-placed orders, of {money(pnl.capital.capital)} intraday capital
+            {pnl.capital.broker_free != null
+              ? <span><b className={pnl.capital.broker_free <= 0 ? 'down' : undefined}>{money(pnl.capital.broker_free)}</b> free in FYERS now <span className="muted">(all positions, also the ones opened in the FYERS app)</span>
+                  {pnl.capital.broker_free <= 0 && <span className="down"> · margin fully used: no new trade can be placed</span>}</span>
+              : <span><b>{money(pnl.capital.free)}</b> free for new trades today <span className="muted">(intraday capital less margin on app-placed orders · FYERS not readable just now)</span></span>}
+            <span className="muted">{pnl.capital.broker_used != null ? `${money(pnl.capital.broker_used)} margin in use at FYERS · ` : ''}{money(pnl.capital.used)} of it on app-placed orders, of {money(pnl.capital.capital)} intraday capital
               {pnl.capital.max_positions && pnl.capital.positions != null
                 ? ` · ${pnl.capital.positions} of ${pnl.capital.max_positions} positions${pnl.capital.positions_full ? ' (limit reached)' : ''}${pnl.capital.positions_excl_manual ? ' · positions opened in the FYERS app not counted just now' : ''}` : ''}</span>
           </div>
@@ -376,7 +379,7 @@ export default function Trades() {
               ? ` · swing share ${pnl.capital.swing_share_pct}%: target ${money(pnl.capital.swing_target)}, held ${money(pnl.capital.swing_value)}, cash kept for swing ${money(pnl.capital.swing_reserved)}`
               : ' · no swing share: all of it is intraday capital'}
           </div>
-          <div className="capbar-track"><div className="capbar-fill" style={{ width: Math.min(100, 100 * pnl.capital.used / (pnl.capital.capital || 1)) + '%' }} /></div>
+          <div className="capbar-track"><div className="capbar-fill" style={{ width: Math.min(100, 100 * (pnl.capital.broker_used != null ? pnl.capital.broker_used / (pnl.capital.cash_sod || 1) : pnl.capital.used / (pnl.capital.capital || 1))) + '%' }} /></div>
         </div>
       )}
 

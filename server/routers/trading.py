@@ -1480,7 +1480,24 @@ def _capital_today(db: Session, user: User, mode: str = ''):
             held = (db.query(Order).filter(Order.user_id == user.id, Order.source.in_(('auto', 'auto_smc')),
                                            Order.status.in_(oe._HELD_STATES)).count()
                     + manual + len(oe._fyers_held(db, user)))
+        # LIVE: what FYERS itself says is free right now - it counts EVERY position, also the ones opened in the FYERS app
+        # (owner 2026-12-22: margin fully used by a hand-placed BHARTIARTL, the page still showed 1.4 lakh free). One
+        # broker read a minute at most, shared by all pods; None when it cannot be read (the page then says so).
+        broker_free = broker_used = None
+        if live:
+            try:
+                from .. import broker_orders as bo
+                app_id, tok = oe._live_creds(db, user)
+                if app_id and tok:
+                    broker_free = float(bo.fetch_funds(app_id, tok, max_age=60))
+                    if snap.get('cash_sod'):
+                        broker_used = max(0.0, float(snap['cash_sod']) - broker_free)
+            except Exception:
+                broker_free = broker_used = None
         return {'capital': round(intraday), 'source': 'fyers' if live else 'settings',
+                'broker_free': None if broker_free is None else round(broker_free),
+                'broker_used': None if broker_used is None else round(broker_used),
+                'cash_sod': round(float(snap.get('cash_sod') or 0)),
                 'account_total': round(snap['total']), 'swing_share_pct': snap['swing_share_pct'],
                 'swing_target': round(snap['swing_target']), 'swing_value': round(snap['swing_value']),
                 'swing_reserved': round(snap['swing_reserved']),

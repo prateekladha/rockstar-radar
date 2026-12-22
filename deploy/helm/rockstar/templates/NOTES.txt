@@ -1,11 +1,11 @@
 {{- /* Printed by `helm upgrade`; the deploy workflow turns any WARNING line into a ::warning:: annotation. */ -}}
 Rockstar Radar deployed (web {{ .Values.image.tag }}, scanner {{ .Values.scanner.imageTag | default .Values.image.tag }}, order engine {{ .Values.orderEngine.imageTag | default .Values.image.tag }}).
 {{- $oe := lookup "apps/v1" "Deployment" .Release.Namespace "order-engine" }}
-{{- if and .Values.orderEngine.enabled $oe (not .Values.scanner.deployScanner) }}
+{{- if and .Values.orderEngine.enabled $oe (not .Values.scanner.deployScanner) (not .Values.orderEngine.deploy) }}
 {{- $ann := ($oe.metadata.annotations | default dict) }}
 {{- $liveSha := index $ann "rockstar/pod-template-sha256" | default "" }}
 {{- $sha := sha256sum (include "rockstar.orderEngine.podTemplate" .) }}
 {{- if and (hasKey $ann "helm.sh/resource-policy") $liveSha (ne $liveSha $sha) }}
-WARNING: the order-engine pod template in this chart differs from the RUNNING order engine, and this routine deploy left the running engine untouched (by design: it never restarts trading). The change takes effect only with deploy_scanner=true, off-market.
+WARNING: the order-engine pod template in this chart differs from the RUNNING order engine, and this routine deploy left the running engine untouched (by design: it never restarts trading). The change takes effect with deploy_order_engine=true (the engine alone) or deploy_scanner=true (off-market).
 {{- end }}
 {{- end }}

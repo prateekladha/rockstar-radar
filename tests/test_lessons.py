@@ -183,5 +183,25 @@ class OnTheRowsTest(unittest.TestCase):
             self.assertEqual(len(trading.list_orders(user=self.u, db=self.db, q='', status='', side='', mode='live', sort='time', page=1, page_size=20)['items']), 3)
 
 
+
+class FyersMarginOnThePageTest(unittest.TestCase):
+    def test_free_margin_is_what_fyers_says_and_the_page_survives_without_it(self):
+        from server import broker_orders as bo, capital, order_engine as oe
+        eng = create_engine('sqlite://'); Base.metadata.create_all(eng); db = sessionmaker(bind=eng, future=True)()
+        u = User(email='u@x', name='U', trading_mode='live', household_id=1); db.add(u); db.commit()
+        snap = {'total': 175000.0, 'intraday': 157000.0, 'cash_sod': 166196.0, 'swing_share_pct': 10, 'swing_target': 17500.0, 'swing_value': 8600.0, 'swing_reserved': 8900.0}
+        with patch.object(capital, 'snapshot', return_value=snap), patch.object(oe, 'committed_margin', return_value=16170.0), \
+                patch.object(oe, '_live_creds', return_value=('A', 'T')), patch.object(bo, '_pnl_cache_get', return_value=None):
+            with patch.object(bo, 'fetch_funds', return_value=-397.0) as f:
+                c = trading._capital_today(db, u, 'live')
+            self.assertEqual((c['broker_free'], c['broker_used'], c['used'], c['free']), (-397, 166593, 16170, 140830))
+            self.assertEqual(f.call_args.kwargs, {'max_age': 60})
+            with patch.object(bo, 'fetch_funds', side_effect=bo.OrderError('down')):
+                c = trading._capital_today(db, u, 'live')
+            self.assertEqual((c['broker_free'], c['free']), (None, 140830))
+            with patch.object(bo, 'fetch_funds') as f:
+                self.assertIsNone(trading._capital_today(db, u, 'paper')); f.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

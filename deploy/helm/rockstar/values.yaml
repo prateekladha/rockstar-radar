@@ -115,6 +115,7 @@ simWorker:
 # scanner. OFF by default = unchanged (the scanner runs the order engine, as today). Enable only after
 # the controlled rollout — when true, scanner.yaml sets RADAR_ORDER_ENGINE=0 so exactly one runs.
 orderEngine:
+  deploy: false     # set by the deploy workflow (input deploy_order_engine): roll the engine alone, scanner untouched
   enabled: true     # switched on 2026-12-14 (owner's decision); see templates/order-engine.yaml to switch off
   # imageTag is set by the deploy workflow: pinned to the running build on a routine deploy, moved to the
   # new one only with deploy_scanner=true (see templates/order-engine.yaml for the switch-on/off steps).
