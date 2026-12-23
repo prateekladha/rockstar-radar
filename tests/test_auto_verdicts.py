@@ -15,7 +15,7 @@ from server import scanners
 from server.models import AutoVerdict, Base, Household, Order, Settings, User
 
 NOW = datetime(2026, 12, 15, 10, 30, tzinfo=IST)
-CFG = dict(json.load(open('config.json')), paper_margin_gate=False, orb_auto_top_n=2)
+CFG = dict(json.load(open('config.json')), paper_margin_gate=False, orb_auto_top_n=2, orb_no_entry_start='', orb_no_entry_end='')  # window: ShippedOrbWindowTest
 
 
 def row(sym, turnover, state='RETEST_READY', side='LONG', age=20, entry=100.0, stop=98.0, **kw):

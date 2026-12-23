@@ -50,7 +50,7 @@ def mk(over=None, res=(104.0,), sup=(96.0,), mode='BACKTEST'):
     # close): these cases test the invalidation / reconciliation MECHANICS, several of them on an entry that differs
     # between a live and an official copy - which a limit at the OR edge never does. The 2026-12-19 rule (a true
     # retest, a limit at the edge) is covered, with the same mechanics, in tests/test_orb_true_retest.py.
-    cfg = dict(load_config(), use_one_minute_candles=False, use_level_engine=False,
+    cfg = dict(load_config(), orb_rvol_mode='per_bar', min_net_reward_risk=0.5, use_one_minute_candles=False, use_level_engine=False,
                orb_stop_beyond_liquidity=False, retest_runaway_pct=0.6, retest_reversal_invalidate=True,
                orb_true_retest=False, orb_entry_limit_at_level=False,
                # the stop these exact figures were built on: before 2026-12-19 'structure' also took the ATR floor,
@@ -410,7 +410,8 @@ class RealIdfcFirstB(unittest.TestCase):
         if d not in bd:
             self.skipTest('IDFCFIRSTB 2026-11-27 not on disk')
         # the rules in force on the base commit (2026-12-19 owner decisions switched off): reproduces the base result
-        cfg = dict(load_config(), orb_true_retest=False, orb_entry_limit_at_level=False, orb_no_level_no_trade=False,
+        cfg = dict(load_config(), orb_rvol_mode='per_bar', min_net_reward_risk=0.5,   # the base commit's values
+                   orb_true_retest=False, orb_entry_limit_at_level=False, orb_no_level_no_trade=False,
                    orb_stop_before_target=False, orb_stop_mode='atr_floor', orb_plan_from_retest_bar=False)
         e = RadarEngine([_instrument_for('IDFCFIRSTB', bd, d, smcbt._daily_atr_pct(cs))], cfg, d, mode='REPLAY')
         e.set_baseline('IDFCFIRSTB', build_baseline(cs, cutoff=d, length=int(cfg.get('rvol_length', 20) or 20)))

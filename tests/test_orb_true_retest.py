@@ -55,7 +55,7 @@ def slots():
 
 def mk(over=None, res=(104.0,), sup=(96.0,), mode='BACKTEST'):
     """The SHIPPED rules (config.json), with the level engine and the far-side stop off unless a case turns them on."""
-    cfg = dict(load_config(), use_one_minute_candles=False, use_level_engine=False, orb_stop_beyond_liquidity=False)
+    cfg = dict(load_config(), orb_rvol_mode='per_bar', min_net_reward_risk=0.5, use_one_minute_candles=False, use_level_engine=False, orb_stop_beyond_liquidity=False)
     cfg.update(over or {})
     ins = Instrument('X', daily_atr_pct=2.0, median_turnover_cr=100, previous_close=100,
                      resistance=list(res), support=list(sup), previous_high=101.5, previous_low=98.5)
@@ -371,7 +371,7 @@ from server import order_engine as oe                         # noqa: E402
 from server.models import Base, Household, Order, Settings, User   # noqa: E402
 
 NOW = datetime(2026, 12, 15, 10, 30, tzinfo=IST)
-OCFG = dict(json.load(open('config.json')), paper_margin_gate=False, orb_auto_top_n=0)
+OCFG = dict(json.load(open('config.json')), paper_margin_gate=False, orb_auto_top_n=0, orb_no_entry_start='', orb_no_entry_end='')  # window: ShippedOrbWindowTest
 
 
 class OrderEngineLimit(unittest.TestCase):

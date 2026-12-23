@@ -19,7 +19,7 @@ from radar.demo import demo_engine
 # (default ON in prod) is covered by tests/test_levels.py + tests/test_level_wiring.py.
 # use_level_engine OFF + min-stop floor OFF: these test the formula / state-machine mechanics with
 # exact numbers. The Level Engine (default ON) and the stop floor are covered by their own tests.
-CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', use_level_engine=False,
+CFG = dict(load_config(), use_one_minute_candles=False, rvol_mode='per_bar', orb_rvol_mode='per_bar', use_level_engine=False,
            min_net_reward_risk=2.0,       # these tests were written for a 2:1 gate (the shipped default is lower)
            orb_min_stop_pct=0, orb_min_stop_atr_mult=0, orb_stop_beyond_liquidity=False,
            # fixtures use a breakout bar at 2.0x normal volume: keep the gate these tests were written for

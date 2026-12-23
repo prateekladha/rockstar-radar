@@ -26,7 +26,9 @@ NOW = datetime(2026, 12, 15, 10, 30, tzinfo=IST)
 UTCNOW = NOW.astimezone(timezone.utc).replace(tzinfo=None)
 with open(os.path.join(ROOT, 'config.json'), encoding='utf-8') as _f:
     SHIPPED = json.load(_f)
-CFG = dict(SHIPPED, paper_margin_gate=False)
+# The ORB no-entry window (shipped 10:30-15:30, owner 2026-12-23) is switched off here so each test sees the ONE rule it
+# is about; the shipped window itself is tested in ShippedOrbWindowTest.
+CFG = dict(SHIPPED, paper_margin_gate=False, orb_no_entry_start='', orb_no_entry_end='')
 
 
 def row(sym, turnover=900, state='RETEST_READY', side='LONG', age=20, entry=100.0, stop=98.0, **kw):
@@ -738,6 +740,32 @@ class EC_SettingsTruth(EntriesCase):
         self.rows = [row('AAA')]
         oe._auto_trade(self.db)
         self.assertEqual(self.verdicts()['AAA'][0], 'max_trades')
+
+
+# ---------------------------------------------------------------------------------------------------------
+class ShippedOrbWindowTest(EntriesCase):
+    """Owner 2026-12-23: ORB opens new trades only before 10:30 (5-year replay of the real engine: entries after
+    10:30 lose). The SHIPPED config.json window, not a test override."""
+    CFG_EXTRA = {'orb_no_entry_start': SHIPPED['orb_no_entry_start'], 'orb_no_entry_end': SHIPPED['orb_no_entry_end']}
+
+    def test_shipped_values(self):
+        self.assertEqual((SHIPPED['orb_no_entry_start'], SHIPPED['orb_no_entry_end']), ('10:30', '15:30'))
+        self.assertEqual(SHIPPED['orb_rvol_mode'], 'cumulative')
+        self.assertEqual(SHIPPED['min_net_reward_risk'], 2.0)
+
+    def test_orb_enters_before_1030(self):
+        self.now = datetime(2026, 12, 15, 10, 25, tzinfo=IST)
+        self.rows = [row('AAA')]
+        oe._auto_trade(self.db)
+        self.assertEqual(self.orders('AAA'), [('auto', 'LONG', 'pending')])   # the limit at the level
+
+    def test_orb_does_not_enter_from_1030(self):
+        for hh, mm in ((10, 30), (11, 45), (14, 0)):
+            self.now = datetime(2026, 12, 15, hh, mm, tzinfo=IST)
+            self.rows = [row('AAA')]
+            oe._auto_trade(self.db)
+            self.assertEqual(self.orders('AAA'), [], f'{hh}:{mm:02d}')
+            self.assertEqual(self.verdicts()['AAA'][0], 'entry_hours')
 
 
 # ---------------------------------------------------------------------------------------------------------
