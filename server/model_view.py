@@ -100,3 +100,35 @@ def attach(db, items: list) -> list:
 
 def clear_cache() -> None:
     _cache.update(at=None, doc=None)
+
+
+def picks(db) -> dict:
+    """The Trades page's own section (owner 2026-12-23: the morning picks shown on their own, not only on the rows):
+    today's picks once the 9:20 run has written them, and how the model's latest finished day of picks went."""
+    try:
+        t = _read(db, 'today')
+        doc = _read(db, 'latest')
+    except Exception as e:
+        print(f'[model_view] picks skipped: {type(e).__name__}')
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {}
+    out = {}
+    if t.get('day') == _today_ist() and isinstance(t.get('picks'), list):
+        out['today'] = {'day': t['day'], 'at': t.get('at'), 'sure': bool(t.get('sure')),
+                        'picks': [{'stock': str(p['stock']), 'side': p.get('side'), 'rank': p.get('rank'),
+                                   'side_test': bool(p.get('side_test'))}
+                                  for p in t['picks'] if isinstance(p, dict) and p.get('stock')]}
+    stocks = doc.get('stocks') if isinstance(doc.get('stocks'), dict) else {}
+    done = [(s, c['pick']) for s, c in stocks.items()
+            if isinstance(c, dict) and isinstance(c.get('pick'), dict) and c['pick'].get('day')]
+    if done:
+        day = max(p['day'] for _, p in done)
+        out['last'] = {'day': day, 'picks': [{'stock': s, 'side': p.get('side'), 'net_pct': p.get('net_pct'),
+                                              'side_test': bool(p.get('side_test'))}
+                                             for s, p in sorted(done) if p['day'] == day]}
+    if doc.get('test'):
+        out['test'] = doc['test']
+    return out

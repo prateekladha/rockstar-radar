@@ -92,3 +92,40 @@ class ModelViewTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ModelPicksTest(unittest.TestCase):
+    """The Trades page's own picks box: today's picks only on their own day, the last finished day with its results."""
+    def tearDown(self):
+        model_view.clear_cache()
+
+    def test_today_and_last_day(self):
+        doc = json.loads(json.dumps(DOC))
+        doc['stocks']['HAL'] = {'pick': {'day': '2026-12-22', 'side': 'SHORT', 'net_pct': -0.2}}
+        doc['stocks']['VAML'] = {'pick': {'day': '2026-12-19', 'side': 'SHORT', 'net_pct': 0.5}}   # an older day: not in "last"
+        db = session(doc)
+        today = {'day': '2026-12-23', 'at': '09:20:05', 'sure': False,
+                 'picks': [{'stock': 'BSE', 'side': 'SHORT', 'rank': 1}, {'stock': 'SBIN', 'side': 'LONG', 'rank': 1, 'side_test': True}]}
+        db.add(ModelView(name='today', data=json.dumps(today))); db.commit()
+        with patch.object(model_view, '_today_ist', return_value='2026-12-23'):
+            p = model_view.picks(db)
+        self.assertEqual([(x['stock'], x['side'], x['side_test']) for x in p['today']['picks']],
+                         [('BSE', 'SHORT', False), ('SBIN', 'LONG', True)])
+        self.assertFalse(p['today']['sure'])
+        self.assertEqual(p['last']['day'], '2026-12-22')
+        self.assertEqual([(x['stock'], x['net_pct']) for x in p['last']['picks']], [('HAL', -0.2), ('SBIN', 0.3)])
+        self.assertEqual(p['test']['of'], 60)
+        with patch.object(model_view, '_today_ist', return_value='2026-12-24'):
+            self.assertNotIn('today', model_view.picks(db))          # yesterday's morning picks are never shown as today's
+
+    def test_nothing_or_a_failing_read_shows_nothing(self):
+        self.assertEqual(model_view.picks(session(None)), {})
+        db = session()
+        db.get = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('db down'))
+        self.assertEqual(model_view.picks(db), {})
+
+    def test_the_route_needs_a_login_and_returns_the_box(self):
+        from server.routers import trading
+        db = session()
+        self.assertEqual(trading.model_picks(user=None, db=db)['last']['day'], '2026-12-22')
+        self.assertTrue(any(r.path == '/api/model/picks' for r in trading.router.routes))

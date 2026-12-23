@@ -83,8 +83,8 @@ const rs = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + '₹' + Math.abs(Math.rou
 const dayLabel = (d) => d ? new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : ''
 const call = (side) => side === 'SHORT' ? 'SELL' : 'BUY'
 const pct = (v) => (v > 0 ? '+' : '') + v.toFixed(2) + '%'
-function modelLines(m, o) {
-  const t = m.today
+function modelLines(m, o, history) {
+  const t = history ? null : m.today   // a finished trade: today's call is in the picks box, not here
   const today = t ? `Model today (testing${t.side_test ? ', weak side' : ''}): ${call(t.side)}${t.sure ? '' : ' (low confidence)'}` : null
   const which = o.source === 'auto' ? [['ORB', m.orb]] : o.source === 'auto_smc' ? [['SMC', m.smc]] : [['ORB', m.orb], ['SMC', m.smc]]
   const sig = which.filter(([, x]) => x && x.n).map(([n, x]) => `${n} on this stock: ${x.won} won, ${x.n - x.won} lost (${rs(x.net)})`)
@@ -102,10 +102,10 @@ function modelTip(m) {
     + (m.gap_up?.n ? `\nOver 5 years: ${m.gap_up.n} days it opened 1%+ higher, ended below the 9:20 price on ${m.gap_up.faded}.` : '')
     + (m.gap_down?.n ? `\nOver 5 years: ${m.gap_down.n} days it opened 1%+ lower, ended above the 9:20 price on ${m.gap_down.rose}.` : '')
 }
-function ModelCard({ m, o }) {
+function ModelCard({ m, o, history }) {
   // One line on the row (the most useful one); a tap opens the rest, another tap closes it.
   const [open, setOpen] = useState(false)
-  const { today, sig, gap, pick } = modelLines(m, o)
+  const { today, sig, gap, pick } = modelLines(m, o, history)
   const lines = [today, ...sig, pick, gap].filter(Boolean)
   if (!lines.length) return null
   const [first, ...rest] = lines
@@ -120,7 +120,36 @@ function ModelCard({ m, o }) {
       {open && <div className="faint">Model is being tested · not a tip</div>}
     </div>)
 }
-function Learned({ o, from }) {
+// The model's morning picks on their own (owner 2026-12-23): 3 to SELL, 3 to BUY (the weak side under test), picked at
+// 9:20, and how its last finished day of picks went. Display only: the model is on a no-orders test.
+function ModelPicks() {
+  const [d, setD] = useState(null)
+  useEffect(() => {
+    const load = () => api('/api/model/picks').then(setD).catch(() => {})
+    load(); const t = setInterval(load, 120000); return () => clearInterval(t)
+  }, [])
+  if (!d || (!d.today && !d.last)) return null
+  const t = d.today, names = (side) => (t ? t.picks.filter(p => p.side === side) : []).map(p => p.stock)
+  const sell = names('SHORT'), buy = names('LONG')
+  const res = (v) => <span className={v > 0 ? 'up' : v < 0 ? 'down' : undefined}>{pct(v)}</span>
+  return (
+    <div className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel-h"><h2>Model's picks today</h2>
+        <span className="hint">Our model, on test{d.test ? ` (day ${d.test.days} of ${d.test.of})` : ''} · not a tip · no orders placed</span></div>
+      <div style={{ padding: '0 14px 12px', lineHeight: 1.6 }}>
+        {t ? <>
+          {sell.length > 0 && <div><b className="down">SELL</b> {sell.join(' · ')}</div>}
+          {buy.length > 0 && <div><b className="up">BUY</b> {buy.join(' · ')} <span className="faint">(weak side, being tested)</span></div>}
+          <div className="faint">Picked at {(t.at || '').slice(0, 5)}{t.sure ? '' : ' · low confidence today'}</div>
+        </> : <div className="dim">Today's picks come at 9:20 on market days.</div>}
+        {d.last && d.last.picks.length > 0 && (
+          <div className="dim" style={{ marginTop: 4 }}>Last picks ({dayLabel(d.last.day)}, in at 9:20, out by 3 pm):{' '}
+            {d.last.picks.map((p, i) => <span key={p.stock}>{i ? ' · ' : ''}{p.stock} {call(p.side)} {p.net_pct != null ? res(p.net_pct) : ''}</span>)}
+          </div>)}
+      </div>
+    </div>)
+}
+function Learned({ o, from, history }) {
   const big = o.too_big, r = o.reach, said = o.learned || [], m = o.model
   if (!big && !r && !said.length && !m) return null
   return (
@@ -128,7 +157,7 @@ function Learned({ o, from }) {
       {r && <div className="dim" title={REACH_TIP}>{r.what === 'target' ? 'Reaches target' : 'Gains what it risks'}: <b>{r.n < 1 ? 'less than 1' : r.n} in 100</b>{from}</div>}
       {big && <div className="down" title="What it loses if the stop is hit, against your limit for one trade">Too big: can lose ₹{big.risk.toLocaleString('en-IN')} (limit ₹{big.limit.toLocaleString('en-IN')})</div>}
       {said.length > 0 && <div className="faint">{said.join(' · ')}</div>}
-      {m && <ModelCard m={m} o={o} />}
+      {m && <ModelCard m={m} o={o} history={history} />}
     </div>)
 }
 function NowRisk({ o, live }) {
@@ -433,6 +462,7 @@ export default function Trades() {
           <span style={{ flex: 1, minWidth: 0 }}>{placedMsg}</span>
           <button className="btn" onClick={() => setPlacedMsg('')}>OK</button>
         </div>)}
+      <ModelPicks />
       {awaiting.length > 0 && (
         <div className="panel" style={{ marginBottom: 16 }}>
           <div className="panel-h"><h2>Awaiting your confirmation</h2>
@@ -594,7 +624,7 @@ export default function Trades() {
               {orders.items.map(o => (
                 <tr key={o.id} className={hotOrders.has(o.id) ? 'row-new' : undefined}><td className="dim">{fmtDateTime(o.created_at)}</td>
                   <td className="dim">{o.closed_at ? fmtDateTime(o.closed_at) : '—'}</td>
-                  <td className="sym-cell">{bare(o.symbol)}<Learned o={o} /></td>
+                  <td className="sym-cell">{bare(o.symbol)}<Learned o={o} history /></td>
                   <td><SourceTag src={o.source} /></td>
                   <td className={o.side === 'LONG' ? 'up' : 'down'}>{label(o.side)}</td>
                   <td className="num">{o.qty}</td>

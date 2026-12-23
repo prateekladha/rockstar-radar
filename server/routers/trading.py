@@ -830,6 +830,13 @@ def stop_suggestion(symbol: str, side: str = 'LONG', entry: float | None = None,
     return out
 
 
+@router.get('/model/picks')
+def model_picks(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    """Our model's picks for today (9:20) and how its last finished day went (server/model_view.py). Display only."""
+    from .. import model_view
+    return model_view.picks(db)
+
+
 @router.get('/broker/health')
 def broker_health_status(user: User = Depends(require_user), db: Session = Depends(get_db)):
     """Circuit state of the user's broker app for the UI banner (#12): none (no broker) / closed /
