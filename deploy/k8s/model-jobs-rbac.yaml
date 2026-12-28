@@ -1,0 +1,49 @@
+# Bootstrap RBAC for the model's two daily CronJobs (deploy/helm/rockstar/templates/model-jobs.yaml).
+#
+# Applied ONCE, out of band, by a cluster admin (like ci-rbac.yaml):
+#   kubectl apply -f deploy/k8s/model-jobs-rbac.yaml
+#
+# Why not in the chart: this Role grants pods/exec, and Kubernetes only lets someone grant a right they hold themselves.
+# The CI deployer deliberately has no pods/exec, so `helm upgrade` cannot create it (28 Dec 2026 deploy failed on this).
+#
+# What the jobs may do, namespace `rockstar-radar` only: find the scanner and web Deployments, find their pods, and run
+# a command in them (`kubectl exec deploy/scanner|deploy/web`): FYERS history and quotes read through the scanner, the
+# NSE calendar / signal log / model_view rows through the web pod. Nothing else - no create, change or delete of anything.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: model-jobs
+  namespace: rockstar-radar
+  labels:
+    app: model-jobs
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: model-jobs
+  namespace: rockstar-radar
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["scanner", "web"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: model-jobs
+  namespace: rockstar-radar
+subjects:
+  - kind: ServiceAccount
+    name: model-jobs
+    namespace: rockstar-radar
+roleRef:
+  kind: Role
+  name: model-jobs
+  apiGroup: rbac.authorization.k8s.io

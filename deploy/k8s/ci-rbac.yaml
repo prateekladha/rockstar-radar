@@ -32,6 +32,13 @@ rules:
   - apiGroups: [apps]
     resources: [deployments/scale, deployments/status, replicasets]
     verbs: [get, list, watch]
+  # The model's two daily CronJobs (added 28 Dec 2026; their exec rights are in model-jobs-rbac.yaml, not here).
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch]
   - apiGroups: [autoscaling]
     resources: [horizontalpodautoscalers]
     verbs: [get, list, watch, create, update, patch, delete]

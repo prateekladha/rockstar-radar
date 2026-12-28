@@ -6,47 +6,9 @@
 #            owner's OCI bucket, writes the stock cards (model_view 'latest').
 # Each writes its own status row (model_view 'job_morning' / 'job_evening') that the Trades page shows.
 # Read-only towards the platform otherwise: they reach the scanner (FYERS history / quotes, read-only) and the web pod (the
-# signal log, model_view rows) by `kubectl exec`, with a namespace-scoped role that allows exactly that and nothing else.
+# signal log, model_view rows) by `kubectl exec`, as ServiceAccount model-jobs. That account and its narrow Role live in
+# deploy/k8s/model-jobs-rbac.yaml, applied ONCE by a cluster admin: CI may not grant pods/exec (it has no such right itself).
 # They skip weekends and NSE holidays themselves (radar.utils calendar, asked through the web pod).
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: model-jobs
-  labels:
-    app: model-jobs
-    {{- include "rockstar.labels" . | nindent 4 }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: model-jobs
-  labels:
-    {{- include "rockstar.labels" . | nindent 4 }}
-rules:
-  - apiGroups: ["apps"]
-    resources: ["deployments"]
-    resourceNames: ["scanner", "web"]
-    verbs: ["get"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list"]
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create", "get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: model-jobs
-  labels:
-    {{- include "rockstar.labels" . | nindent 4 }}
-subjects:
-  - kind: ServiceAccount
-    name: model-jobs
-roleRef:
-  kind: Role
-  name: model-jobs
-  apiGroup: rbac.authorization.k8s.io
 {{- $top := . }}
 {{- range $job := list "morning" "evening" }}
 {{- $cfg := index $top.Values.modelJobs $job }}
