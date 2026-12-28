@@ -80,7 +80,8 @@ resourceQuota:
   # Raised 4Gi -> 5Gi with the order-engine pod (512Mi): scanner 1536 + sim-worker 768 + valkey 96 +
   # order-engine 512 + web 512 x (2 replicas + 1 surge during a rollout) = 4448Mi.
   # Raised 5Gi -> 10Gi with the model's daily jobs (28 Dec 2026): the evening one peaks at ~4.2Gi building the
-  # five-year panel (limit 5Gi), after the close; the morning one ~2Gi (limit 3Gi). Never both at once. The node had
+  # five-year panel (limit 5Gi; 2.9Gi since panel.py reads lean, 28 Dec), after the close; the morning one ~2Gi (limit 4Gi).
+  # Never both at once. The node had
   # ~5.7Gi free at the time of the change.
   limitsMemory: 10Gi
 
@@ -152,7 +153,7 @@ modelJobs:
     activeDeadlineSeconds: 3600
     resources:
       requests: { cpu: 100m, memory: 512Mi }
-      limits:   { cpu: "1", memory: 3Gi }
+      limits:   { cpu: "1", memory: 4Gi }   # ~2Gi on a laptop; the cluster run of the evening job used ~1.2x+ its laptop peak
   evening:
     schedule: "40 16 * * 1-5"        # the day's candles are complete after 16:30
     startingDeadlineSeconds: 1800
