@@ -71,14 +71,18 @@ valkey:
 resourceQuota:
   enabled: true
   requestsCpu: "1"
-  requestsMemory: 2Gi
+  # Raised 2Gi -> 3Gi with the model's daily jobs (512Mi request, one at a time): 1248Mi in use + 512Mi + a web surge.
+  requestsMemory: 3Gi
   limitsCpu: "2"
   # Raised 3Gi -> 4Gi for the sim-worker pod (768Mi limit) while preserving web HPA headroom:
   # web(512)x2 + scanner(1536) + sim-worker(768) = 3328Mi. Nodes have ~13.6Gi allocatable each and are
   # <55% used, so this stays well within the shared cluster and keeps fencing dt-telekom.
   # Raised 4Gi -> 5Gi with the order-engine pod (512Mi): scanner 1536 + sim-worker 768 + valkey 96 +
   # order-engine 512 + web 512 x (2 replicas + 1 surge during a rollout) = 4448Mi.
-  limitsMemory: 5Gi
+  # Raised 5Gi -> 10Gi with the model's daily jobs (28 Dec 2026): the evening one peaks at ~4.2Gi building the
+  # five-year panel (limit 5Gi), after the close; the morning one ~2Gi (limit 3Gi). Never both at once. The node had
+  # ~5.7Gi free at the time of the change.
+  limitsMemory: 10Gi
 
 # web: stateless, horizontally scalable, serves the SPA/API and proxies to the scanner.
 web:
@@ -135,6 +139,28 @@ orderEngine:
 # one, the end-of-day stop and the swing refresh all act on processes INSIDE the scanner pod and have no
 # CronJob - so nothing would start the scanners. The chart refuses to render with this on (see
 # templates/cronjobs.yaml). Decision recorded in docs/V2_BUILD_STATUS.md: P5 is parked, not in progress.
+# The model's two daily jobs (templates/model-jobs.yaml). The image is built from the PRIVATE model repo into the same
+# private registry repo as the app, tagged model-latest (its workflow: .github/workflows/image.yml there).
+# CPU is capped at one core so the scanner always keeps the other.
+modelJobs:
+  enabled: true
+  imageTag: model-latest
+  workDisk: 6Gi
+  morning:
+    schedule: "12 9 * * 1-5"         # fetch the panel, then morning.py waits for 09:20:03
+    startingDeadlineSeconds: 240      # started late = after 09:16: the 09:20 snapshot would be at risk; better a clear miss
+    activeDeadlineSeconds: 3600
+    resources:
+      requests: { cpu: 100m, memory: 512Mi }
+      limits:   { cpu: "1", memory: 3Gi }
+  evening:
+    schedule: "40 16 * * 1-5"        # the day's candles are complete after 16:30
+    startingDeadlineSeconds: 1800
+    activeDeadlineSeconds: 10800
+    resources:
+      requests: { cpu: 100m, memory: 512Mi }
+      limits:   { cpu: "1", memory: 5Gi }
+
 cronJobs:
   enabled: false
 

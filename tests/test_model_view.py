@@ -124,6 +124,46 @@ class ModelPicksTest(unittest.TestCase):
         db.get = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('db down'))
         self.assertEqual(model_view.picks(db), {})
 
+    def test_the_daily_jobs_status_is_shown_ok_or_failed(self):
+        db = session()
+        self.assertNotIn('jobs', model_view.picks(db))                                   # no job has run yet: nothing
+        db.add(ModelView(name='job_morning', data=json.dumps({'job': 'morning', 'day': '2026-12-29', 'ok': False,
+                                                                'error': 'pull model-panel: could not read', 'ended': '09:13'})))
+        db.add(ModelView(name='job_evening', data=json.dumps({'job': 'evening', 'day': '2026-12-28', 'ok': True, 'ended': '17:02',
+                                                                'lines': ['TEST SO FAR: 4 days']})))
+        db.commit()
+        j = model_view.picks(db)['jobs']
+        self.assertEqual(j['morning'], {'day': '2026-12-29', 'ok': False, 'ended': '09:13', 'error': 'pull model-panel: could not read'})
+        self.assertEqual(j['evening'], {'day': '2026-12-28', 'ok': True, 'ended': '17:02', 'error': None})
+
+    def test_a_run_that_never_wrote_its_row_shows_as_missed(self):
+        from datetime import timedelta, timezone
+        IST = timezone(timedelta(hours=5, minutes=30))
+        db = session()
+        db.add(ModelView(name='job_evening', data=json.dumps({'job': 'evening', 'day': '2026-12-28', 'ok': True, 'ended': '17:02'})))
+        db.commit()
+        def at(y, mo, d, h, mi):
+            with patch.object(model_view, '_now_ist', return_value=datetime(y, mo, d, h, mi, tzinfo=IST)):
+                return model_view.picks(db)['jobs'].get('missed')
+        self.assertIsNone(at(2026, 12, 29, 9, 25))                 # Tue: the pick is not due yet
+        self.assertEqual(at(2026, 12, 29, 9, 31), ['morning'])     # 9:20 came and went with no row for today
+        self.assertEqual(at(2026, 12, 28, 20, 0), ['morning'])     # Mon: the evening ran; no morning row for the 28th
+        self.assertEqual(at(2026, 12, 29, 19, 50), ['morning', 'evening'])
+        self.assertIsNone(at(2027, 1, 26, 12, 0))                  # Republic Day: no market, nothing is missed
+        self.assertIsNone(at(2027, 1, 2, 12, 0))                   # a Saturday
+
+    def test_nothing_is_called_missed_before_the_jobs_exist(self):
+        db = session()
+        with patch.object(model_view, '_now_ist', return_value=datetime(2026, 12, 29, 12, 0)):
+            self.assertNotIn('jobs', model_view.picks(db))
+
+    def test_a_broken_job_row_never_breaks_the_box(self):
+        db = session()
+        db.add(ModelView(name='job_morning', data='not json')); db.commit()
+        p = model_view.picks(db)
+        self.assertNotIn('jobs', p)
+        self.assertEqual(p['last']['day'], '2026-12-22')
+
     def test_the_route_needs_a_login_and_returns_the_box(self):
         from server.routers import trading
         db = session()

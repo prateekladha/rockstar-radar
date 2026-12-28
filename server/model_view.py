@@ -19,6 +19,12 @@ Its morning job writes a second document (name 'today') at 9:20, the model's pic
 
     {"day": "2026-12-23", "at": "09:20:05", "sure": false, "picks": [{"stock": "HAL", "side": "SHORT", "rank": 1}, ...]}
 
+Both jobs run in the cluster (owner 2026-12-28: never on a laptop) and each leaves a status row, 'job_morning' / 'job_evening':
+
+    {"job": "morning", "day": "2026-12-29", "ok": false, "error": "pull model-panel: ...", "started": "09:12", "ended": "09:13"}
+
+so a missed or failed run shows on the Trades page instead of passing in silence.
+
 Display only: nothing is allowed, refused or sized by it, and the page says the model is still under test."""
 from __future__ import annotations
 
@@ -131,4 +137,49 @@ def picks(db) -> dict:
                                              for s, p in sorted(done) if p['day'] == day]}
     if doc.get('test'):
         out['test'] = doc['test']
+    jobs = _jobs(db)
+    if jobs:
+        out['jobs'] = jobs
     return out
+
+
+def _jobs(db) -> dict:
+    """The two daily jobs' latest status rows: {'morning': {day, ok, error, ended}, 'evening': {...}}."""
+    out = {}
+    for job in ('morning', 'evening'):
+        try:
+            j = _read(db, f'job_{job}')
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            continue
+        if j.get('day'):
+            out[job] = {'day': str(j['day']), 'ok': bool(j.get('ok')), 'ended': j.get('ended'),
+                        'error': str(j['error'])[:240] if j.get('error') else None}
+    if out:                                       # the jobs are installed: a run that never wrote its row is shown too
+        missed = _missed(out)
+        if missed:
+            out['missed'] = missed
+    return out
+
+
+def _now_ist():
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=5, minutes=30)))
+
+
+def _missed(out: dict) -> list:
+    """Jobs that should have finished by now on a market day but left no row for today (never started, or killed by memory
+    or time limit before they could write one). Morning: done by 09:21, so checked from 09:30. Evening: starts 16:40,
+    stopped by the cluster at 19:40 at the latest, so checked from 19:45."""
+    try:
+        from radar.utils import is_market_day
+        now = _now_ist(); today, hm = now.strftime('%Y-%m-%d'), now.strftime('%H:%M')
+        if not is_market_day(now.date()):
+            return []
+        return [job for job, at in (('morning', '09:30'), ('evening', '19:45'))
+                if hm >= at and (out.get(job) or {}).get('day') != today]
+    except Exception:
+        return []

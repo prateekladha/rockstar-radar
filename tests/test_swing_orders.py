@@ -930,7 +930,8 @@ class CalendarTest(unittest.TestCase):
 
     def test_a_year_without_a_holiday_calendar_is_refused_for_live(self):
         self.assertTrue(swing_orders.calendar_known('2026-06-01'))
-        self.assertFalse(swing_orders.calendar_known('2027-01-26'))
+        self.assertTrue(swing_orders.calendar_known('2027-01-26'))         # NSE's 2027 list is loaded
+        self.assertFalse(swing_orders.calendar_known('2028-01-03'))
 
 
 class CalendarLiveRefusalTest(Base_):

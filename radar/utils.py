@@ -89,12 +89,16 @@ _HOLIDAYS = {
     '2026-10-02': 'Mahatma Gandhi Jayanti', '2026-10-20': 'Dussehra',
     '2026-11-10': 'Diwali-Balipratipada', '2026-11-24': 'Prakash Gurpurb Sri Guru Nanak Dev',
     '2026-12-25': 'Christmas',
-    # 2027: NSE has NOT published its official list yet. Only the fixed national holiday is entered; the
-    # year stays out of _HOLIDAY_YEARS_COMPLETE so the gap is shown (pipeline health) and logged daily.
-    '2027-01-26': 'Republic Day',
+    # 2027: official NSE list, circular NSE/CMTR/78111 (Ref. 173/2026, 22 Dec 2026) - weekday closures only.
+    # 29 Oct (Diwali Laxmi Pujan) has a Muhurat session whose timings NSE has not notified yet: add it to
+    # _SPECIAL_SESSIONS once they are (until then the day stays a holiday, so nothing starts).
+    '2027-01-26': 'Republic Day', '2027-03-10': 'Id-Ul-Fitr (Ramadan Eid)', '2027-03-22': 'Holi',
+    '2027-03-26': 'Good Friday', '2027-04-14': 'Dr. Baba Saheb Ambedkar Jayanti',
+    '2027-04-15': 'Shri Ram Navami', '2027-04-19': 'Shri Mahavir Jayanti', '2027-05-17': 'Bakri Id',
+    '2027-06-16': 'Muharram', '2027-10-29': 'Diwali Laxmi Pujan',
 }
 # Years whose OFFICIAL NSE list is fully entered above. Add a year here only after loading its list.
-_HOLIDAY_YEARS_COMPLETE = {2026}
+_HOLIDAY_YEARS_COMPLETE = {2026, 2027}
 
 
 def holiday_table_complete(year: int) -> bool:

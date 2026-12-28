@@ -128,7 +128,7 @@ function ModelPicks() {
     const load = () => api('/api/model/picks').then(setD).catch(() => {})
     load(); const t = setInterval(load, 120000); return () => clearInterval(t)
   }, [])
-  if (!d || (!d.today && !d.last)) return null
+  if (!d || (!d.today && !d.last && !d.jobs)) return null
   const t = d.today, names = (side) => (t ? t.picks.filter(p => p.side === side) : []).map(p => p.stock)
   const sell = names('SHORT'), buy = names('LONG')
   const res = (v) => <span className={v > 0 ? 'up' : v < 0 ? 'down' : undefined}>{pct(v)}</span>
@@ -142,12 +142,25 @@ function ModelPicks() {
           {buy.length > 0 && <div><b className="up">BUY</b> {buy.join(' · ')} <span className="faint">(weak side, being tested)</span></div>}
           <div className="faint">Picked at {(t.at || '').slice(0, 5)}{t.sure ? '' : ' · low confidence today'}</div>
         </> : <div className="dim">Today's picks come at 9:20 on market days.</div>}
+        <JobLine jobs={d.jobs} />
         {d.last && d.last.picks.length > 0 && (
           <div className="dim" style={{ marginTop: 4 }}>Last picks ({dayLabel(d.last.day)}, in at 9:20, out by 3 pm):{' '}
             {d.last.picks.map((p, i) => <span key={p.stock}>{i ? ' · ' : ''}{p.stock} {call(p.side)} {p.net_pct != null ? res(p.net_pct) : ''}</span>)}
           </div>)}
       </div>
     </div>)
+}
+// The model's two daily jobs run in the cloud (owner 2026-12-28): a failed or missed run says so here, never in silence.
+function JobLine({ jobs }) {
+  if (!jobs) return null
+  const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
+  const bad = ['morning', 'evening'].map(k => [k, jobs[k]]).filter(([, j]) => j && !j.ok && j.day === today)
+  const m = jobs.morning, e = jobs.evening
+  return (<>
+    {bad.map(([k, j]) => <div key={k} className="down">{k === 'morning' ? "Today's 9:20 pick" : "This evening's learning run"} failed: {j.error || 'no reason given'}</div>)}
+    {(jobs.missed || []).map(k => <div key={'missed-' + k} className="down">{k === 'morning' ? "Today's 9:20 pick" : "This evening's learning run"} did not run.</div>)}
+    {e && e.ok && <div className="faint">Learning updated {dayLabel(e.day)}{e.ended ? ` at ${e.ended}` : ''}{m && m.ok && m.day === today ? ' · morning pick ran' : ''}</div>}
+  </>)
 }
 function Learned({ o, from, history }) {
   const big = o.too_big, r = o.reach, said = o.learned || [], m = o.model

@@ -7,8 +7,8 @@ parsers (server/broker_orders.py), the Swing page (user_view) - only the SDK obj
 Calendar (the app's real NSE list, nothing patched):
     Thu 2026-12-24  decision on the close (16:20 job)       Fri 2026-12-25  Christmas - NSE closed
     Sat/Sun 26-27   weekend                                 Mon 2026-12-28  FILL DAY
-    Tue 29 .. Thu 31                                        Fri 2027-01-01  a 2027 day: live swing refused (no NSE
-                                                                            2027 calendar in the app yet)
+    Tue 29 .. Thu 31                                        Fri 2027-01-01  a 2027 day, run as if NSE's 2027 list
+                                                                            were missing: live swing refused
 Users:
     AUTO   live, Auto, 50 % share, DDPI on, T1 shares reported only in qty_t1
     SEMI   live, Semi, 40 % share, NO DDPI, holds S039 (leaves the list) -> its sell is rejected (eDIS needed)
@@ -281,13 +281,16 @@ class SwingHarness(unittest.TestCase):
         self.assertEqual(view['sold_outside'], [{'symbol': hand, 'app_qty': app_qty, 'broker_qty': app_qty - 3}])
         self.assertEqual(len(fa.sent), sent_before)                              # no app order sold or re-bought it
         self.assertEqual(fa.cancels, [])                                         # the owner's orders: never cancelled
-        # ---------------- Fri 2027-01-01: no NSE 2027 calendar in the app -> live swing refuses ---------------------
+        # ---------------- Fri 2027-01-01, as if NSE's 2027 list were not loaded -> live swing refuses -------------
+        # (the 2027 list IS loaded since 22 Dec 2026; the refusal for a year without one must still hold)
         self.db.add(SwingOrder(user_id=self.auto.id, day=SESSIONS[3], fill_day=SESSIONS[4], symbol='NSE:S030-EQ',
                                side='BUY', qty=1, ref_price=100.0, status='queued', mode='live'))
         self.db.commit()
-        self.session_open(SESSIONS[4])
-        n_sent = len(fa.sent)
-        self.run_pass(SESSIONS[4], '09:25')
+        from radar import utils as radar_utils
+        with patch.object(radar_utils, '_HOLIDAY_YEARS_COMPLETE', {2026}):
+            self.session_open(SESSIONS[4])
+            n_sent = len(fa.sent)
+            self.run_pass(SESSIONS[4], '09:25')
         self.assertEqual(len(fa.sent), n_sent)
         q = self.db.query(SwingOrder).filter_by(user_id=self.auto.id, fill_day=SESSIONS[4]).one()
         self.assertIn('no NSE holiday calendar for 2027', q.error)

@@ -15,20 +15,30 @@ from radar.utils import IST
 
 
 class HolidayCalendarTest(unittest.TestCase):
-    def test_republic_day_2027_is_a_holiday_and_nothing_else_was_invented(self):
+    def test_the_official_2027_list_is_loaded_exactly(self):
+        # NSE circular NSE/CMTR/78111 (Ref. 173/2026, 22 Dec 2026): the ten weekday closures, nothing more.
+        self.assertEqual(sorted(k for k in U._HOLIDAYS if k.startswith('2027')), [
+            '2027-01-26', '2027-03-10', '2027-03-22', '2027-03-26', '2027-04-14', '2027-04-15', '2027-04-19',
+            '2027-05-17', '2027-06-16', '2027-10-29'])
         self.assertFalse(U.is_market_day(date(2027, 1, 26)))                # a Tuesday
         self.assertEqual(U.holiday(date(2027, 1, 26)), 'Republic Day')
-        self.assertEqual(sorted(k for k in U._HOLIDAYS if k.startswith('2027')), ['2027-01-26'])
+        self.assertEqual(U.holiday(date(2027, 3, 26)), 'Good Friday')
+        self.assertTrue(U.is_market_day(date(2027, 1, 1)))                   # New Year's Day is a session
+        self.assertTrue(U.is_market_day(date(2027, 12, 24)))                 # Christmas 2027 is a Saturday
+        for k in U._HOLIDAYS:
+            if k.startswith('2027'):
+                self.assertLess(date.fromisoformat(k).weekday(), 5, k)       # the list holds weekdays only
 
     def test_only_a_year_whose_official_list_is_loaded_is_complete(self):
         self.assertTrue(U.holiday_table_complete(2026))
-        self.assertFalse(U.holiday_table_complete(2027))
+        self.assertTrue(U.holiday_table_complete(2027))
         self.assertFalse(U.holiday_table_complete(2028))
 
     def test_the_gap_is_seen_a_week_ahead(self):
-        self.assertIsNone(U.holiday_table_gap(date(2026, 12, 18)))          # 25 Dec is still 2026
-        self.assertEqual(U.holiday_table_gap(date(2026, 12, 25)), 2027)     # 1 Jan is within 7 days
-        self.assertEqual(U.holiday_table_gap(date(2027, 1, 4)), 2027)
+        self.assertIsNone(U.holiday_table_gap(date(2026, 12, 25)))          # 2027 is loaded
+        self.assertIsNone(U.holiday_table_gap(date(2027, 12, 18)))          # 25 Dec is still 2027
+        self.assertEqual(U.holiday_table_gap(date(2027, 12, 26)), 2028)     # 1 Jan 2028 is within 7 days
+        self.assertEqual(U.holiday_table_gap(date(2028, 1, 4)), 2028)
 
     def test_previous_weekday_skips_holidays(self):
         self.assertEqual(U.previous_weekday(date(2026, 12, 28)), date(2026, 12, 24))    # Mon -> Thu (Fri = Christmas)
@@ -39,10 +49,10 @@ class HolidayCalendarTest(unittest.TestCase):
 
     def test_pipeline_health_warns_in_a_plain_sentence(self):
         from server.routers import pipeline as pv
-        self.assertIsNone(pv._calendar_item(datetime(2026, 12, 16, 10, 0, tzinfo=IST)))
-        it = pv._calendar_item(datetime(2026, 12, 28, 10, 0, tzinfo=IST))
+        self.assertIsNone(pv._calendar_item(datetime(2026, 12, 28, 10, 0, tzinfo=IST)))
+        it = pv._calendar_item(datetime(2027, 12, 28, 10, 0, tzinfo=IST))
         self.assertEqual((it['key'], it['status']), ('calendar', 'warn'))
-        self.assertIn('official NSE holiday list for 2027 is not loaded', it['text'])
+        self.assertIn('official NSE holiday list for 2028 is not loaded', it['text'])
 
 
 class _Clock:
@@ -181,7 +191,9 @@ class SchedulerTest(unittest.TestCase):
     def test_one_loud_calendar_line_per_day(self):
         S, T = self.S, self.T
         lines = []
-        with mock.patch('builtins.print', lambda *a, **k: lines.append(' '.join(str(x) for x in a))):
+        # A year whose list is not loaded: 2027 is (22 Dec 2026), so pretend it is missing to drive the warning.
+        with mock.patch('builtins.print', lambda *a, **k: lines.append(' '.join(str(x) for x in a))), \
+                mock.patch.object(U, '_HOLIDAY_YEARS_COMPLETE', {2026}):
             self.run_loop([T(28, 8, 0), T(28, 8, 1), T(28, 12, 0), T(29, 8, 0)])
         cal = [ln for ln in lines if 'holiday calendar' in ln]
         self.assertEqual(len(cal), 2)                          # the 28th and the 29th, once each

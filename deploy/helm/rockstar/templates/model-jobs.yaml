@@ -1,0 +1,97 @@
+{{- if .Values.modelJobs.enabled }}
+# The model's two daily jobs (owner, 28 Dec 2026: nothing may depend on a laptop being awake). The code lives in the
+# PRIVATE model repo and is built into the private registry as app:model-latest; this chart only schedules it.
+#   morning  09:12 IST: fetches the built panel, waits for 09:20:03, scores, writes model_view 'today' (the Trades picks).
+#   evening  16:40 IST: new candles, data checks, the no-orders records, signals + outcomes, saves everything to the
+#            owner's OCI bucket, writes the stock cards (model_view 'latest').
+# Each writes its own status row (model_view 'job_morning' / 'job_evening') that the Trades page shows.
+# Read-only towards the platform otherwise: they reach the scanner (FYERS history / quotes, read-only) and the web pod (the
+# signal log, model_view rows) by `kubectl exec`, with a namespace-scoped role that allows exactly that and nothing else.
+# They skip weekends and NSE holidays themselves (radar.utils calendar, asked through the web pod).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: model-jobs
+  labels:
+    app: model-jobs
+    {{- include "rockstar.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: model-jobs
+  labels:
+    {{- include "rockstar.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["scanner", "web"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: model-jobs
+  labels:
+    {{- include "rockstar.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: model-jobs
+roleRef:
+  kind: Role
+  name: model-jobs
+  apiGroup: rbac.authorization.k8s.io
+{{- $top := . }}
+{{- range $job := list "morning" "evening" }}
+{{- $cfg := index $top.Values.modelJobs $job }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: model-{{ $job }}
+  labels:
+    app: model-{{ $job }}
+    {{- include "rockstar.labels" $top | nindent 4 }}
+spec:
+  schedule: {{ $cfg.schedule | quote }}
+  timeZone: "Asia/Kolkata"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  startingDeadlineSeconds: {{ $cfg.startingDeadlineSeconds }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0                    # never re-run by itself: a re-run would fetch the day's candles twice
+      activeDeadlineSeconds: {{ $cfg.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata: { labels: { app: model-{{ $job }} } }
+        spec:
+          serviceAccountName: model-jobs
+          restartPolicy: Never
+          imagePullSecrets: [{ name: ocir-pull }]
+          {{- include "rockstar.podSecurity" $top | nindent 10 }}
+          containers:
+            - name: job
+              image: {{ $top.Values.image.repository }}:{{ $top.Values.modelJobs.imageTag }}
+              imagePullPolicy: Always
+              args: [{{ $job | quote }}]
+              env:
+                # The owner's bucket (same secret the scanner uses): the job reads and writes its own research/ sets
+                # directly, so the scanner carries none of the load. Never printed.
+                - name: RADAR_TICKSTORE_PAR
+                  valueFrom: { secretKeyRef: { name: rockstar-secrets, key: tickstore-par-url, optional: true } }
+              volumeMounts: [{ name: work, mountPath: /work }]
+              resources: {{- toYaml $cfg.resources | nindent 16 }}
+              {{- include "rockstar.containerSecurity" $top | nindent 14 }}
+          volumes:
+            - name: work
+              emptyDir: { sizeLimit: {{ $top.Values.modelJobs.workDisk }} }
+{{- end }}
+{{- end }}
