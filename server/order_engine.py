@@ -486,6 +486,43 @@ def _size_why(capital_eff, risk_pct, risked_qty: int) -> str:
     return 'Your risk per trade is too small to buy even one share at this stop distance.'
 
 
+def _orb_cost_stop(order: Order, px: float, cfg: dict) -> float | None:
+    """ORB cost stop (key `orb_cost_stop_at_r`, 0 = off): once an ORB auto trade is `at_r` R in profit (R from its
+    ORIGINAL stop), its stop moves to the entry plus the trade's round-trip charges and a slippage allowance
+    (`orb_cost_stop_slip_bps` a side), so from then on it can no longer end as a loss. Owner decision 2026-12-29 on
+    the 5-year leak-proof study (rockstar-model research/leak_proof): at +0.5R the worst losing stretch was smaller
+    in every year and the money higher in 4 of 5. Returns the new stop when it should move NOW, else None: only ORB
+    auto rows, once (be_moved), only while the stop is still the original one (a stop the user moved either way is
+    theirs), only ever tightening, and only while the price is still clear of the new level (a stop placed through
+    the price would fire at once)."""
+    try:
+        at_r = float((cfg or {}).get('orb_cost_stop_at_r', 0) or 0)
+        slip = float((cfg or {}).get('orb_cost_stop_slip_bps', 3) or 0) / 1e4
+    except (TypeError, ValueError):
+        return None
+    if at_r <= 0 or px is None or getattr(order, 'source', None) != 'auto' or getattr(order, 'be_moved', 0):
+        return None
+    fill, init, qty = order.fill_price, order.init_stop, int(order.qty or 0)
+    if not fill or not init or qty <= 0 or order.side not in ('LONG', 'SHORT'):
+        return None
+    if order.stop is not None and abs(float(order.stop) - float(init)) > 1e-6:
+        return None              # the stop was moved already (by the user, in the app or in FYERS): theirs, left alone
+    if not exit_engine.reached_r(order.side, fill, init, px, at_r):
+        return None
+    from math import ceil
+    from .charges import round_trip_charges
+    from .broker_orders import tick_size
+    per_share = round_trip_charges(fill * qty, fill * qty)['total'] / qty + 2 * slip * fill
+    t = tick_size(_fy_symbol(order.symbol)) or 0.05
+    if order.side == 'LONG':
+        new = ceil(round((fill + per_share) / t, 6)) * t
+        ok = new < px - t / 2 and (order.stop is None or new > order.stop)
+    else:
+        new = floor(round((fill - per_share) / t, 6)) * t
+        ok = new > px + t / 2 and (order.stop is None or new < order.stop)
+    return round(new, 2) if ok else None
+
+
 def _manage_open_paper(order: Order, px: float, cfg: dict, now_ist_dt) -> bool:
     """Adaptive management for an OPEN paper position (Phase 0 exit engine): breakeven@1R, partial
     book-half, and the velocity time-decay governor. Mutates `order` in place and may CLOSE it (the
@@ -514,6 +551,13 @@ def _manage_open_paper(order: Order, px: float, cfg: dict, now_ist_dt) -> bool:
     # 2) Breakeven at +be_r (independent of partials, if not already moved).
     if be_r > 0 and not order.be_moved and exit_engine.reached_r(side, fill, order.init_stop, px, be_r):
         order.stop = fill
+        order.be_moved = 1
+        changed = True
+
+    # 2a) ORB cost stop: at +orb_cost_stop_at_r the stop goes to entry + charges (ORB auto rows only).
+    cs = _orb_cost_stop(order, px, cfg)
+    if cs is not None:
+        order.stop = cs
         order.be_moved = 1
         changed = True
 
@@ -2800,6 +2844,11 @@ def tick(db: Session, live_sync: bool = True) -> int:
                      or (o.status != 'closed' and (o.status == 'pending' or o.exit_order_id
                                                    or (o.stop and not o.stop_order_id and o.id not in _COVERED_BY_USER)))
                      for o in live) or user_id in _BOOK_URGENT
+        if live and not (live_sync or urgent):
+            try:
+                urgent = _cost_stop_due(db, user, live, _cfg)
+            except Exception as e:     # a cadence hint, never a reason to skip the rest
+                print(f'[order-engine] cost-stop check skipped (user {user_id}): {type(e).__name__}')
         if live and (live_sync or urgent):
             db.commit()                # everything so far is saved before a live pass that may roll back
             try:
@@ -3521,6 +3570,8 @@ def _resolve_entry(o: Order, info: dict) -> bool:
         o.status = 'open'
         o.fill_price = info.get('traded_price') or o.entry
         o.filled_at = datetime.utcnow()
+        if o.init_stop is None:
+            o.init_stop = o.stop   # the ORIGINAL stop, for 1R math (the ORB cost stop measures R from it)
         o.exit_sent_at = None      # while pending this held the entry send time
         decision_log.on_fill(o)    # pure recording; never raises
         return True
@@ -6325,6 +6376,83 @@ def _place_protective_legs(app_id, token, o: Order, book: dict | None = None, qt
     return bool(o.stop_order_id)
 
 
+_COST_STOP_SENT: dict = {}   # order id -> cost-stop trigger sent with an uncertain reply (confirmed from the book)
+
+
+def _live_orb_cost_stop(db: Session, app_id, token, o: Order, book: dict, px: float | None, cfg: dict) -> int:
+    """LIVE side of the ORB cost stop (_orb_cost_stop): move the real stop leg's trigger at FYERS. Only when the
+    position is settled - open, no exit in flight, its stop leg working at the broker for the whole position, and the
+    user's own orders not covering it. The leg is read FRESH from FYERS and the row reloaded right before the
+    modify, and nothing is sent unless the broker's trigger is still the row's original stop: a stop the user moved
+    (in FYERS or in the app, either way, even a moment ago) is theirs and is never overwritten. The row changes only
+    once FYERS has taken the modify; a refusal is noted and retried next pass, and the old stop stays working
+    meanwhile, so the position is never unprotected."""
+    from .broker_orders import modify_stop_leg, LegNotAStop, OrderError, BrokerUncertain, _tick
+    if o.status != 'open' or o.exit_order_id or not o.stop_order_id or o.id in _FLAT_WAITS \
+            or o.id in _COVERED_BY_USER:
+        return 0
+    leg = book.get(o.stop_order_id)
+    if not leg or leg.get('status') != 'pending' or int(leg.get('filled_qty') or 0):
+        return 0
+    sym = _fy_symbol(o.symbol)
+
+    def trig(v):
+        try:
+            return float(v.get('stop_price') or 0) or None
+        except (TypeError, ValueError):
+            return None
+
+    sent = _COST_STOP_SENT.get(o.id)
+    if sent is not None:                               # an earlier modify's reply was lost: did it take?
+        cur = trig(leg)
+        if cur is not None and abs(cur - _tick(sent, sym)) < 1e-6:
+            _COST_STOP_SENT.pop(o.id, None)
+            o.stop, o.be_moved = cur, 1
+            _note_once(o, 'STOP TO COST', f' {cur:g}')
+            return 1
+    if _orb_cost_stop(o, px, cfg) is None:             # cheap check on the pass's copy first
+        return 0
+    try:
+        db.refresh(o)                                  # a stop edited in the app (web pod) a moment ago
+    except Exception:
+        return 0
+    new = _orb_cost_stop(o, px, cfg)
+    if new is None or o.status != 'open' or o.exit_order_id:
+        return 0
+    leg = fetch_orderbook_after(app_id, token).get(o.stop_order_id)
+    if not leg or leg.get('status') != 'pending' or int(leg.get('filled_qty') or 0) or leg.get('type') not in (3, 4):
+        return 0
+    cur = trig(leg)
+    if cur is None or abs(cur - _tick(float(o.stop), sym)) > 1e-6:
+        return 0                                       # the user moved it in FYERS: theirs (adopted by the sync)
+    try:
+        modify_stop_leg(app_id, token, o.stop_order_id, row=leg, trigger=new, symbol=sym)
+    except LegNotAStop:
+        return 0                                       # it has triggered: the fill sync books it
+    except BrokerUncertain:
+        _COST_STOP_SENT[o.id] = new                    # may have gone through: the next book tells
+        return 0
+    except OrderError as e:
+        _note_once(o, 'COST STOP FAILED', f': {str(e)[:40]}')
+        return 1
+    _COST_STOP_SENT.pop(o.id, None)
+    o.stop = new
+    o.be_moved = 1
+    _note_once(o, 'STOP TO COST', f' {new:g}')
+    return 1
+
+
+def _cost_stop_due(db: Session, user: User, live: list, cfg: dict) -> bool:
+    """A live ORB position has reached its cost-stop point and is not moved yet: sync it on THIS pass, not the slower
+    cadence (a quick spike to +0.5R must move the stop as it does in paper and the study)."""
+    rows = [o for o in live if o.status == 'open' and o.source == 'auto' and not o.be_moved and o.stop_order_id]
+    if not rows or not float((cfg or {}).get('orb_cost_stop_at_r', 0) or 0):
+        return False
+    pm = _price_map(db, user) or {}
+    return any(o.id in _COST_STOP_SENT or _orb_cost_stop(o, pm.get(watchpins.bare(o.symbol)), cfg) is not None
+               for o in rows)
+
+
 def _modify_live_targets(db: Session, user: User, positions: list[Order], prev: dict | None = None) -> None:
     """#6: re-aim the real broker TARGET leg for each LIVE position whose target just changed (dynamic
     target, or a manual edit). The target leg is a type-1 limit; move its limitPrice to the new target.
@@ -6656,6 +6784,15 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
     from radar.utils import now_ist as _now_ist
     _today = _now_ist().date()
     _backstop_done: set = set()                         # stocks the backstop looked at in THIS pass
+    from radar.utils import load_config as _load_cfg
+    _cost_cfg = _load_cfg() or {}                       # ORB cost stop knobs (orb_cost_stop_at_r)
+    _prices: dict = {}
+
+    def _px() -> dict:
+        """Last prices for this user's stocks, read once per pass and only when a cost stop is due a check."""
+        if not _prices:
+            _prices.update(_price_map(db, user) or {'': None})
+        return _prices
 
     def _sync_row(o) -> int:
         """One row of the pass; returns how many changes it made."""
@@ -6731,6 +6868,13 @@ def _sync_live(db: Session, user: User, orders: list[Order]) -> int:
             except OrderError as e:
                 _note_once(o, 'SYNC ERROR', f': {str(e)[:40]}')
             db.commit()
+            if o.status == 'open' and o.source == 'auto' and not o.be_moved and _cost_cfg.get('orb_cost_stop_at_r'):
+                try:
+                    changed += _live_orb_cost_stop(db, own.app_id, token, o, book,
+                                                   _px().get(watchpins.bare(o.symbol)), _cost_cfg)
+                except Exception as e:                  # never a reason to stop syncing; the old stop stays working
+                    print(f'[order-engine] ORB cost stop skipped for order {o.id}: {type(e).__name__}: {e}')
+                db.commit()
         return changed
 
     db.commit()                                         # the pass's work so far is saved before any row can roll back

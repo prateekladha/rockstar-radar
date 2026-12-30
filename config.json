@@ -107,6 +107,8 @@
   "orb_block_reentry_after_stop": true,
   "orb_auto_top_n": 100,
   "exit_breakeven_at_r": 0,
+  "orb_cost_stop_at_r": 0.5,
+  "orb_cost_stop_slip_bps": 3,
   "exit_partial_frac": 0,
   "exit_partial_at_r": 1.0,
   "exit_velocity_governor": false,
