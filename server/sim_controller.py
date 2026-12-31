@@ -519,7 +519,9 @@ class SimulationController:
                 continue
             if enforce_rr and (rr is None or rr < min_rr):
                 continue
-            from .order_engine import _SMC_OPEN_SETTLE, _smc_after_structure_break    # the same rules production applies
+            from .order_engine import _SMC_OPEN_SETTLE, _smc_after_structure_break, _smc_rule_d_why    # the same rules production applies
+            if _smc_rule_d_why(plan, side, {}, self.config):
+                continue                                             # rule D: with VWAP, first return to the block
             if (self.current_time + self._bar_delta).strftime('%H:%M') < _SMC_OPEN_SETTLE:
                 continue                                             # no SMC entry before 10:00
             if not _smc_after_structure_break(o, side, self.current_time.date().isoformat(), sim=False):

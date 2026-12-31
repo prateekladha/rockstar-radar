@@ -505,6 +505,10 @@ def run(history, cfg, min_score, max_risk, use_exit_engine=True, entry_mode='raw
                         continue
                     side, e, s, t, rr = (pl.get('side'), pl.get('entry'), pl.get('stop'),
                                          pl.get('target'), pl.get('rr'))
+                    if side in ('LONG', 'SHORT') and cfg.get('smc_rule_d'):
+                        from radar.smc_engine import rule_d_why   # production's rule D, same code
+                        if rule_d_why(pl, side):
+                            continue                          # rule D: with VWAP, first return to the block
                     if structure_break and side in ('LONG', 'SHORT'):
                         # Production's rule (order_engine._smc_after_structure_break): only after a BOS/CHoCH in the
                         # trade's direction, today, from a candle at or after 09:30.

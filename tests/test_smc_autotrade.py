@@ -149,3 +149,90 @@ class SmcAfterStructureBreakTests(unittest.TestCase):
         older = SMCStructure('BOS', 'BEARISH', 99.0, datetime(2026, 12, 15, 9, 40), internal=True)
         newer = SMCStructure('CHOCH', 'BULLISH', 101.0, datetime(2026, 12, 15, 10, 5), internal=False)
         self.assertIs(max([newer, older], key=lambda x: x.time), newer)    # the rule the engine applies
+
+
+class RuleDFactsTests(unittest.TestCase):
+    """Rule D facts on the plan: order-block visits and the side of today's VWAP (same maths as the
+    5-year study in the model repo, research/smc_entry/replay_x.py and features.py)."""
+
+    def c(self, mins, lo, hi, close, vol=1000, day=20):
+        from radar.models import Candle
+        return Candle(at=datetime(2026, 11, day, 9, 15) + __import__('datetime').timedelta(minutes=mins),
+                      open=close, high=hi, low=lo, close=close, volume=vol)
+
+    def test_visits_count_separate_returns_not_bars(self):
+        from radar.smc_engine import ob_visits
+        b = ob('BULLISH', 99, 101); b.time = datetime(2026, 11, 20, 9, 15)
+        cs = [self.c(0, 99, 101, 100), self.c(5, 102, 104, 103), self.c(10, 100, 103, 102), self.c(15, 100.5, 102, 101),
+              self.c(20, 102, 105, 104)]
+        self.assertEqual(ob_visits(cs, b), 1)              # the block's own candle is not counted; 10+15 = one visit
+        cs.append(self.c(25, 100, 103, 101))
+        self.assertEqual(ob_visits(cs, b), 2)
+        self.assertEqual(ob_visits(cs[:2], b), 0)          # never came back yet
+
+    def test_vwap_side_is_signed_by_the_trade_and_uses_today_only(self):
+        from radar.smc_engine import vwap_side_pct
+        cs = [self.c(0, 50, 50, 50, vol=10**6, day=19),     # yesterday: ignored
+              self.c(0, 100, 100, 100), self.c(5, 102, 102, 102)]
+        self.assertGreater(vwap_side_pct(cs, 'LONG'), 0)    # 102 above today's VWAP of 101
+        self.assertLess(vwap_side_pct(cs, 'SHORT'), 0)
+        self.assertAlmostEqual(vwap_side_pct(cs, 'LONG'), (102 / 101 - 1) * 100, places=3)
+        self.assertIsNone(vwap_side_pct([], 'LONG'))
+        self.assertIsNone(vwap_side_pct([self.c(0, 100, 100, 100, vol=0)], 'LONG'))
+
+    def day(self, upto=55, skip=()):
+        # today's bars 09:15 .. 09:15+upto, all away from the block except the last two (10:05, 10:10)
+        out = [self.c(m, 103, 104, 103.5) for m in range(0, upto - 5, 5) if m not in skip]
+        return out + [self.c(upto - 5, 100, 100, 100), self.c(upto, 99.5, 100.5, 100)]
+
+    def test_plan_carries_the_facts(self):
+        z = SMCZone('DISCOUNT', high=110, low=90)
+        s = state([ob('BULLISH', 99, 101)], sh=pivot(120, 'HIGH'), th=120)
+        s.candles = self.day()                               # the block is at 10:00; one visit since
+        p = derive_smc_trade_plan(s, z, 100.0, CFG)
+        self.assertEqual(p['ob_touches'], 1)
+        self.assertLess(p['vwap_pct'], 0)                    # 100 is below the day's VWAP
+        from radar.smc_engine import rule_d_why
+        self.assertIn('below', rule_d_why(p, 'LONG'))
+
+    def test_facts_are_not_trusted_on_an_incomplete_day(self):
+        from radar.smc_engine import today_bars_whole, rule_d_why
+        z = SMCZone('DISCOUNT', high=110, low=90)
+        self.assertTrue(today_bars_whole(self.day()))
+        for cs in (self.day(skip=(20, 25)), self.day()[3:]):   # a hole after a restart / a late first start
+            self.assertFalse(today_bars_whole(cs))
+            s = state([ob('BULLISH', 99, 101)], sh=pivot(120, 'HIGH'), th=120); s.candles = cs
+            p = derive_smc_trade_plan(s, z, 100.0, CFG)
+            self.assertIsNone(p['ob_touches']); self.assertIsNone(p['vwap_pct'])
+            self.assertIn('not known', rule_d_why(p, 'LONG'))
+        s = state([ob('BULLISH', 99, 101)], sh=pivot(120, 'HIGH'), th=120)
+        s.candles = self.day(); s.rvol_incomplete = True     # the engine's restart flag
+        p = derive_smc_trade_plan(s, z, 100.0, CFG)
+        self.assertIsNone(p['vwap_pct'])
+
+    def test_rule_d_reasons(self):
+        from radar.smc_engine import rule_d_why
+        self.assertIsNone(rule_d_why({'vwap_pct': 0.2, 'ob_touches': 1}, 'LONG'))
+        self.assertIn('above', rule_d_why({'vwap_pct': -0.1, 'ob_touches': 0}, 'SHORT'))
+        self.assertIn('2 times', rule_d_why({'vwap_pct': 0.2, 'ob_touches': 2}, 'LONG'))
+        self.assertIn('not in an order block', rule_d_why({'vwap_pct': 0.2, 'ob_touches': None}, 'LONG'))
+        self.assertIn('not known', rule_d_why({'vwap_pct': 'x', 'ob_touches': 0}, 'LONG'))
+
+    def test_pre_open_bars_are_ignored(self):
+        # the live feed builds 09:05 / 09:10 bars from pre-open ticks: rule D must still work all day
+        from radar.smc_engine import today_bars_whole, vwap_side_pct
+        pre = [self.c(-10, 1, 1, 1, vol=10**7), self.c(-5, 1, 1, 1, vol=10**7)]   # absurd prices: must not count
+        cs = pre + self.day()
+        self.assertTrue(today_bars_whole(cs))
+        self.assertAlmostEqual(vwap_side_pct(cs, 'LONG'), vwap_side_pct(self.day(), 'LONG'))
+        z = SMCZone('DISCOUNT', high=110, low=90)
+        s = state([ob('BULLISH', 99, 101)], sh=pivot(120, 'HIGH'), th=120); s.candles = cs
+        p = derive_smc_trade_plan(s, z, 100.0, CFG)
+        self.assertEqual(p['ob_touches'], 1); self.assertIsNotNone(p['vwap_pct'])
+
+    def test_one_minute_candles_are_whole_too(self):
+        from radar.smc_engine import today_bars_whole
+        one = [self.c(m, 100, 101, 100.5) for m in range(0, 30)]                 # 09:15 .. 09:44, 1-minute
+        self.assertTrue(today_bars_whole(one))
+        self.assertFalse(today_bars_whole(one[:10] + one[12:]))                   # two missing minutes
+

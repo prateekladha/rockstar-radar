@@ -6,7 +6,7 @@ which SMC setups exist, so they stay OFF until the owner signs them off. With bo
 decides - per tick: the opportunity (score, zone, levels, blocks, latest break, note, trade plan); per candle:
 trend, pivots, structures, order blocks, equal levels, ATR - must hash to the digests produced by the code
 BEFORE these changes (base commit, measured with this same fingerprint). The new data-only fields (the plan's
-`stop_source`, the opportunity's swing/internal/aligned breaks) are not part of the fingerprint.
+`stop_source` and rule D's `ob_touches` / `vwap_pct`, the opportunity's swing/internal/aligned breaks) are not part of the fingerprint.
 """
 import hashlib
 import json
@@ -45,7 +45,7 @@ def state_fp(st):
 
 def opp_fp(o):
     if o is None: return None
-    tr = {k: v for k, v in (o.trade or {}).items() if k != 'stop_source'} if o.trade is not None else None
+    tr = {k: v for k, v in (o.trade or {}).items() if k not in ('stop_source', 'ob_touches', 'vwap_pct')} if o.trade is not None else None
     return (o.score, o.zone.zone_type if o.zone else None, o.price, o.strong_high, o.strong_low, o.weak_high,
             o.weak_low, [ob(b) for b in o.bullish_order_blocks], [ob(b) for b in o.bearish_order_blocks],
             brk(o.recent_structure), o.note, json.dumps(tr, sort_keys=True, default=str))

@@ -2,6 +2,7 @@
 shows it. Recording must never change what is traded."""
 import json
 import unittest
+import radar.utils as radar_utils
 from datetime import datetime
 from unittest.mock import patch
 
@@ -172,7 +173,8 @@ class AutoVerdictTest(unittest.TestCase):
         self.assertNotIn('auto_verdict', out[2])                                         # a different setup
 
     def test_smc_setup_without_a_structure_break_says_so(self):
-        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
+        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True,
+                'vwap_pct': 0.3, 'ob_touches': 0}   # passes rule D
         self.opps = [{'symbol': 'NSE:SSS-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
                       'structure_break': {'type': 'BOS', 'bias': 'BEARISH', 'level': 99.0, 'time': '2026-12-15T10:05:00+05:30', 'internal': True}},
                      {'symbol': 'NSE:TTT-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
@@ -191,6 +193,36 @@ class AutoVerdictTest(unittest.TestCase):
         self.assertEqual(ui[0]['auto_verdict']['code'], 'no_structure_break')
 
 
+    def test_smc_rule_d_takes_only_with_vwap_and_first_return(self):
+        base = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
+        brk = {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0, 'time': '2026-12-15T10:05:00+05:30', 'internal': True}
+        # the skipped ones first: the per-pass budget (2 new SMC orders) would stop the loop after the two takes
+        cases = {'CVW': dict(vwap_pct=-0.2, ob_touches=0), 'DUS': dict(vwap_pct=0.5, ob_touches=2),
+                 'ENO': dict(vwap_pct=0.5, ob_touches=None), 'FNV': dict(vwap_pct=None, ob_touches=0),
+                 'AOK': dict(vwap_pct=0.4, ob_touches=0), 'BOK': dict(vwap_pct=0.1, ob_touches=1)}
+        self.opps = [{'symbol': f'NSE:{k}-EQ', 'score': 90, 'trade': dict(base, **v), 'turnover_cr': 500,
+                      'price_time': NOW.isoformat(), 'structure_break': brk} for k, v in cases.items()]
+        cfg = dict(radar_utils.load_config(), smc_rule_d=True)
+        with patch.object(oe, '_exec_mode', return_value='auto'), patch.object(oe, '_before_smc_settle', return_value=False), \
+             patch.object(oe, '_price_map', return_value={}), patch.object(radar_utils, 'load_config', return_value=cfg):
+            oe._auto_trade_smc(self.db)
+        v = self.verdicts('smc')
+        self.assertEqual(sorted(self.orders()), ['AOK', 'BOK'])
+        for k in ('CVW', 'DUS', 'ENO', 'FNV'):
+            self.assertEqual(v[k][0], 'rule_d', k)
+        self.assertIn('below', v['CVW'][1]); self.assertIn('2 times', v['DUS'][1])
+
+    def test_smc_rule_d_off_leaves_smc_as_before(self):
+        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True,
+                'in_fresh_ob': True, 'vwap_pct': -1.0, 'ob_touches': 5}
+        self.opps = [{'symbol': 'NSE:GGG-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
+                      'structure_break': {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0, 'time': '2026-12-15T10:05:00+05:30', 'internal': True}}]
+        cfg = dict(radar_utils.load_config(), smc_rule_d=False)
+        with patch.object(oe, '_exec_mode', return_value='auto'), patch.object(oe, '_before_smc_settle', return_value=False), \
+             patch.object(oe, '_price_map', return_value={}), patch.object(radar_utils, 'load_config', return_value=cfg):
+            oe._auto_trade_smc(self.db)
+        self.assertEqual(self.orders(), ['GGG'])
+
     def test_the_position_limit_counts_orders_still_being_filled_across_both_strategies(self):
         # Limit 3, one position already open. ORB has four fresh signals and SMC two setups in the same pass:
         # only two more orders may be placed in total (before the fix one pass could reach 1 + 4 + 2 = 7).
@@ -200,7 +232,8 @@ class AutoVerdictTest(unittest.TestCase):
                           status='open', source='auto', mode='paper'))
         self.db.commit()
         self.rows = [row(f'O{i}', 100 - i) for i in range(4)]
-        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
+        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True,
+                'vwap_pct': 0.3, 'ob_touches': 0}   # passes rule D
         self.opps = [{'symbol': f'NSE:S{i}-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
                       'structure_break': {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0,
                                           'time': '2026-12-15T10:05:00+05:30', 'internal': True}} for i in range(2)]
@@ -218,7 +251,8 @@ class AutoVerdictTest(unittest.TestCase):
     def test_an_smc_order_keeps_its_plan_target_with_the_shipped_settings(self):
         # config.json: no "let winners run", no moving target -> placed WITH the plan target, never moved.
         self.assertFalse(CFG['smc_runner_target']); self.assertFalse(CFG['smc_dynamic_target'])
-        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True}
+        plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True, 'in_fresh_ob': True,
+                'vwap_pct': 0.3, 'ob_touches': 0}   # passes rule D
         self.opps = [{'symbol': 'NSE:KKK-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 500, 'price_time': NOW.isoformat(),
                       'structure_break': {'type': 'BOS', 'bias': 'BULLISH', 'level': 99.0,
                                           'time': '2026-12-15T10:05:00+05:30', 'internal': True}}]

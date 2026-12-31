@@ -27,7 +27,8 @@ TODAY = '2026-12-10'
 def opp(side='LONG', entry=100.0, stop=98.0, target=106.0, rr=2.9, score=90, bias=None, **kw):
     bias = bias or ('BULLISH' if side == 'LONG' else 'BEARISH')
     return {'symbol': SYM, 'score': score, 'zone': 'DISCOUNT',
-            'trade': {'side': side, 'entry': entry, 'stop': stop, 'target': target, 'rr': rr},
+            'trade': {'side': side, 'entry': entry, 'stop': stop, 'target': target, 'rr': rr,
+                      'vwap_pct': 0.3, 'ob_touches': 0},       # passes rule D
             'structure_break': {'type': 'BOS', 'bias': bias, 'time': f'{TODAY}T09:45:00+05:30'},
             'strong_high': None, 'weak_high': None, 'strong_low': None, 'weak_low': None, **kw}
 
@@ -176,3 +177,18 @@ class BacktestOptionsSmoke(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SimRuleDTest(unittest.TestCase):
+    """The practice simulation applies rule D exactly as paper and live do."""
+    setUp = SimMovingTargetTest.setUp
+    ctl = SimMovingTargetTest.ctl
+
+    def test_rule_d_skips_in_the_simulation_too(self):
+        c = self.ctl(smc_rule_d=1)
+        bad = opp(); bad['trade'].update(vwap_pct=-0.3, ob_touches=0)
+        c._execute_auto_trades_smc([bad])
+        self.assertNotIn(SYM, c.open_orders)
+        good = opp(); good['trade'].update(vwap_pct=0.3, ob_touches=1)
+        c._execute_auto_trades_smc([good])
+        self.assertIn(SYM, c.open_orders)

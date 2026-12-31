@@ -432,6 +432,84 @@ def _plan_target(state, side: str, price: float):
     return max(tc) if tc else (min(c.low for c in cs) if cs else state.trailing_low)
 
 
+def _in_session(at) -> bool:
+    """A bar of the regular session (09:15 <= start < 15:30). The live feed also builds 09:05/09:10 bars from
+    pre-open ticks; the 5-year rule D test used the official 09:15+ candles only, so rule D ignores them."""
+    m = at.hour * 60 + at.minute
+    return 9 * 60 + 15 <= m < 15 * 60 + 30
+
+
+def _today_session(candles) -> list:
+    """Today's (the last candle's date) in-session completed bars, in order."""
+    if not candles:
+        return []
+    day = candles[-1].at.date()
+    return [c for c in candles if c.at.date() == day and _in_session(c.at)]
+
+
+def ob_visits(candles, ob) -> int:
+    """Rule D: how many separate times the completed in-session candles after the order block's own candle
+    have traded into it (a run of touching candles is one visit). 0 or 1 = the first return; the forming bar
+    is not counted (the candles list holds completed bars only)."""
+    inz = [c.low <= ob.high and c.high >= ob.low for c in candles if c.at > ob.time and _in_session(c.at)]
+    return sum(1 for k, v in enumerate(inz) if v and (k == 0 or not inz[k - 1]))
+
+
+def vwap_side_pct(candles, side: str) -> Optional[float]:
+    """Rule D: the last completed in-session candle's close against today's VWAP (typical price x volume of
+    today's in-session completed candles), in %, signed so + means on the trade's side (long above, short
+    below). None when today has no in-session candle or no volume yet."""
+    today = _today_session(candles)
+    num = vol = 0.0
+    for c in today:
+        v = float(c.volume or 0)
+        num += (c.high + c.low + c.close) / 3.0 * v
+        vol += v
+    if vol <= 0:
+        return None
+    s = 1.0 if side == 'LONG' else -1.0
+    return (today[-1].close / (num / vol) - 1.0) * s * 100.0
+
+
+def today_bars_whole(candles) -> bool:
+    """Rule D facts are only trusted when today's in-session bars run unbroken from 09:15 to the last one, at
+    the candles' own width (5 minutes live; 1 minute when a user or a simulation runs 1-minute candles).
+    After a mid-session restart or a late first start the list holds the restored opening bar and the bars
+    since the restart (with a partly-seen bar at the seam) until the catch-up re-pulls the day, so VWAP and
+    order-block visits would be counted from a day with holes."""
+    at = [c.at for c in _today_session(candles)]
+    if not at or (at[0].hour, at[0].minute) != (9, 15):
+        return False
+    steps = [(b - a).total_seconds() for a, b in zip(at, at[1:])]
+    if not steps:
+        return True
+    width = min(steps)
+    return width in (60.0, 300.0) and all(x == width for x in steps)
+
+
+def rule_d_why(plan: dict, side: str) -> Optional[str]:
+    """Rule D: take an SMC trade only when the stock is on the trade's side of today's VWAP (long above,
+    short below) AND the order block has had at most one earlier visit (the tested rule). A plan without the
+    facts (no order block, no VWAP, or today's bars incomplete) is skipped: the rule only passed with both.
+    Returns the reason to skip, or None."""
+    vw, touches = (plan or {}).get('vwap_pct'), (plan or {}).get('ob_touches')
+    try:
+        vw = None if vw is None else float(vw)
+        touches = None if touches is None else int(touches)
+    except (TypeError, ValueError):
+        vw = touches = None
+    if vw is None:
+        return "Rule D: today's VWAP is not known yet (or today's candles are incomplete)."
+    if vw <= 0:
+        return ('Rule D: the stock is ' + ('below' if side == 'LONG' else 'above')
+                + " today's VWAP, against this trade.")
+    if touches is None:
+        return 'Rule D: price is not in an order block (this is not an order-block entry).'
+    if touches > 1:   # at most one earlier visit by a completed candle
+        return f'Rule D: price has already been back to this order block {touches} times; the zone is used up.'
+    return None
+
+
 def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Optional[dict]:
     """Derive a long/short auto-trade plan for an SMC opportunity, or None if untradeable.
 
@@ -593,6 +671,14 @@ def derive_smc_trade_plan(state, zone, current_price: float, config: dict) -> Op
         target = max(tc) if tc else state.trailing_low
 
     plan = {'side': side, 'in_fresh_ob': in_fresh_ob, 'in_sweep': in_sweep}
+    # Rule D facts (the order engine gates on them when smc_rule_d is on): the tapped block's visits and
+    # the side of today's VWAP. No block = no visit count, so rule D skips it.
+    # Not trusted (both None -> rule D skips) while today's bars are incomplete: the restart window the
+    # engine flags as rvol_incomplete, or any hole in today's bars from 09:15.
+    _cs = getattr(state, 'candles', None) or []
+    _whole = not getattr(state, 'rvol_incomplete', False) and today_bars_whole(_cs)
+    plan['ob_touches'] = ob_visits(_cs, ob) if (ob is not None and _whole) else None
+    plan['vwap_pct'] = vwap_side_pct(_cs, side) if _whole else None
     if stop is None or target is None:
         return plan
     risk = abs(current_price - stop)

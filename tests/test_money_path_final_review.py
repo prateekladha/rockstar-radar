@@ -118,7 +118,7 @@ class EntryPassesStopWhenTheLeaseIsLost(_AV.unittest.TestCase):
 
     def test_smc_pass(self):
         plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 106.0, 'rr': 2.9, 'confluence': True,
-                'in_fresh_ob': True}
+                'in_fresh_ob': True, 'vwap_pct': 0.3, 'ob_touches': 0}   # passes rule D
         brk = {'type': 'CHOCH', 'bias': 'BULLISH', 'level': 99.0, 'time': '2026-12-15T10:05:00+05:30', 'internal': True}
         self.opps = [{'symbol': f'NSE:T{i}-EQ', 'score': 90, 'trade': dict(plan), 'turnover_cr': 500,
                       'price_time': _AV.NOW.isoformat(), 'structure_break': brk} for i in range(3)]
@@ -200,7 +200,7 @@ class SmcSizedFromThePriceActuallyUsed(_AV.unittest.TestCase):
 
     def test_auto_entry_risk_at_the_live_price_is_within_the_limit(self):
         plan = {'side': 'LONG', 'entry': 100.0, 'stop': 98.0, 'target': 112.0, 'rr': 2.9, 'confluence': True,
-                'in_fresh_ob': True}
+                'in_fresh_ob': True, 'vwap_pct': 0.3, 'ob_touches': 0}   # passes rule D
         brk = {'type': 'CHOCH', 'bias': 'BULLISH', 'level': 99.0, 'time': '2026-12-15T10:05:00+05:30', 'internal': True}
         self.opps = [{'symbol': 'NSE:T0-EQ', 'score': 90, 'trade': plan, 'turnover_cr': 5000,
                       'price_time': _AV.NOW.isoformat(), 'structure_break': brk}]

@@ -104,6 +104,7 @@
   "smc_dynamic_target_min_rr": 1.0,
   "smc_runner_target": false,
   "smc_block_reentry_after_stop": true,
+  "smc_rule_d": true,
   "orb_block_reentry_after_stop": true,
   "orb_auto_top_n": 100,
   "exit_breakeven_at_r": 0,

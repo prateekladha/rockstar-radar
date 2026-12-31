@@ -788,6 +788,16 @@ def _before_smc_settle(sdata: dict, cfg: dict, *, sim: bool) -> bool:
     return now_ist().strftime('%H:%M') < settle
 
 
+def _smc_rule_d_why(plan: dict, side: str, sdata: dict, cfg: dict):
+    """Rule D (owner's yes 31 Dec 2026; 5-year test in the model repo, research/smc_entry), paper and live
+    alike, when `smc_rule_d` is on: the reason to skip, or None. The rule itself is radar.smc_engine.rule_d_why
+    (shared with the simulation and the backtest tool)."""
+    if not bool(sdata.get('smc_rule_d', cfg.get('smc_rule_d', False))):
+        return None
+    from radar.smc_engine import rule_d_why
+    return rule_d_why(plan, side)
+
+
 def _smc_after_structure_break(opp: dict, side: str, today: str, *, sim: bool) -> bool:
     """SMC auto-trades only AFTER a structure break in the trade's direction (owner's rule, 2026-12-14).
 
@@ -2299,6 +2309,10 @@ def _auto_trade_smc(db: Session) -> int:
                 runner = bool(sdata.get('smc_runner_target', cfg.get('smc_runner_target', False)))
                 if side not in ('LONG', 'SHORT') or not entry or not stop or (not target and not runner):
                     continue
+                rd_why = _smc_rule_d_why(plan, side, sdata, cfg)
+                if rd_why:
+                    _verdict(bag, u.id, 'smc', vsym, side, 'rule_d', rd_why)
+                    continue   # rule D: only with VWAP and on the first return to the order block
                 # The hard 2:1 reward:risk reject throws away otherwise-valid setups and is foreign to how
                 # the trader sizes risk. Keep it by default, but allow turning it off (R:R stays visible).
                 enforce_rr = bool(sdata.get('smc_enforce_min_rr', cfg.get('smc_enforce_min_rr', True)))

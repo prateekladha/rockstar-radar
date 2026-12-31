@@ -38,7 +38,8 @@ def row(sym, turnover=900, state='RETEST_READY', side='LONG', age=20, entry=100.
 
 def opp(sym, side='LONG', entry=100.0, stop=98.0, target=106.0):
     return {'symbol': f'NSE:{sym}-EQ', 'score': 90, 'price_time': NOW.isoformat(),   # the tick it was priced on
-            'trade': {'side': side, 'entry': entry, 'stop': stop, 'target': target, 'rr': 2.5, 'confluence': True},
+            'trade': {'side': side, 'entry': entry, 'stop': stop, 'target': target, 'rr': 2.5, 'confluence': True,
+                      'vwap_pct': 0.3, 'ob_touches': 0},   # passes rule D
             'structure_break': {'type': 'BOS', 'bias': 'BULLISH' if side == 'LONG' else 'BEARISH', 'level': 99.0,
                                 'time': '2026-12-15T10:05:00+05:30', 'internal': False}}
 

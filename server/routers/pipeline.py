@@ -136,7 +136,8 @@ _CODE_TEXT = {'reward_risk': 'reward-to-risk too low', 'no_structure_break': 'no
               'max_trades': 'trade limit for the stock', 'pending': 'order already waiting',
               'not_placed': 'order refused', 'manual_position': 'manual position held',
               'too_large': 'order too large for the stock', 'margin_unreadable': 'margin not readable',
-              'no_leverage': 'no intraday leverage', 'stale_price': 'price not current'}
+              'no_leverage': 'no intraday leverage', 'stale_price': 'price not current',
+              'rule_d': 'rule D (VWAP side / first return)'}
 
 
 @router.get('/api/pipeline-health')
